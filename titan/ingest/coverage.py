@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from titan.schemas.sop_v3_models import (
+    PendingItem,
+    ReportCompleteness,
+    RouteCoverage,
+    RouteStatus,
+    Workstream,
+)
+
+
+@dataclass(frozen=True)
+class CanonicalRouteSpec:
+    route_id: int
+    workstream: Workstream
+    route_name: str
+    default_scope: str
+
+
+CANONICAL_NINE_ROUTES: tuple[CanonicalRouteSpec, ...] = (
+    # Workstream 1: Market Data (market-wide datasets, not just news-ticker quotes)
+    CanonicalRouteSpec(
+        route_id=1,
+        workstream=Workstream.MARKET_DATA,
+        route_name="Price movers",
+        default_scope="All listed Indian ordinary equities (NSE + BSE mainboard, SME, recent listings)",
+    ),
+    CanonicalRouteSpec(
+        route_id=2,
+        workstream=Workstream.MARKET_DATA,
+        route_name="Unusual volume",
+        default_scope="Market-wide RVOL20 and abnormal turnover scan across valid ordinary equities",
+    ),
+    CanonicalRouteSpec(
+        route_id=3,
+        workstream=Workstream.MARKET_DATA,
+        route_name="Delivery behaviour",
+        default_scope="Market-wide deliverable quantity and delivery % vs 20-session mean",
+    ),
+    CanonicalRouteSpec(
+        route_id=4,
+        workstream=Workstream.MARKET_DATA,
+        route_name="Price structure",
+        default_scope="20D/50D/52W breakouts, MA20/MA50 structure, close location, and range setups",
+    ),
+    # Workstream 2: Company Evidence
+    CanonicalRouteSpec(
+        route_id=5,
+        workstream=Workstream.COMPANY_EVIDENCE,
+        route_name="Company events",
+        default_scope="NSE/BSE corporate filings, earnings, guidance, orders, board/regulatory disclosures",
+    ),
+    CanonicalRouteSpec(
+        route_id=6,
+        workstream=Workstream.COMPANY_EVIDENCE,
+        route_name="Ownership / bulk / block disclosures",
+        default_scope="NSE/BSE bulk & block deals, insider/SAST, promoter pledge, shareholding shifts",
+    ),
+    CanonicalRouteSpec(
+        route_id=7,
+        workstream=Workstream.COMPANY_EVIDENCE,
+        route_name="Broker research",
+        default_scope="Institutional research notes, rating/target revisions, consensus changes",
+    ),
+    # Workstream 3: Sector & Structural
+    CanonicalRouteSpec(
+        route_id=8,
+        workstream=Workstream.SECTOR_STRUCTURAL,
+        route_name="Sector / global cues",
+        default_scope="Nifty 50, Mid/Smallcap indices, breadth, India VIX, sector indices, global/commodity cues",
+    ),
+    CanonicalRouteSpec(
+        route_id=9,
+        workstream=Workstream.SECTOR_STRUCTURAL,
+        route_name="Structural events",
+        default_scope="ASM/GSM/ESM/TFT/F&O ban notices, circuit band revisions, index rebalances, corporate actions",
+    ),
+)
+
+
+class NineRouteCoverageBuilder:
+    """SOP-04: Fail-closed builder for the 9-route discovery coverage matrix."""
+
+    def __init__(self, default_window: str) -> None:
+        self.default_window = default_window
+        self._recorded: dict[int, RouteCoverage] = {}
+
+    def record_route(
+        self,
+        route_id: int,
+        *,
+        status: RouteStatus,
+        source: str,
+        window: str | None = None,
+        scope: str | None = None,
+    ) -> RouteCoverage:
+        spec_map = {s.route_id: s for s in CANONICAL_NINE_ROUTES}
+        if route_id not in spec_map:
+            raise ValueError(f"SOP-04: Invalid route_id={route_id}. Must be between 1 and 9.")
+        if not source or not source.strip():
+            raise ValueError(f"SOP-04: Route {route_id} requires an explicit source description.")
+
+        spec = spec_map[route_id]
+        entry = RouteCoverage(
+            route_id=spec.route_id,
+            workstream=spec.workstream,
+            route_name=spec.route_name,
+            status=status,
+            source=source.strip(),
+            window=(window or self.default_window).strip(),
+            scope=(scope or spec.default_scope).strip(),
+        )
+        self._recorded[route_id] = entry
+        return entry
+
+    def build_matrix(self) -> list[RouteCoverage]:
+        """Return all 9 routes in order 1..9; unrecorded routes fail-closed as Unavailable."""
+        matrix: list[RouteCoverage] = []
+        for spec in CANONICAL_NINE_ROUTES:
+            if spec.route_id in self._recorded:
+                matrix.append(self._recorded[spec.route_id])
+            else:
+                matrix.append(
+                    RouteCoverage(
+                        route_id=spec.route_id,
+                        workstream=spec.workstream,
+                        route_name=spec.route_name,
+                        status=RouteStatus.UNAVAILABLE,
+                        source="UNEXECUTED_OR_MISSING_SOURCE",
+                        window=self.default_window,
+                        scope=spec.default_scope,
+                    )
+                )
+        return matrix
+
+
+def determine_report_completeness(
+    routes: list[RouteCoverage],
+    pending_items: list[PendingItem],
+) -> ReportCompleteness:
+    """
+    SOP-04: COMPLETE requires all 9 routes == Done AND zero consequential pending assessments.
+    Any Partial/Unavailable route or consequential pending item forces PRELIMINARY.
+    """
+    if len(routes) != 9 or any(r.status != RouteStatus.DONE for r in routes):
+        return ReportCompleteness.PRELIMINARY
+    if any(p.is_consequential for p in pending_items):
+        return ReportCompleteness.PRELIMINARY
+    return ReportCompleteness.COMPLETE
