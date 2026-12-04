@@ -1,0 +1,10 @@
+.git
+.gitignore
+.venv
+venv
+__pycache__
+tests/
+docs/
+*.md
+data_local/
+output_local/
