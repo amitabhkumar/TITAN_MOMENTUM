@@ -25,9 +25,11 @@ from titan.outcomes.failures import FailureLedger
 from titan.outcomes.recall import MarketMoverEntry, evaluate_missed_mover_recall
 from titan.outcomes.reconcile import OutcomeLedger, summarize_cohort_performance
 from titan.pipeline.morning import PreOpenObservation, resolve_parent_evening_run
+from titan.pipeline.staged_loader import load_staged_session_data
 from titan.pipeline.weekly import (
     V3OutcomeObservation,
     WeeklyReviewLedger,
+    build_same_cutoff_rvol20_baseline,
     generate_weekly_strategy_review,
 )
 from titan.render.pdf_delivery import (
@@ -291,6 +293,83 @@ def _run_formal_pipeline_job(
     routes_matrix = cov_builder.build_matrix()
     completeness = determine_report_completeness(routes_matrix, pending_items=[])
 
+    # Phase 4: Hydrate staged exchange data for live trading sessions
+    staged_data = None
+    paired_ingest = PIPELINE_TO_INGEST_JOB.get(job)
+    if gate.is_trading_day and paired_ingest:
+        staged_data = load_staged_session_data(
+            staging_root=staging_dir,
+            ingest_job=paired_ingest,
+            session_date=session_date,
+        )
+        if staged_data.loaded_sources:
+            logger.info(
+                "Phase 4 Staged Data (%s) | sources=%d | unique_issuers=%d | deals=%d | bse_ann=%d",
+                paired_ingest,
+                len(staged_data.loaded_sources),
+                staged_data.universe.unique_issuer_count(),
+                len(staged_data.nse_deals),
+                len(staged_data.bse_announcements),
+            )
+
+    # SOP-19: Build same-cutoff RVOL20 baseline strictly before cutoff (never backfill after cutoff)
+    if mode == RunMode.EVENING_DISCOVERY and staged_data and staged_data.loaded_sources:
+        cutoff_dt = datetime.fromisoformat(gate.cutoff_time_ist)
+        candidates = staged_data.build_baseline_candidates()
+        if candidates and now_ist <= cutoff_dt:
+            baseline = build_same_cutoff_rvol20_baseline(
+                session_date=session_date,
+                cutoff_time_ist=gate.cutoff_time_ist,
+                created_at_ist=now_ist.isoformat(),
+                candidates=candidates,
+            )
+            out_dir = staging_dir / job / session_date
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "same_cutoff_baseline.json").write_text(
+                baseline.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
+            logger.info(
+                "SOP-19 Same-Cutoff Baseline Saved | id=%s | candidates=%d",
+                baseline.baseline_id,
+                len(candidates),
+            )
+
+    # SOP-17: Post-market Top-20 missed-mover recall from staged exchange files
+    if mode == RunMode.POST_MARKET_REVIEW and gate.is_trading_day:
+        eod_staged = load_staged_session_data(
+            staging_root=staging_dir,
+            ingest_job="ingest-eod",
+            session_date=session_date,
+        )
+        recall_source = eod_staged if eod_staged.loaded_sources else staged_data
+        market_entries = recall_source.build_market_mover_entries() if recall_source else []
+        if market_entries:
+            prior_reports_today = [
+                r for r in _load_prior_frozen_reports(frozen_storage.base_dir)
+                if r.calendar_gate.session_date == session_date
+            ]
+            assessed_today = [
+                d
+                for r in prior_reports_today
+                for d in (r.headline_decisions + r.flagged_decisions)
+            ]
+            recall_rep = evaluate_missed_mover_recall(
+                session_date=session_date,
+                market_entries=market_entries,
+                assessed_decisions=assessed_today,
+            )
+            out_dir = staging_dir / job / session_date
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "recall_report.json").write_text(
+                recall_rep.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
+            logger.info(
+                "SOP-17 Post-Market Recall Saved | issuers=%d | Top20_Gainers=%s | Top20_Losers=%s",
+                recall_rep.eligible_unique_issuers,
+                recall_rep.top20_gainers_recall.headline_recall_display,
+                recall_rep.top20_losers_recall.headline_recall_display,
+            )
+
     # Morning continuity check (SOP-13)
     if mode == RunMode.MORNING_SCAN and gate.is_trading_day:
         prev_day = (date.fromisoformat(session_date) - timedelta(days=1)).isoformat()
@@ -433,11 +512,17 @@ def _run_manual_command(
         return 0
 
     if job == "audit-missed-mover":
-        staging_file = staging_dir / session_date / "market_entries.json"
-        entries: list[MarketMoverEntry] = []
-        if staging_file.exists():
-            raw_list = json.loads(staging_file.read_text(encoding="utf-8"))
-            entries = [MarketMoverEntry.model_validate(item) for item in raw_list]
+        staged_eod = load_staged_session_data(
+            staging_root=staging_dir,
+            ingest_job="ingest-eod",
+            session_date=session_date,
+        )
+        entries: list[MarketMoverEntry] = staged_eod.build_market_mover_entries()
+        if not entries:
+            staging_file = staging_dir / session_date / "market_entries.json"
+            if staging_file.exists():
+                raw_list = json.loads(staging_file.read_text(encoding="utf-8"))
+                entries = [MarketMoverEntry.model_validate(item) for item in raw_list]
         recall_rep = evaluate_missed_mover_recall(
             session_date=session_date,
             market_entries=entries,

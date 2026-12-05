@@ -1,0 +1,323 @@
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Staged Exchange Data Loader (Phase 4).
+
+Reads validated CSV/JSON artifacts staged by `ingest-*` jobs under
+`data_local/staging/<ingest_job>/<session_date>/` and hydrates typed SOP V3.0
+objects for evening/morning discovery, post-market H1-H5 reconciliation,
+and Top-20 missed-mover recall.
+"""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from titan.features.universe import UniverseRegistry
+from titan.ingest.bse_bhavcopy import (
+    BseUdiffEquityRow,
+    parse_bse_udiff_bhavcopy,
+    populate_universe_from_bse_bhavcopy,
+)
+from titan.ingest.nse_access import reconciled_record_to_access_status
+from titan.ingest.nse_deals import NseDealRow, parse_nse_deals_csv
+from titan.ingest.nse_market_data import (
+    NseEquityDeliveryRow,
+    NseIndexCloseRow,
+    parse_equity_delivery_csv,
+    parse_indices_close_csv,
+)
+from titan.ingest.reference_data import populate_universe_from_equity_l
+from titan.outcomes.recall import MarketMoverEntry
+from titan.pipeline.weekly import PreCutoffBaselineCandidate
+from titan.schemas.sop_v3_models import AccessStatus, MarketAndSectorContext, PeerReturnWindow
+
+
+@dataclass
+class StagedSessionData:
+    """Hydrated exchange data bundle for a single session date."""
+
+    session_date: str
+    staging_dir: Path
+    universe: UniverseRegistry = field(default_factory=UniverseRegistry)
+    nse_equity_rows: list[NseEquityDeliveryRow] = field(default_factory=list)
+    bse_equity_rows: list[BseUdiffEquityRow] = field(default_factory=list)
+    indices: dict[str, NseIndexCloseRow] = field(default_factory=dict)
+    symbol_sector_map: dict[str, str] = field(default_factory=dict)
+    etf_symbols: set[str] = field(default_factory=set)
+    access_by_symbol_series: dict[tuple[str, str], AccessStatus] = field(default_factory=dict)
+    nse_deals: list[NseDealRow] = field(default_factory=list)
+    bse_announcements: list[dict[str, Any]] = field(default_factory=list)
+    ca_events: list[dict[str, str]] = field(default_factory=list)
+    loaded_sources: list[str] = field(default_factory=list)
+
+    def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
+        """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
+        out: dict[str, NseEquityDeliveryRow] = {}
+        for row in self.nse_equity_rows:
+            if row.symbol not in out or row.series == "EQ":
+                out[row.symbol] = row
+        return out
+
+    def bse_row_by_isin(self) -> dict[str, BseUdiffEquityRow]:
+        out: dict[str, BseUdiffEquityRow] = {}
+        for row in self.bse_equity_rows:
+            if row.isin and row.isin not in out:
+                out[row.isin] = row
+        return out
+
+    def build_market_context(self, sector_name: str = "Broad Market") -> MarketAndSectorContext:
+        """Build SOP-08 MarketAndSectorContext from staged ind_close_all_*.csv."""
+        nifty50 = self.indices.get("NIFTY 50")
+        midcap = self.indices.get("NIFTY MIDCAP 100") or self.indices.get("NIFTY MIDCAP 150")
+        smallcap = self.indices.get("NIFTY SMALLCAP 100") or self.indices.get("NIFTY SMALLCAP 250")
+        vix = self.indices.get("INDIA VIX")
+        sec = self.indices.get(sector_name.upper())
+
+        adv = sum(
+            1
+            for r in self.nse_equity_rows
+            if r.validation.is_valid and r.prev_close and r.bar.close and r.bar.close > r.prev_close
+        )
+        dec = sum(
+            1
+            for r in self.nse_equity_rows
+            if r.validation.is_valid and r.prev_close and r.bar.close and r.bar.close < r.prev_close
+        )
+        breadth = f"NSE Advances={adv}, Declines={dec}" if (adv or dec) else "Unavailable"
+        vol_summary = (
+            f"India VIX {vix.close_value:.2f} ({vix.change_pct:+.2f}%)"
+            if vix and vix.change_pct is not None
+            else (f"India VIX {vix.close_value:.2f}" if vix else "Unavailable")
+        )
+
+        return MarketAndSectorContext(
+            nifty50_ret_1d_pct=nifty50.change_pct if nifty50 else None,
+            midcap_index_name=midcap.index_name if midcap else "Nifty Midcap 100",
+            midcap_ret_1d_pct=midcap.change_pct if midcap else None,
+            smallcap_index_name=smallcap.index_name if smallcap else "Nifty Smallcap 100",
+            smallcap_ret_1d_pct=smallcap.change_pct if smallcap else None,
+            breadth_summary=breadth,
+            volatility_summary=vol_summary,
+            sector_name=sec.index_name if sec else sector_name,
+            sector_ret_1d_pct=sec.change_pct if sec else None,
+            peers=[
+                PeerReturnWindow(
+                    peer_ticker=r.symbol,
+                    status="Available",
+                    ret_1d_pct=round(((r.bar.close - r.prev_close) / r.prev_close) * 100.0, 2),
+                )
+                for r in self.nse_equity_rows
+                if r.validation.is_valid
+                and r.prev_close
+                and r.prev_close > 0
+                and r.bar.close is not None
+                and self.symbol_sector_map.get(r.symbol, "").upper() == sector_name.upper()
+            ][:5] or [PeerReturnWindow(peer_ticker="UNAVAILABLE", status="Missing")],
+            company_vs_sector_explanation="Hydrated from official NSE ind_close_all.",
+        )
+
+    def build_market_mover_entries(self) -> list[MarketMoverEntry]:
+        """
+        Build deduplicated MarketMoverEntry list for SOP-17 Top-20 missed-mover recall.
+        Dual-listed issuers use their NSE bar as primary; BSE-only issuers use their BSE bar.
+        Quarantined OHLCV bars and rows missing prev_close are excluded.
+        """
+        entries: list[MarketMoverEntry] = []
+        seen_isins: set[str] = set()
+
+        nse_by_sym = self.nse_row_by_symbol()
+        # Map NSE symbols -> ISIN/issuer_name from UniverseRegistry
+        sym_to_isin: dict[str, tuple[str, str]] = {}
+        for isin in self.universe._by_isin:  # noqa: SLF001
+            nse_rec = self.universe.get_exchange_record(isin, "NSE")
+            if nse_rec:
+                sym_to_isin[nse_rec.security.ticker] = (isin, nse_rec.security.issuer_name)
+
+        for sym, row in nse_by_sym.items():
+            if not row.validation.is_valid or not row.prev_close or row.prev_close <= 0:
+                continue
+            if sym in self.etf_symbols:
+                continue
+            isin, issuer_name = sym_to_isin.get(sym, (f"NSE:{sym}", sym))
+            if isin.startswith("INF"):
+                continue
+            seen_isins.add(isin)
+            entries.append(
+                MarketMoverEntry(
+                    issuer_name=issuer_name,
+                    exchange="NSE",
+                    ticker=row.symbol,
+                    series=row.series,
+                    isin=isin,
+                    prev_close=row.prev_close,
+                    signal_bar=row.bar,
+                )
+            )
+
+        for row in self.bse_equity_rows:
+            if not row.validation.is_valid or not row.prev_close or row.prev_close <= 0:
+                continue
+            if not row.isin or row.isin.startswith("INF") or row.isin in seen_isins:
+                continue
+            seen_isins.add(row.isin)
+            entries.append(
+                MarketMoverEntry(
+                    issuer_name=row.issuer_name,
+                    exchange="BSE",
+                    ticker=row.scrip_code,
+                    series=row.series,
+                    isin=row.isin,
+                    prev_close=row.prev_close,
+                    signal_bar=row.bar,
+                )
+            )
+
+        return entries
+
+    def build_baseline_candidates(self) -> list[PreCutoffBaselineCandidate]:
+        """Build PreCutoffBaselineCandidate list for SOP-19 same-cutoff RVOL20 baseline."""
+        candidates: list[PreCutoffBaselineCandidate] = []
+        for entry in self.build_market_mover_entries():
+            if entry.signal_bar.close is None or entry.prev_close <= 0:
+                continue
+            ret_pct = ((entry.signal_bar.close - entry.prev_close) / entry.prev_close) * 100.0
+            candidates.append(
+                PreCutoffBaselineCandidate(
+                    issuer_name=entry.issuer_name,
+                    exchange=entry.exchange,
+                    ticker=entry.ticker,
+                    series=entry.series,
+                    isin=entry.isin,
+                    prior_return_pct=round(ret_pct, 4),
+                    rvol20=entry.rvol20,
+                )
+            )
+        return candidates
+
+
+def _first_match(directory: Path, pattern: str) -> Path | None:
+    if not directory.exists():
+        return None
+    matches = sorted(directory.glob(pattern))
+    return matches[-1] if matches else None
+
+
+def load_staged_session_data(
+    *,
+    staging_root: Path,
+    ingest_job: str,
+    session_date: str,
+) -> StagedSessionData:
+    """
+    Load all available staged exchange CSV/JSON files for `(ingest_job, session_date)`.
+    Missing optional files are skipped cleanly so partial-ingest sessions remain inspectable.
+    """
+    run_dir = staging_root / ingest_job / session_date
+    data = StagedSessionData(session_date=session_date, staging_dir=run_dir)
+    if not run_dir.exists():
+        return data
+
+    # 1. Reference data: ETF list, EQUITY_L, symbol_sector_map, ca_feed
+    ref_dir = run_dir / "reference_data"
+    etf_file = _first_match(ref_dir, "etf_list_*.csv")
+    if etf_file:
+        for r in csv.DictReader(io.StringIO(etf_file.read_text(encoding="utf-8-sig"))):
+            sym = (r.get("SYMBOL") or "").strip().upper()
+            if sym:
+                data.etf_symbols.add(sym)
+        data.loaded_sources.append(etf_file.name)
+
+    sec_map_file = ref_dir / "symbol_sector_map.csv"
+    if sec_map_file.exists():
+        for r in csv.DictReader(io.StringIO(sec_map_file.read_text(encoding="utf-8-sig"))):
+            sym = (r.get("symbol") or "").strip().upper()
+            idx_name = (r.get("sector_index_name") or "").strip()
+            if sym and idx_name:
+                data.symbol_sector_map[sym] = idx_name
+        data.loaded_sources.append(sec_map_file.name)
+
+    ca_file = _first_match(ref_dir, "ca_feed_*.csv")
+    if ca_file:
+        data.ca_events = list(csv.DictReader(io.StringIO(ca_file.read_text(encoding="utf-8-sig"))))
+        data.loaded_sources.append(ca_file.name)
+
+    # 2. BSE Bhavcopy (load early to know BSE ISINs for dual-listing flags)
+    bse_bhav_file = _first_match(run_dir / "bse_bhavcopy", "BhavCopy_BSE_CM_*.csv")
+    bse_isins: set[str] = set()
+    if bse_bhav_file:
+        data.bse_equity_rows = parse_bse_udiff_bhavcopy(bse_bhav_file.read_bytes())
+        bse_isins = {r.isin for r in data.bse_equity_rows if r.isin}
+        data.loaded_sources.append(bse_bhav_file.name)
+
+    # 3. EQUITY_L -> UniverseRegistry (NSE)
+    eq_l_file = ref_dir / "EQUITY_L.csv"
+    if eq_l_file.exists():
+        populate_universe_from_equity_l(
+            eq_l_file.read_bytes(),
+            data.universe,
+            etf_symbols=data.etf_symbols,
+            bse_known_isins=bse_isins,
+        )
+        data.loaded_sources.append(eq_l_file.name)
+
+    # 4. NSE Market Data (sec_bhavdata_full + ind_close_all)
+    nse_mkt_dir = run_dir / "nse_market_data"
+    bhav_file = _first_match(nse_mkt_dir, "sec_bhavdata_full_*.csv")
+    if bhav_file:
+        data.nse_equity_rows = parse_equity_delivery_csv(bhav_file.read_bytes())
+        data.loaded_sources.append(bhav_file.name)
+
+    idx_file = _first_match(nse_mkt_dir, "ind_close_all_*.csv")
+    if idx_file:
+        data.indices = parse_indices_close_csv(idx_file.read_bytes())
+        data.loaded_sources.append(idx_file.name)
+
+    # Register BSE listings into UniverseRegistry (keeping BSE prices strictly separate)
+    if data.bse_equity_rows:
+        nse_isins = set(data.universe._by_isin.keys())  # noqa: SLF001
+        populate_universe_from_bse_bhavcopy(
+            data.bse_equity_rows,
+            data.universe,
+            nse_known_isins=nse_isins,
+        )
+
+    # 5. NSE Access & Restriction evidence (security_access_evidence.json)
+    access_file = run_dir / "nse_reports" / "security_access_evidence.json"
+    if access_file.exists():
+        payload = json.loads(access_file.read_text(encoding="utf-8"))
+        for rec in payload.get("records") or []:
+            sym = str(rec.get("symbol") or "").strip().upper()
+            ser = str(rec.get("series") or "").strip().upper()
+            if sym and ser:
+                data.access_by_symbol_series[(sym, ser)] = reconciled_record_to_access_status(rec)
+        data.loaded_sources.append(access_file.name)
+
+    # 6. NSE Bulk & Block Deals
+    deals_dir = run_dir / "nse_deals"
+    target_day = dt.date.fromisoformat(session_date)
+    for deal_type in ("bulk_deals", "block_deals"):
+        deal_file = _first_match(deals_dir, f"{deal_type}_*.csv")
+        if deal_file:
+            try:
+                data.nse_deals.extend(parse_nse_deals_csv(deal_file.read_bytes(), target_day, deal_type))
+                data.loaded_sources.append(deal_file.name)
+            except ValueError:
+                # Header-only or unvalidated file is already tracked in manifest
+                pass
+
+    # 7. BSE Announcements
+    ann_dir = run_dir / "bse_data" / "announcements"
+    if ann_dir.exists():
+        ann_files = sorted(ann_dir.glob("announcements*.json"))
+        for af in ann_files:
+            if af.name.endswith("checkpoint.json"):
+                continue
+            loaded = json.loads(af.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                data.bse_announcements.extend(loaded)
+                data.loaded_sources.append(af.name)
+
+    return data
