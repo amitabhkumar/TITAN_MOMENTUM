@@ -115,7 +115,7 @@ class StagedSessionData:
                 and r.prev_close > 0
                 and r.bar.close is not None
                 and self.symbol_sector_map.get(r.symbol, "").upper() == sector_name.upper()
-            ][:5] or [PeerReturnWindow(peer_ticker="UNAVAILABLE", status="Missing")],
+            ][:3] or [PeerReturnWindow(peer_ticker="UNAVAILABLE", status="Missing")],
             company_vs_sector_explanation="Hydrated from official NSE ind_close_all.",
         )
 
