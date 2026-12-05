@@ -1,0 +1,404 @@
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — Unified Multi-Exchange Ingestion Orchestrator.
+
+Coordinates all live NSE and BSE connectors across the four scheduled ingest windows:
+- ingest-eod        (20:45-21:20 IST): Full settled NSE/BSE EOD Bhavcopies, MTO, REG1, Deals, Filings, Reference
+- ingest-morning    (07:20-07:55 IST): Overnight filings, REG1/bands, deals check, corporate actions
+- ingest-postmarket (16:02-16:10 IST): Post-16:00 close snapshots; EOD Bhavcopies stay fail-closed (SOP-03/04/16)
+- ingest-weekly     (06:50-07:20 Sat): Weekly shareholding, pledges, VaR margin, exchange calendar, reference refresh
+"""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from titan.ingest import (
+    bse_bhavcopy,
+    bse_data,
+    nse_deals,
+    nse_market_data,
+    nse_reports,
+    reference_data,
+)
+from titan.ingest.coverage import NineRouteCoverageBuilder
+from titan.ingest.nse_reports import IST
+from titan.ledger.watermarks import WatermarkLedger
+from titan.schemas.sop_v3_models import RouteStatus
+
+logger = logging.getLogger("titan.ingest.orchestrator")
+
+ConnectorFn = Callable[[Path], dict[str, Any]]
+
+# Datasets fetched per scheduled BSE window
+BSE_EOD_DATASETS = [
+    "announcements",
+    "delivery",
+    "bulk_block",
+    "asm",
+    "gsm",
+    "breadth",
+    "high_low",
+    "regulatory_files",
+    "security_master",
+    "corporate_actions",
+]
+
+BSE_MORNING_DATASETS = [
+    "announcements",
+    "asm",
+    "gsm",
+    "corporate_actions",
+]
+
+BSE_POSTMARKET_DATASETS = [
+    "market_quotes",
+    "announcements",
+    "high_low",
+]
+
+BSE_WEEKLY_DATASETS = [
+    "calendar",
+    "var_margin",
+    "pledges",
+    "shareholding",
+    "corporate_actions",
+    "security_master",
+]
+
+POSTMARKET_AWAITING_EOD_FEEDS = [
+    "NSE_BHAVCOPY_EOD",
+    "BSE_BHAVCOPY_EOD",
+    "NSE_INDEX_CLOSES",
+]
+
+
+def _connector_succeeded(result: dict[str, Any]) -> bool:
+    status = str(result.get("status") or "").upper()
+    return status in {
+        "COMPLETE",
+        "VALIDATED_DOWNLOAD",
+        "VALIDATED_DOWNLOADS",
+        "ALL_SELECTED_DOWNLOADS_VALIDATED",
+        "OK",
+    }
+
+
+def _build_default_plan(
+    job: str,
+    *,
+    now_ist: datetime,
+    explicit_date: str | None,
+    watermark_ledger: WatermarkLedger,
+    coverage_builder: NineRouteCoverageBuilder | None,
+) -> list[tuple[str, str, int | None, ConnectorFn]]:
+    """
+    Return ordered list of (step_name, fallback_watermark_feed, fallback_route_id, callable).
+    Each callable takes its dedicated staging subdirectory and returns its manifest dict.
+    """
+    if job == "ingest-eod":
+        return [
+            (
+                "nse_market_data",
+                "NSE_BHAVCOPY_EOD",
+                2,
+                lambda d: nse_market_data.collect(
+                    now_ist,
+                    d,
+                    explicit=explicit_date,
+                    allow_nonempty=True,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                ),
+            ),
+            (
+                "nse_reports",
+                "NSE_REG1_RESTRICTIONS",
+                9,
+                lambda d: nse_reports.fetch_nse_all_reports(
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                ),
+            ),
+            (
+                "nse_deals",
+                "NSE_BULK_BLOCK_DEALS",
+                4,
+                lambda d: nse_deals.run_nse_deals_ingest(
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                    now_ist=now_ist,
+                ),
+            ),
+            (
+                "bse_bhavcopy",
+                "BSE_BHAVCOPY_EOD",
+                2,
+                lambda d: bse_bhavcopy.run_bse_bhavcopy_ingest(
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                    allow_nonempty=True,
+                ),
+            ),
+            (
+                "bse_data",
+                "BSE_CORPORATE_ANNOUNCEMENTS",
+                1,
+                lambda d: bse_data.run_bse_data_ingest(
+                    datasets=BSE_EOD_DATASETS,
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                    allow_nonempty=True,
+                ),
+            ),
+            (
+                "reference_data",
+                "NSE_CORPORATE_ACTIONS",
+                5,
+                lambda d: reference_data.run_reference_data_ingest(
+                    now_ist=now_ist,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                ),
+            ),
+        ]
+
+    if job == "ingest-morning":
+        return [
+            (
+                "nse_reports",
+                "NSE_REG1_RESTRICTIONS",
+                9,
+                lambda d: nse_reports.fetch_nse_all_reports(
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                ),
+            ),
+            (
+                "nse_deals",
+                "NSE_BULK_BLOCK_DEALS",
+                4,
+                lambda d: nse_deals.run_nse_deals_ingest(
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                    now_ist=now_ist,
+                ),
+            ),
+            (
+                "bse_data",
+                "BSE_CORPORATE_ANNOUNCEMENTS",
+                1,
+                lambda d: bse_data.run_bse_data_ingest(
+                    datasets=BSE_MORNING_DATASETS,
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                    allow_nonempty=True,
+                ),
+            ),
+            (
+                "reference_data",
+                "NSE_CORPORATE_ACTIONS",
+                5,
+                lambda d: reference_data.run_reference_data_ingest(
+                    now_ist=now_ist,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                ),
+            ),
+        ]
+
+    if job == "ingest-postmarket":
+        return [
+            (
+                "bse_postmarket_snapshots",
+                "BSE_MARKET_QUOTES",
+                8,
+                lambda d: bse_data.run_bse_data_ingest(
+                    datasets=BSE_POSTMARKET_DATASETS,
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                    allow_nonempty=True,
+                ),
+            ),
+        ]
+
+    if job == "ingest-weekly":
+        return [
+            (
+                "reference_data",
+                "NSE_EQUITY_L_MASTER",
+                5,
+                lambda d: reference_data.run_reference_data_ingest(
+                    now_ist=now_ist,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                ),
+            ),
+            (
+                "bse_weekly",
+                "BSE_SHAREHOLDING",
+                5,
+                lambda d: bse_data.run_bse_data_ingest(
+                    datasets=BSE_WEEKLY_DATASETS,
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                    allow_nonempty=True,
+                ),
+            ),
+            (
+                "nse_reports",
+                "NSE_REG1_RESTRICTIONS",
+                9,
+                lambda d: nse_reports.fetch_nse_all_reports(
+                    explicit_date=explicit_date,
+                    output_dir=d,
+                    watermark_ledger=watermark_ledger,
+                    coverage_builder=coverage_builder,
+                ),
+            ),
+        ]
+
+    raise ValueError(f"Unsupported ingest job: {job}")
+
+
+def run_ingest_job(
+    job: str,
+    *,
+    explicit_date: str | None = None,
+    staging_root: Path = Path("data_local/staging"),
+    watermark_ledger: WatermarkLedger | None = None,
+    coverage_builder: NineRouteCoverageBuilder | None = None,
+    now_ist: datetime | None = None,
+    connectors_override: dict[str, ConnectorFn] | None = None,
+) -> dict[str, Any]:
+    """
+    Execute a scheduled SOP V3.0 ingest job with isolated connector error boundaries,
+    fail-closed SOP-03 watermark retention, and SOP-04 coverage updates.
+    """
+    clock = (now_ist or datetime.now(IST)).astimezone(IST)
+    date_tag = explicit_date or clock.strftime("%Y-%m-%d")
+    run_dir = staging_root / job / date_tag
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    wl = watermark_ledger or WatermarkLedger(Path("data_local/ledgers/watermarks.jsonl"))
+    plan = _build_default_plan(
+        job,
+        now_ist=clock,
+        explicit_date=explicit_date,
+        watermark_ledger=wl,
+        coverage_builder=coverage_builder,
+    )
+
+    summary: dict[str, Any] = {
+        "job": job,
+        "started_at_ist": clock.isoformat(),
+        "date_tag": date_tag,
+        "staging_dir": str(run_dir),
+        "steps": {},
+    }
+
+    # Post-market runs at 16:02 IST before official EOD bhavcopies publish (17:30-18:30 IST).
+    # Explicitly record EOD feeds as Unavailable so watermarks stay fail-closed (SOP-03/04/16).
+    if job == "ingest-postmarket":
+        attempt_ts = clock.isoformat()
+        for feed in POSTMARKET_AWAITING_EOD_FEEDS:
+            wl.record_attempt(
+                feed,
+                status=RouteStatus.UNAVAILABLE,
+                new_covered_through_ist=None,
+                overlap_minutes=30,
+                attempted_at_ist=attempt_ts,
+            )
+        if coverage_builder:
+            coverage_builder.record_route(
+                2,
+                status=RouteStatus.PARTIAL,
+                source="Post-market 16:02 IST close snapshots (Awaiting 17:30-18:30 IST EOD Bhavcopies)",
+            )
+            coverage_builder.record_route(
+                3,
+                status=RouteStatus.UNAVAILABLE,
+                source="Awaiting 17:30-18:30 IST exchange MTO/SCBSEALL delivery release",
+            )
+        summary["awaiting_eod_feeds"] = list(POSTMARKET_AWAITING_EOD_FEEDS)
+
+    overrides = connectors_override or {}
+    succeeded = 0
+
+    for step_name, fallback_feed, fallback_route, default_fn in plan:
+        step_dir = run_dir / step_name
+        step_dir.mkdir(parents=True, exist_ok=True)
+        fn = overrides.get(step_name, default_fn)
+        try:
+            logger.info("Running ingest step '%s' for job='%s' -> %s", step_name, job, step_dir)
+            step_res = fn(step_dir)
+            ok = _connector_succeeded(step_res)
+            if ok:
+                succeeded += 1
+            summary["steps"][step_name] = {
+                "status": step_res.get("status", "UNKNOWN"),
+                "ok": ok,
+                "staging_dir": str(step_dir),
+                "manifest": step_res,
+            }
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            logger.exception("Ingest step '%s' failed (isolated; continuing): %s", step_name, err_msg)
+            fail_ts = datetime.now(IST).isoformat()
+            wl.record_attempt(
+                fallback_feed,
+                status=RouteStatus.UNAVAILABLE,
+                new_covered_through_ist=None,
+                overlap_minutes=30,
+                attempted_at_ist=fail_ts,
+            )
+            if coverage_builder and fallback_route is not None:
+                coverage_builder.record_route(
+                    fallback_route,
+                    status=RouteStatus.UNAVAILABLE,
+                    source=f"{step_name} failed ({err_msg})",
+                )
+            summary["steps"][step_name] = {
+                "status": "FAILED",
+                "ok": False,
+                "staging_dir": str(step_dir),
+                "error": err_msg,
+            }
+
+    if job == "ingest-postmarket":
+        # SOP-04 / SOP-16: Post-market is always PRELIMINARY until EOD bhavcopies settle.
+        summary["status"] = "PRELIMINARY" if succeeded == len(plan) else "PARTIAL_OR_BLOCKED"
+    elif succeeded == len(plan):
+        summary["status"] = "COMPLETE"
+    elif succeeded > 0:
+        summary["status"] = "PARTIAL"
+    else:
+        summary["status"] = "FAILED"
+
+    summary["finished_at_ist"] = datetime.now(IST).isoformat()
+    (run_dir / "ingest_summary.json").write_text(
+        json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"
+    )
+    return summary

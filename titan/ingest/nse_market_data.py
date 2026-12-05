@@ -1,0 +1,358 @@
+"""Exact-date NSE final equity/delivery and index files (SOP-03, SOP-04, SOP-08, SOP-16).
+
+One attempt per required date, strict nsearchives.nseindia.com origin check, no older-date fallback.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import os
+import urllib.request
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse
+from pydantic import BaseModel
+
+from titan.features.market_metrics import DailyOhlcvBar, OhlcvValidationResult, validate_ohlcv_bar
+from titan.ingest.coverage import NineRouteCoverageBuilder
+from titan.ingest.nse_reports import CALENDAR_SOURCES, IST, select_date
+from titan.ledger.watermarks import WatermarkLedger
+from titan.schemas.sop_v3_models import RouteStatus
+
+
+class NseEquityDeliveryRow(BaseModel):
+    """Parsed single-security row from NSE sec_bhavdata_full_DDMMYYYY.csv."""
+
+    symbol: str
+    series: str
+    session_date: str
+    prev_close: float | None = None
+    bar: DailyOhlcvBar
+    validation: OhlcvValidationResult
+    delivery_qty: int | None = None
+    delivery_pct: float | None = None
+    turnover_lacs: float | None = None
+    no_of_trades: int | None = None
+
+
+class NseIndexCloseRow(BaseModel):
+    """Parsed single-index row from NSE ind_close_all_DDMMYYYY.csv."""
+
+    index_name: str
+    session_date: str
+    open_value: float | None = None
+    high_value: float | None = None
+    low_value: float | None = None
+    close_value: float
+    points_change: float | None = None
+    change_pct: float | None = None
+
+
+def _parse_float(raw: str | None) -> float | None:
+    val = (raw or "").strip()
+    if not val or val == "-":
+        return None
+    try:
+        return float(val.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _parse_int(raw: str | None) -> int | None:
+    val = (raw or "").strip()
+    if not val or val == "-":
+        return None
+    try:
+        return int(float(val.replace(",", "")))
+    except ValueError:
+        return None
+
+
+def plan(now: datetime, explicit: str | None = None) -> tuple[date, str, list[tuple[str, str, str]]]:
+    day, gate = select_date(now, explicit)
+    return (
+        day,
+        gate,
+        [
+            (
+                "equity_delivery",
+                "sec_bhavdata_full_" + day.strftime("%d%m%Y") + ".csv",
+                "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_"
+                + day.strftime("%d%m%Y")
+                + ".csv",
+            ),
+            (
+                "indices",
+                "ind_close_all_" + day.strftime("%d%m%Y") + ".csv",
+                "https://nsearchives.nseindia.com/content/indices/ind_close_all_"
+                + day.strftime("%d%m%Y")
+                + ".csv",
+            ),
+        ],
+    )
+
+
+def validate(body: bytes, kind: str, day: date) -> dict[str, Any]:
+    rows = [
+        {k.strip(): str(v or "").strip() for k, v in r.items() if k is not None}
+        for r in csv.DictReader(io.StringIO(body.decode("utf-8-sig")))
+    ]
+    if not rows:
+        raise ValueError("Empty CSV; no coverage inferred")
+    fields = (
+        {
+            "SYMBOL",
+            "SERIES",
+            "DATE1",
+            "PREV_CLOSE",
+            "OPEN_PRICE",
+            "HIGH_PRICE",
+            "LOW_PRICE",
+            "CLOSE_PRICE",
+            "TTL_TRD_QNTY",
+            "DELIV_QTY",
+        }
+        if kind == "equity_delivery"
+        else {"Index Name", "Index Date", "Closing Index Value"}
+    )
+    if not fields <= rows[0].keys():
+        raise ValueError("Required columns missing; not a valid report")
+    col, fmt = ("DATE1", "%d-%b-%Y") if kind == "equity_delivery" else ("Index Date", "%d-%m-%Y")
+    if any(datetime.strptime(r[col], fmt).date() != day for r in rows):
+        raise ValueError("Wrong or mixed source dates")
+    return dict(
+        rows=len(rows),
+        bytes=len(body),
+        sha256=hashlib.sha256(body).hexdigest(),
+        source_date=str(day),
+        scope="Date/schema validated; corporate-action, metric and instrument-quality checks still required",
+    )
+
+
+def parse_equity_delivery_csv(body: bytes) -> list[NseEquityDeliveryRow]:
+    """
+    Parse validated sec_bhavdata_full CSV bytes into SOP V3.0 DailyOhlcvBar + delivery records.
+    Malformed OHLCV rows are quarantined via validate_ohlcv_bar rather than raising.
+    """
+    rows = [
+        {k.strip(): str(v or "").strip() for k, v in r.items() if k is not None}
+        for r in csv.DictReader(io.StringIO(body.decode("utf-8-sig")))
+    ]
+    parsed: list[NseEquityDeliveryRow] = []
+    for r in rows:
+        session_dt = datetime.strptime(r["DATE1"], "%d-%b-%Y").date().isoformat()
+        bar = DailyOhlcvBar(
+            session_date=session_dt,
+            open=_parse_float(r.get("OPEN_PRICE")),
+            high=_parse_float(r.get("HIGH_PRICE")),
+            low=_parse_float(r.get("LOW_PRICE")),
+            close=_parse_float(r.get("CLOSE_PRICE")),
+            volume=_parse_int(r.get("TTL_TRD_QNTY")),
+        )
+        validation = validate_ohlcv_bar(bar)
+        parsed.append(
+            NseEquityDeliveryRow(
+                symbol=r["SYMBOL"].upper(),
+                series=r["SERIES"].upper(),
+                session_date=session_dt,
+                prev_close=_parse_float(r.get("PREV_CLOSE")),
+                bar=bar,
+                validation=validation,
+                delivery_qty=_parse_int(r.get("DELIV_QTY")),
+                delivery_pct=_parse_float(r.get("DELIV_PER")),
+                turnover_lacs=_parse_float(r.get("TURNOVER_LACS")),
+                no_of_trades=_parse_int(r.get("NO_OF_TRADES")),
+            )
+        )
+    return parsed
+
+
+def parse_indices_close_csv(body: bytes) -> dict[str, NseIndexCloseRow]:
+    """Parse validated ind_close_all CSV bytes into an uppercase-keyed index close map."""
+    rows = [
+        {k.strip(): str(v or "").strip() for k, v in r.items() if k is not None}
+        for r in csv.DictReader(io.StringIO(body.decode("utf-8-sig")))
+    ]
+    out: dict[str, NseIndexCloseRow] = {}
+    for r in rows:
+        close_val = _parse_float(r.get("Closing Index Value"))
+        if close_val is None:
+            continue
+        session_dt = datetime.strptime(r["Index Date"], "%d-%m-%Y").date().isoformat()
+        name = r["Index Name"].strip()
+        out[name.upper()] = NseIndexCloseRow(
+            index_name=name,
+            session_date=session_dt,
+            open_value=_parse_float(r.get("Open Index Value")),
+            high_value=_parse_float(r.get("High Index Value")),
+            low_value=_parse_float(r.get("Low Index Value")),
+            close_value=close_val,
+            points_change=_parse_float(r.get("Points Change")),
+            change_pct=_parse_float(r.get("Change(%)")),
+        )
+    return out
+
+
+def _fetch_all_playwright(items: list[tuple[str, str, str]]) -> dict[str, tuple[bytes | None, Exception | None]]:
+    from playwright.sync_api import sync_playwright
+
+    headless_mode = os.getenv("PLAYWRIGHT_HEADLESS", "false").lower() == "true"
+    results: dict[str, tuple[bytes | None, Exception | None]] = {}
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=headless_mode,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+        )
+        context = browser.new_context()
+        page = context.new_page()
+        try:
+            page.goto("https://www.nseindia.com/all-reports", wait_until="domcontentloaded", timeout=60000)
+            for kind, _name, url in items:
+                try:
+                    response = context.request.get(url, timeout=60000)
+                    if response.status != 200:
+                        raise ValueError("HTTP " + str(response.status))
+                    parsed = urlparse(response.url)
+                    if parsed.scheme != "https" or parsed.hostname != "nsearchives.nseindia.com":
+                        raise ValueError("Unexpected source redirect")
+                    body = response.body()
+                    if len(body) > 50_000_000:
+                        raise ValueError("Oversized report")
+                    results[kind] = (body, None)
+                except Exception as exc:
+                    results[kind] = (None, exc)
+        finally:
+            browser.close()
+    return results
+
+
+def collect(
+    now: datetime,
+    out: Path | str,
+    explicit: str | None = None,
+    opener: Callable[..., Any] | None = None,
+    *,
+    allow_nonempty: bool = True,
+    watermark_ledger: WatermarkLedger | None = None,
+    coverage_builder: NineRouteCoverageBuilder | None = None,
+) -> dict[str, Any]:
+    """
+    Acquire exact-date NSE sec_bhavdata_full and ind_close_all CSVs, validating dates/schema
+    and updating SOP-03 WatermarkLedger (fail-closed) + SOP-04 Routes 2, 3, and 8.
+    """
+    out_dir = Path(out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not allow_nonempty and any(out_dir.iterdir()):
+        raise ValueError("Use empty output directory")
+
+    manifest: dict[str, Any] = dict(
+        started_at=now.isoformat(),
+        run_id=os.getenv("GITHUB_RUN_ID"),
+        attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
+        commit=os.getenv("GITHUB_SHA"),
+        calendar_sources=CALENDAR_SOURCES,
+        retry_policy="NONE",
+        publication_timestamp=None,
+        datasets=[],
+    )
+    dataset_status_map: dict[str, str] = {}
+
+    try:
+        day, gate, items = plan(now, explicit)
+        manifest.update(report_date=str(day), publication_status=gate)
+        if gate == "PENDING_PUBLICATION_WINDOW":
+            manifest["status"] = gate
+            return manifest
+
+        pw_results = _fetch_all_playwright(items) if opener is None else None
+        for kind, name, url in items:
+            rec: dict[str, Any] = dict(
+                dataset=kind,
+                file=name,
+                source=url,
+                required_date=str(day),
+                retrieval_utc=datetime.now(IST).astimezone(timezone.utc).isoformat(),
+            )
+            try:
+                if opener is not None:
+                    with opener(
+                        urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
+                        timeout=60,
+                    ) as response:
+                        parsed = urlparse(response.geturl())
+                        if parsed.scheme != "https" or parsed.hostname != "nsearchives.nseindia.com":
+                            raise ValueError("Unexpected source redirect")
+                        body = response.read(50_000_001)
+                    if len(body) > 50_000_000:
+                        raise ValueError("Oversized report")
+                else:
+                    assert pw_results is not None
+                    body, err = pw_results[kind]
+                    if err is not None:
+                        raise err
+                    assert body is not None
+
+                rec.update(validate(body, kind, day))
+                tmp = out_dir / (name + ".part")
+                tmp.write_bytes(body)
+                tmp.replace(out_dir / name)
+                rec["status"] = "VALIDATED_DATED_CSV"
+            except Exception as exc:
+                rec.update(status="UNAVAILABLE_REQUIRED_DATE", error=f"{type(exc).__name__}: {exc}")
+            dataset_status_map[kind] = rec["status"]
+            manifest["datasets"].append(rec)
+
+        manifest["status"] = (
+            "VALIDATED_DOWNLOADS"
+            if all(r["status"] == "VALIDATED_DATED_CSV" for r in manifest["datasets"])
+            else "PARTIAL_OR_BLOCKED"
+        )
+    except Exception as exc:
+        manifest.update(status="BLOCKED", error=f"{type(exc).__name__}: {exc}")
+    finally:
+        finished_ist = datetime.now(IST).isoformat()
+        manifest["finished_at"] = finished_ist
+        (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+        eq_ok = dataset_status_map.get("equity_delivery") == "VALIDATED_DATED_CSV"
+        idx_ok = dataset_status_map.get("indices") == "VALIDATED_DATED_CSV"
+
+        if watermark_ledger:
+            watermark_ledger.record_attempt(
+                "NSE_BHAVCOPY_EOD",
+                status=RouteStatus.DONE if eq_ok else RouteStatus.UNAVAILABLE,
+                new_covered_through_ist=finished_ist if eq_ok else None,
+                overlap_minutes=30,
+                attempted_at_ist=finished_ist,
+            )
+            watermark_ledger.record_attempt(
+                "NSE_INDEX_CLOSES",
+                status=RouteStatus.DONE if idx_ok else RouteStatus.UNAVAILABLE,
+                new_covered_through_ist=finished_ist if idx_ok else None,
+                overlap_minutes=30,
+                attempted_at_ist=finished_ist,
+            )
+
+        if coverage_builder:
+            eq_status = RouteStatus.DONE if eq_ok else RouteStatus.UNAVAILABLE
+            idx_status = RouteStatus.DONE if idx_ok else RouteStatus.UNAVAILABLE
+            coverage_builder.record_route(
+                2,
+                status=eq_status,
+                source=f"NSE sec_bhavdata_full ({dataset_status_map.get('equity_delivery', manifest.get('status'))})",
+            )
+            coverage_builder.record_route(
+                3,
+                status=eq_status,
+                source=f"NSE sec_bhavdata_full Delivery ({dataset_status_map.get('equity_delivery', manifest.get('status'))})",
+            )
+            coverage_builder.record_route(
+                8,
+                status=idx_status,
+                source=f"NSE ind_close_all ({dataset_status_map.get('indices', manifest.get('status'))})",
+            )
+
+    return manifest

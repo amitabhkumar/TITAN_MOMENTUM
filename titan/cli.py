@@ -6,6 +6,7 @@ import logging
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from titan.common.calendar_gate import evaluate_calendar_gate, mark_completed
@@ -18,8 +19,9 @@ from titan.ingest.coverage import (
     NineRouteCoverageBuilder,
     determine_report_completeness,
 )
+from titan.ingest.orchestrator import ConnectorFn, run_ingest_job
 from titan.ledger.watermarks import WatermarkLedger
-from titan.outcomes.failures import FailureLedger, summarize_failures_by_category
+from titan.outcomes.failures import FailureLedger
 from titan.outcomes.recall import MarketMoverEntry, evaluate_missed_mover_recall
 from titan.outcomes.reconcile import OutcomeLedger, summarize_cohort_performance
 from titan.pipeline.morning import PreOpenObservation, resolve_parent_evening_run
@@ -57,15 +59,15 @@ logging.basicConfig(
 logger = logging.getLogger("titan.cli")
 
 VALID_JOBS = {
-    # Scheduled SOP V3.0 Cloud Run Jobs (5-10 min pre-window)
-    "ingest-eod": "21:20 IST | Fetch NSE/BSE EOD, REG1, Deals, Announcements, Global Cues",
-    "pipeline-evening": "21:50 IST | Build Evening Digest + Same-Cutoff Baseline + Prep PDF",
-    "ingest-morning": "08:05 IST | Fetch Overnight Announcements, Bands, fo_secban, Global Cues",
-    "pipeline-morning": "08:20 IST | Build Morning Digest + Inherited Evening Warnings + Prep PDF",
-    "ingest-postmarket": "16:05 IST | Fetch Final NSE/BSE Bhavcopies + Official Index Closes",
-    "pipeline-postmarket": "16:22 IST | Run H1-H5 Reconciliation, Top-20 Recall, Failure Queue + PDF",
-    "ingest-weekly": "07:15 Sat | Refresh Weekly Shareholding, VaR Margin, Exchange Calendar",
-    "pipeline-weekly": "07:50 Sat | Run Weekly & Cumulative Strategy Review JSON + PDF",
+    # Scheduled SOP V3.0 Cloud Run Jobs (Downloads start AFTER exchange release; 100% ready 12-15m BEFORE scan)
+    "ingest-eod": "20:45-21:20 IST (35m) | Fetch settled NSE/BSE EOD Bhavcopy, MTO Delivery, REG1, Deals, Filings",
+    "pipeline-evening": "21:20-21:45 IST (Ready 15m before 22:00) | Evening Digest + Same-Cutoff Baseline + Freeze/PDF",
+    "ingest-morning": "07:20-07:55 IST (35m) | Fetch Overnight Filings, Bands, fo_secban, Global Cues",
+    "pipeline-morning": "07:55-08:15 IST (Ready 15m before 08:30) | Morning Digest + Continuity + Freeze/PDF",
+    "ingest-postmarket": "16:02-16:10 IST (Post-16:00 close) | Fetch Official Index Closes + Close Snapshots",
+    "pipeline-postmarket": "16:10-16:18 IST (Ready 12m before 16:30) | H1-H5 Reconcile + Top-20 Recall + Freeze/PDF",
+    "ingest-weekly": "06:50-07:20 Sat (30m) | Refresh Weekly Shareholding, VaR Margin, Exchange Calendar",
+    "pipeline-weekly": "07:20-07:45 Sat (Ready 15m before 08:00) | Weekly & Cumulative Review + Freeze/PDF",
     # Manual SOP V3.0 Commands
     "reconcile": "Manual | Reconcile specific date (--date YYYY-MM-DD)",
     "audit-missed-mover": "Manual | Independent Top-20 missed-mover audit (--date YYYY-MM-DD)",
@@ -84,6 +86,13 @@ JOB_TO_MODE: dict[str, RunMode] = {
     "reconcile": RunMode.MANUAL_AUDIT,
     "audit-missed-mover": RunMode.MANUAL_AUDIT,
     "trace-source": RunMode.MANUAL_AUDIT,
+}
+
+PIPELINE_TO_INGEST_JOB: dict[str, str] = {
+    "pipeline-evening": "ingest-eod",
+    "pipeline-morning": "ingest-morning",
+    "pipeline-postmarket": "ingest-postmarket",
+    "pipeline-weekly": "ingest-weekly",
 }
 
 INGEST_FEEDS_BY_JOB: dict[str, tuple[str, ...]] = {
@@ -131,11 +140,51 @@ def _load_prior_frozen_reports(frozen_dir: Path) -> list[TitanRunReport]:
     return reports
 
 
+def _serialize_route_matrix(cov_builder: NineRouteCoverageBuilder) -> list[dict[str, Any]]:
+    matrix = cov_builder.build_matrix()
+    serialized: list[dict[str, Any]] = []
+    for idx, entry in enumerate(matrix, start=1):
+        dumped = entry.model_dump(mode="json")
+        serialized.append(
+            {
+                "route_id": idx,
+                "status": entry.status.value,
+                "source": dumped.get("source") or dumped.get("source_used") or "",
+            }
+        )
+    return serialized
+
+
+def _load_staged_route_coverage(
+    cov_builder: NineRouteCoverageBuilder,
+    *,
+    staging_dir: Path,
+    ingest_job: str,
+    session_date: str,
+) -> bool:
+    cov_file = staging_dir / ingest_job / session_date / "routes_coverage.json"
+    if not cov_file.exists():
+        return False
+    try:
+        items = json.loads(cov_file.read_text(encoding="utf-8"))
+        for item in items:
+            route_id = int(item["route_id"])
+            status = RouteStatus(item["status"])
+            source = str(item.get("source") or f"Staged {ingest_job}")
+            cov_builder.record_route(route_id, status=status, source=source)
+        return True
+    except Exception as exc:
+        logger.warning("Failed to load staged route coverage '%s': %s", cov_file, exc)
+        return False
+
+
 def _run_ingest_job(
     job: str,
     target_date: str | None,
     *,
     watermark_ledger: WatermarkLedger,
+    staging_dir: Path = DEFAULT_STAGING_DIR,
+    connectors_override: dict[str, ConnectorFn] | None = None,
 ) -> int:
     mode = JOB_TO_MODE[job]
     gate = evaluate_calendar_gate(mode, target_date)
@@ -157,36 +206,36 @@ def _run_ingest_job(
         )
         return 0
 
-    feeds = INGEST_FEEDS_BY_JOB[job]
-    for feed in feeds:
-        resume_from = watermark_ledger.get_resume_window_start(
-            feed, overlap_minutes=30, reference_now_ist=now_ist
-        )
-        # Fail-closed SOP-03: until Phase 3 live exchange connectors are attached,
-        # record attempt as Unavailable so last_successful_coverage never advances prematurely.
-        wm = watermark_ledger.record_attempt(
-            feed,
-            status=RouteStatus.UNAVAILABLE,
-            overlap_minutes=30,
-            attempted_at_ist=now_ist.isoformat(),
-        )
-        logger.info(
-            "SOP-03 Feed='%s' | resume_from=%s | status=%s | retained_coverage=%s",
-            feed,
-            resume_from.isoformat(),
-            wm.status.value,
-            wm.last_successful_coverage,
-        )
+    cov_builder = NineRouteCoverageBuilder(default_window=gate.cutoff_time_ist)
+    summary = run_ingest_job(
+        job,
+        explicit_date=target_date,
+        staging_root=staging_dir,
+        watermark_ledger=watermark_ledger,
+        coverage_builder=cov_builder,
+        now_ist=now_ist,
+        connectors_override=connectors_override,
+    )
+
+    # Persist 9-route coverage matrix under session_date for the paired pipeline-* job
+    cov_dir = staging_dir / job / gate.session_date
+    cov_dir.mkdir(parents=True, exist_ok=True)
+    (cov_dir / "routes_coverage.json").write_text(
+        json.dumps(_serialize_route_matrix(cov_builder), indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     completed_gate = mark_completed(gate)
     logger.info(
-        "Completed '%s' for %s | start=%s | end=%s",
+        "Completed '%s' for %s | status=%s | staging=%s | start=%s | end=%s",
         job,
         completed_gate.session_date,
+        summary["status"],
+        summary["staging_dir"],
         completed_gate.start_time_ist,
         completed_gate.completion_time_ist,
     )
-    return 0
+    return 0 if summary["status"] in ("COMPLETE", "PRELIMINARY") else 1
 
 
 def _run_formal_pipeline_job(
@@ -199,6 +248,7 @@ def _run_formal_pipeline_job(
     outcome_ledger: OutcomeLedger,
     failure_ledger: FailureLedger,
     weekly_ledger: WeeklyReviewLedger,
+    staging_dir: Path = DEFAULT_STAGING_DIR,
 ) -> int:
     mode = JOB_TO_MODE[job]
     gate = evaluate_calendar_gate(mode, target_date)
@@ -221,7 +271,22 @@ def _run_formal_pipeline_job(
                 status=RouteStatus.DONE,
                 source="Append-Only V3.0 Outcome, Recall, Failure & Freeze Ledgers",
             )
-    # Otherwise unrecorded routes fail-closed to Unavailable -> PRELIMINARY completeness (SOP-04)
+    else:
+        paired_ingest = PIPELINE_TO_INGEST_JOB.get(job)
+        if paired_ingest:
+            loaded = _load_staged_route_coverage(
+                cov_builder,
+                staging_dir=staging_dir,
+                ingest_job=paired_ingest,
+                session_date=session_date,
+            )
+            if loaded:
+                logger.info(
+                    "SOP-04 Loaded staged route coverage from '%s' for %s.",
+                    paired_ingest,
+                    session_date,
+                )
+        # Unrecorded or failed routes remain fail-closed Unavailable -> PRELIMINARY (SOP-04)
 
     routes_matrix = cov_builder.build_matrix()
     completeness = determine_report_completeness(routes_matrix, pending_items=[])
@@ -323,7 +388,7 @@ def _run_formal_pipeline_job(
         for cid in extract_carry_forward_deliveries(prior_reports)
         if cid != basename
     ]
-    final_report, pdf_res = deliver_and_verify_pdf(
+    _final_report, pdf_res = deliver_and_verify_pdf(
         frozen_report,
         storage=pdf_storage,
         carry_forward_ids=carry_forward_ids,
@@ -348,6 +413,7 @@ def _run_manual_command(
     outcome_ledger: OutcomeLedger,
     failure_ledger: FailureLedger,
     frozen_dir: Path,
+    staging_dir: Path = DEFAULT_STAGING_DIR,
 ) -> int:
     gate = evaluate_calendar_gate(RunMode.MANUAL_AUDIT, target_date)
     session_date = gate.session_date
@@ -367,7 +433,7 @@ def _run_manual_command(
         return 0
 
     if job == "audit-missed-mover":
-        staging_file = DEFAULT_STAGING_DIR / session_date / "market_entries.json"
+        staging_file = staging_dir / session_date / "market_entries.json"
         entries: list[MarketMoverEntry] = []
         if staging_file.exists():
             raw_list = json.loads(staging_file.read_text(encoding="utf-8"))
@@ -416,7 +482,14 @@ def _run_manual_command(
     return 2
 
 
-def dispatch(job: str, target_date: str | None, ticker: str | None, dry_run: bool) -> int:
+def dispatch(
+    job: str,
+    target_date: str | None,
+    ticker: str | None,
+    dry_run: bool,
+    *,
+    staging_dir: Path = DEFAULT_STAGING_DIR,
+) -> int:
     start_ist = datetime.now(IST)
     logger.info(
         "TITAN SOP %s | Starting job='%s' | start_ist=%s | target_date=%s | dry_run=%s",
@@ -443,6 +516,7 @@ def dispatch(job: str, target_date: str | None, ticker: str | None, dry_run: boo
             job,
             target_date,
             watermark_ledger=watermark_ledger,
+            staging_dir=staging_dir,
         )
 
     if job.startswith("pipeline-"):
@@ -455,6 +529,7 @@ def dispatch(job: str, target_date: str | None, ticker: str | None, dry_run: boo
             outcome_ledger=outcome_ledger,
             failure_ledger=failure_ledger,
             weekly_ledger=weekly_ledger,
+            staging_dir=staging_dir,
         )
 
     return _run_manual_command(
@@ -465,6 +540,7 @@ def dispatch(job: str, target_date: str | None, ticker: str | None, dry_run: boo
         outcome_ledger=outcome_ledger,
         failure_ledger=failure_ledger,
         frozen_dir=DEFAULT_FROZEN_DIR,
+        staging_dir=staging_dir,
     )
 
 
@@ -491,6 +567,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional ticker symbol (for trace-source).",
     )
     parser.add_argument(
+        "--staging-dir",
+        type=Path,
+        default=DEFAULT_STAGING_DIR,
+        help="Optional local staging directory root.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate CLI, schema lock, and environment without executing external calls.",
@@ -506,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         target_date=args.target_date,
         ticker=args.ticker,
         dry_run=args.dry_run,
+        staging_dir=args.staging_dir,
     )
 
 

@@ -1,0 +1,482 @@
+"""TITAN MOMENTUM SOP V3.0 (Rev 1) — NSE Reference Data Fetcher (SOP-03, SOP-04, SOP-05, SOP-08).
+
+Acquires and stages locally:
+1. EQUITY_L.csv            (NSE master equity & ISIN list)
+2. symbol_sector_map.csv   (18 NSE sectoral index constituents -> exact index_name in ind_close_all)
+3. etf_list_DDMMYYYY.csv   (Official NSE ETF exclusion list)
+4. ca_feed_DDMMYYYY.csv    (NSE corporate actions with verified split/bonus price_factor & rights review flag)
+
+Each fetch is isolated so partial upstream throttling never blocks remaining feeds.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+import requests
+
+from titan.features.universe import UniverseRegistry
+from titan.ingest.coverage import NineRouteCoverageBuilder
+from titan.ledger.watermarks import WatermarkLedger
+from titan.schemas.sop_v3_models import RouteStatus
+
+IST = ZoneInfo("Asia/Kolkata")
+
+NSE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/csv,application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/",
+}
+
+# Exact (slug, exact index_name in ind_close_all_*.csv) pairs
+SECTOR_INDICES: list[tuple[str, str]] = [
+    ("niftyauto", "Nifty Auto"),
+    ("niftybank", "Nifty Bank"),
+    ("niftyfinancialservices", "Nifty Financial Services"),
+    ("niftyfmcg", "Nifty FMCG"),
+    ("niftyit", "Nifty IT"),
+    ("niftymedia", "Nifty Media"),
+    ("niftymetal", "Nifty Metal"),
+    ("niftypharma", "Nifty Pharma"),
+    ("niftypsubank", "Nifty PSU Bank"),
+    ("niftyprivatebank", "Nifty Private Bank"),
+    ("niftyrealty", "Nifty Realty"),
+    ("niftyhealthcare", "Nifty Healthcare Index"),
+    ("niftyconsumerdurables", "Nifty Consumer Durables"),
+    ("niftyoilgas", "Nifty Oil & Gas"),
+    ("niftyenergy", "Nifty Energy"),
+    ("niftyinfra", "Nifty Infrastructure"),
+    ("niftycommodities", "Nifty Commodities"),
+    ("niftypse", "Nifty PSE"),
+]
+
+UploaderFn = Callable[[str, bytes, str], str]
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _dicts_to_csv_bytes(rows: list[dict[str, Any]], fieldnames: list[str]) -> bytes:
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
+def _parse_ex_date(raw: str) -> str | None:
+    s = raw.strip()
+    if not s or s == "-":
+        return None
+    for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d %b %Y", "%d-%B-%Y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def make_nse_session() -> requests.Session:
+    sess = requests.Session()
+    sess.headers.update(NSE_HEADERS)
+    try:
+        sess.get("https://www.nseindia.com/", timeout=20)
+    except Exception:
+        pass
+    return sess
+
+
+def parse_ca_purpose(purpose: str) -> tuple[str, float | None, bool]:
+    """Return (ca_type, price_factor, needs_manual_review).
+
+    Split (F_old -> F_new): price_factor = F_new / F_old  (e.g. Rs 10 -> Rs 1 = 0.1)
+    Bonus (a:b = a new for b held): price_factor = b / (a + b) (e.g. 1:1 = 0.5)
+    Rights: flagged needs_manual_review=True (never silently adjusted).
+    """
+    p = str(purpose or "").strip()
+    pl = p.lower()
+
+    if "rights" in pl:
+        return ("rights", None, True)
+
+    if "split" in pl or "sub-division" in pl or "sub division" in pl:
+        m = re.search(
+            r"from\s*(?:rs\.?|re\.?|inr)?\s*(\d+(?:\.\d+)?)\s*/?-?.*?to\s*(?:rs\.?|re\.?|inr)?\s*(\d+(?:\.\d+)?)",
+            pl,
+        )
+        if m:
+            f_old, f_new = float(m.group(1)), float(m.group(2))
+            if f_old > 0 and f_new > 0 and f_new != f_old:
+                return ("split", round(f_new / f_old, 8), False)
+        return ("split", None, True)
+
+    if "bonus" in pl:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)", pl)
+        if m:
+            a, b = float(m.group(1)), float(m.group(2))
+            if (a + b) > 0:
+                return ("bonus", round(b / (a + b), 8), False)
+        return ("bonus", None, True)
+
+    return ("other", None, False)
+
+
+def fetch_equity_l(
+    sess: requests.Session,
+    output_dir: Path,
+    *,
+    uploader: UploaderFn | None = None,
+) -> dict[str, Any]:
+    url = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+    r = sess.get(url, headers=NSE_HEADERS, timeout=30)
+    r.raise_for_status()
+    raw = r.content
+    rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+    if not rows:
+        raise RuntimeError("EQUITY_L.csv returned 0 rows.")
+
+    out_path = output_dir / "EQUITY_L.csv"
+    out_path.write_bytes(raw)
+    result: dict[str, Any] = {
+        "status": "ok",
+        "file": "EQUITY_L.csv",
+        "path": str(out_path),
+        "rows": len(rows),
+        "sha256": _sha256(raw),
+        "source_url": url,
+    }
+    if uploader:
+        result["remote_id"] = uploader("EQUITY_L.csv", raw, "text/csv")
+    return result
+
+
+def fetch_symbol_sector_map(
+    sess: requests.Session,
+    output_dir: Path,
+    today_iso: str,
+    *,
+    uploader: UploaderFn | None = None,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
+    loaded_indices: list[str] = []
+    failed_indices: list[str] = []
+
+    for slug, index_name in SECTOR_INDICES:
+        url = f"https://nsearchives.nseindia.com/content/indices/ind_{slug}list.csv"
+        try:
+            r = sess.get(url, headers=NSE_HEADERS, timeout=20)
+            if r.status_code != 200 or not r.content:
+                failed_indices.append(f"{index_name} (HTTP {r.status_code})")
+                continue
+            reader = csv.DictReader(io.StringIO(r.content.decode("utf-8-sig")))
+            raw_fields = reader.fieldnames or []
+            norm_map = {
+                re.sub(r"[^A-Z0-9]+", "_", str(c).strip().upper()).strip("_"): c
+                for c in raw_fields
+            }
+            sym_col = norm_map.get("SYMBOL")
+            isin_col = (
+                norm_map.get("ISIN_CODE")
+                or norm_map.get("ISIN")
+                or norm_map.get("ISIN_NUMBER")
+            )
+            if not sym_col:
+                failed_indices.append(f"{index_name} (no SYMBOL col)")
+                continue
+            loaded_indices.append(index_name)
+            for rec in reader:
+                sym = str(rec.get(sym_col) or "").strip().upper()
+                if not sym or sym == "NAN" or sym in seen_symbols:
+                    continue
+                seen_symbols.add(sym)
+                rows.append(
+                    {
+                        "symbol": sym,
+                        "isin": str(rec.get(isin_col) or "").strip().upper() if isin_col else "",
+                        "sector_index_name": index_name,
+                        "sector_effective_date": today_iso,
+                        "source_url": url,
+                    }
+                )
+        except Exception as exc:
+            failed_indices.append(f"{index_name} ({exc})")
+
+    if not rows:
+        raise RuntimeError(f"No sector constituent CSVs loaded. Failures: {failed_indices}")
+
+    fieldnames = ["symbol", "isin", "sector_index_name", "sector_effective_date", "source_url"]
+    raw = _dicts_to_csv_bytes(rows, fieldnames)
+    out_path = output_dir / "symbol_sector_map.csv"
+    out_path.write_bytes(raw)
+    result: dict[str, Any] = {
+        "status": "ok",
+        "file": "symbol_sector_map.csv",
+        "path": str(out_path),
+        "unique_symbols": len(rows),
+        "indices_loaded": len(loaded_indices),
+        "indices_failed": failed_indices,
+        "sha256": _sha256(raw),
+    }
+    if uploader:
+        result["remote_id"] = uploader("symbol_sector_map.csv", raw, "text/csv")
+    return result
+
+
+def fetch_etf_list(
+    sess: requests.Session,
+    output_dir: Path,
+    ddmmyyyy: str,
+    *,
+    uploader: UploaderFn | None = None,
+) -> dict[str, Any]:
+    url = "https://www.nseindia.com/api/etf"
+    r = sess.get(url, timeout=30)
+    r.raise_for_status()
+    payload = r.json()
+    data = payload.get("data", []) if isinstance(payload, dict) else []
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in data:
+        sym = str(item.get("symbol") or "").strip().upper()
+        if sym and sym not in seen:
+            seen.add(sym)
+            rows.append(
+                {
+                    "SYMBOL": sym,
+                    "UNDERLYING_SYMBOL": str(item.get("assets") or "").strip(),
+                    "SECURITY_NAME": str((item.get("meta") or {}).get("companyName") or "").strip(),
+                }
+            )
+    if not rows:
+        raise RuntimeError("NSE /api/etf returned 0 rows.")
+
+    fname = f"etf_list_{ddmmyyyy}.csv"
+    raw = _dicts_to_csv_bytes(rows, ["SYMBOL", "UNDERLYING_SYMBOL", "SECURITY_NAME"])
+    out_path = output_dir / fname
+    out_path.write_bytes(raw)
+    result: dict[str, Any] = {
+        "status": "ok",
+        "file": fname,
+        "path": str(out_path),
+        "rows": len(rows),
+        "sha256": _sha256(raw),
+        "source_url": url,
+    }
+    if uploader:
+        result["remote_id"] = uploader(fname, raw, "text/csv")
+    return result
+
+
+def fetch_ca_feed(
+    sess: requests.Session,
+    output_dir: Path,
+    ddmmyyyy: str,
+    now_ist: datetime,
+    *,
+    uploader: UploaderFn | None = None,
+) -> dict[str, Any]:
+    from_dt = (now_ist - timedelta(days=100)).strftime("%d-%m-%Y")
+    to_dt = (now_ist + timedelta(days=14)).strftime("%d-%m-%Y")
+    url = (
+        f"https://www.nseindia.com/api/corporates-corporateActions"
+        f"?index=equities&from_date={from_dt}&to_date={to_dt}"
+    )
+    r = sess.get(url, timeout=30)
+    r.raise_for_status()
+    items = r.json()
+    if not isinstance(items, list):
+        raise RuntimeError("Unexpected NSE corporateActions response format.")
+
+    rows: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for it in items:
+        sym = str(it.get("symbol") or "").strip().upper()
+        ex_raw = str(it.get("exDate") or "").strip()
+        purpose = str(it.get("subject") or it.get("purpose") or "").strip()
+        if not sym or not ex_raw or ex_raw == "-":
+            continue
+        ca_type, factor, manual_rev = parse_ca_purpose(purpose)
+        if ca_type == "other":
+            continue
+        ex_iso = _parse_ex_date(ex_raw)
+        if not ex_iso:
+            continue
+        dedup_key = (sym, ex_iso, ca_type)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        rows.append(
+            {
+                "symbol": sym,
+                "isin": str(it.get("isin") or "").strip().upper(),
+                "ex_date": ex_iso,
+                "purpose": purpose,
+                "price_factor": "" if factor is None else factor,
+                "ca_type": ca_type,
+                "needs_manual_review": manual_rev,
+                "source_url": url,
+            }
+        )
+
+    fname = f"ca_feed_{ddmmyyyy}.csv"
+    fieldnames = [
+        "symbol",
+        "isin",
+        "ex_date",
+        "purpose",
+        "price_factor",
+        "ca_type",
+        "needs_manual_review",
+        "source_url",
+    ]
+    raw = _dicts_to_csv_bytes(rows, fieldnames)
+    out_path = output_dir / fname
+    out_path.write_bytes(raw)
+    auto_adjustable = sum(1 for row in rows if not row["needs_manual_review"])
+    result: dict[str, Any] = {
+        "status": "ok",
+        "file": fname,
+        "path": str(out_path),
+        "events_total": len(rows),
+        "auto_adjustable": auto_adjustable,
+        "manual_review_required": len(rows) - auto_adjustable,
+        "sha256": _sha256(raw),
+        "source_url": url,
+    }
+    if uploader:
+        result["remote_id"] = uploader(fname, raw, "text/csv")
+    return result
+
+
+def populate_universe_from_equity_l(
+    equity_l_bytes: bytes,
+    registry: UniverseRegistry | None = None,
+    *,
+    etf_symbols: set[str] | None = None,
+    bse_known_isins: set[str] | None = None,
+) -> UniverseRegistry:
+    """SOP-05: Populate NSE ordinary equities from EQUITY_L.csv while excluding verified ETFs."""
+    reg = registry or UniverseRegistry()
+    excluded_syms = {s.strip().upper() for s in (etf_symbols or set())}
+    bse_isins = {i.strip().upper() for i in (bse_known_isins or set())}
+
+    reader = csv.DictReader(io.StringIO(equity_l_bytes.decode("utf-8-sig")))
+    for raw in reader:
+        row = {k.strip().upper(): (v or "").strip() for k, v in raw.items() if k is not None}
+        symbol = row.get("SYMBOL", "").upper()
+        series = row.get("SERIES", "EQ").upper()
+        isin = (row.get("ISIN NUMBER") or row.get("ISIN") or "").upper()
+        name = row.get("NAME OF COMPANY") or symbol
+        if not symbol or not isin or symbol in excluded_syms:
+            continue
+        reg.register_listing(
+            issuer_name=name,
+            exchange="NSE",
+            ticker=symbol,
+            series=series,
+            isin=isin,
+            has_nse_listing=True,
+            has_bse_listing=(isin in bse_isins),
+        )
+    return reg
+
+
+def run_reference_data_ingest(
+    *,
+    now_ist: datetime | None = None,
+    output_dir: Path = Path("data_local/staging/reference_data"),
+    session: requests.Session | None = None,
+    uploader: UploaderFn | None = None,
+    watermark_ledger: WatermarkLedger | None = None,
+    coverage_builder: NineRouteCoverageBuilder | None = None,
+) -> dict[str, Any]:
+    """
+    Execute all 4 isolated NSE reference fetches, recording fail-closed SOP-03 watermarks
+    and SOP-04 Route 5 / Route 8 coverage without requiring external cloud storage.
+    """
+    clock = (now_ist or datetime.now(IST)).astimezone(IST)
+    today_iso = clock.strftime("%Y-%m-%d")
+    ddmmyyyy = clock.strftime("%d%m%Y")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    sess = session or make_nse_session()
+    results: dict[str, Any] = {
+        "generated_at_ist": clock.isoformat(),
+        "fetches": {},
+    }
+
+    feed_map = {
+        "equity_l": "NSE_EQUITY_L_MASTER",
+        "symbol_sector_map": "NSE_SECTOR_MAP",
+        "etf_list": "NSE_ETF_EXCLUSION_LIST",
+        "ca_feed": "NSE_CORPORATE_ACTIONS",
+    }
+
+    tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+        ("equity_l", lambda: fetch_equity_l(sess, output_dir, uploader=uploader)),
+        ("symbol_sector_map", lambda: fetch_symbol_sector_map(sess, output_dir, today_iso, uploader=uploader)),
+        ("etf_list", lambda: fetch_etf_list(sess, output_dir, ddmmyyyy, uploader=uploader)),
+        ("ca_feed", lambda: fetch_ca_feed(sess, output_dir, ddmmyyyy, clock, uploader=uploader)),
+    ]
+
+    for name, fn in tasks:
+        try:
+            res = fn()
+            results["fetches"][name] = res
+            ok = res.get("status") == "ok"
+        except Exception as exc:
+            results["fetches"][name] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+            ok = False
+
+        finished_ist = datetime.now(IST).isoformat()
+        if watermark_ledger:
+            watermark_ledger.record_attempt(
+                feed_map[name],
+                status=RouteStatus.DONE if ok else RouteStatus.UNAVAILABLE,
+                new_covered_through_ist=finished_ist if ok else None,
+                overlap_minutes=30,
+                attempted_at_ist=finished_ist,
+            )
+
+    if coverage_builder:
+        ca_ok = results["fetches"].get("ca_feed", {}).get("status") == "ok"
+        sec_ok = results["fetches"].get("symbol_sector_map", {}).get("status") == "ok"
+        coverage_builder.record_route(
+            5,
+            status=RouteStatus.DONE if ca_ok else RouteStatus.UNAVAILABLE,
+            source=f"NSE Corporate Actions ({results['fetches']['ca_feed']['status']})",
+        )
+        coverage_builder.record_route(
+            8,
+            status=RouteStatus.DONE if sec_ok else RouteStatus.UNAVAILABLE,
+            source=f"NSE Sector Constituents ({results['fetches']['symbol_sector_map']['status']})",
+        )
+
+    ok_count = sum(1 for v in results["fetches"].values() if v.get("status") == "ok")
+    results["status"] = "COMPLETE" if ok_count == len(tasks) else ("PARTIAL" if ok_count > 0 else "FAILED")
+    (output_dir / "fetch_reference_data_summary.json").write_text(
+        json.dumps(results, indent=2) + "\n", encoding="utf-8"
+    )
+    return results
+
+
+def main() -> None:
+    res = run_reference_data_ingest()
+    print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    main()

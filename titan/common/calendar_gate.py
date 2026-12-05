@@ -19,18 +19,41 @@ MODE_CUTOFF_TIMES: dict[RunMode, str] = {
 }
 
 
-def load_exchange_holidays(calendar_dir: Path = DEFAULT_CALENDAR_DIR) -> tuple[dict[str, str], list[str]]:
-    """Load NSE/BSE holiday dates (YYYY-MM-DD -> description) from JSON/CSV files in titan/calendars/."""
+def load_exchange_calendar(
+    calendar_dir: Path = DEFAULT_CALENDAR_DIR,
+) -> tuple[dict[str, str], set[str], list[str]]:
+    """
+    Load NSE/BSE holidays (YYYY-MM-DD -> description) and verified special sessions
+    from canonical JSON/CSV files in titan/calendars/.
+
+    Supports:
+    - Canonical structured JSON: {"year": 2026, "holidays": [...], "special_sessions": [...], "holiday_names": {...}}
+    - Flat dict JSON: {"YYYY-MM-DD": "Description"}
+    - List JSON: [{"date": "YYYY-MM-DD", "description": "..."}]
+    - CSV with date/session_date and description/holiday columns
+    """
     holidays: dict[str, str] = {}
+    special_sessions: set[str] = set()
     loaded_files: list[str] = []
 
     if not calendar_dir.exists():
-        return holidays, loaded_files
+        return holidays, special_sessions, loaded_files
 
     for json_file in sorted(calendar_dir.glob("*.json")):
         loaded_files.append(json_file.name)
         payload = json.loads(json_file.read_text(encoding="utf-8"))
         if isinstance(payload, dict):
+            if isinstance(payload.get("holidays"), list):
+                names = payload.get("holiday_names") or {}
+                for dt_str in payload["holidays"]:
+                    iso = str(dt_str)[:10]
+                    if len(iso) == 10 and iso[4] == "-" and iso[7] == "-":
+                        holidays[iso] = str(names.get(iso, "Exchange Holiday"))
+            if isinstance(payload.get("special_sessions"), list):
+                for dt_str in payload["special_sessions"]:
+                    iso = str(dt_str)[:10]
+                    if len(iso) == 10 and iso[4] == "-" and iso[7] == "-":
+                        special_sessions.add(iso)
             for k, v in payload.items():
                 if len(k) == 10 and k[4] == "-" and k[7] == "-":
                     holidays[k] = str(v)
@@ -46,8 +69,18 @@ def load_exchange_holidays(calendar_dir: Path = DEFAULT_CALENDAR_DIR) -> tuple[d
             for row in reader:
                 dt_val = (row.get("date") or row.get("session_date") or "").strip()
                 if len(dt_val) >= 10:
-                    holidays[dt_val[:10]] = (row.get("description") or row.get("holiday") or "Exchange Holiday").strip()
+                    holidays[dt_val[:10]] = (
+                        row.get("description") or row.get("holiday") or "Exchange Holiday"
+                    ).strip()
 
+    return holidays, special_sessions, loaded_files
+
+
+def load_exchange_holidays(
+    calendar_dir: Path = DEFAULT_CALENDAR_DIR,
+) -> tuple[dict[str, str], list[str]]:
+    """Backward-compatible helper returning (holidays_map, loaded_files)."""
+    holidays, _special, loaded_files = load_exchange_calendar(calendar_dir)
     return holidays, loaded_files
 
 
@@ -65,12 +98,19 @@ def evaluate_calendar_gate(
     target_dt = date.fromisoformat(session_date) if session_date else now_ist.date()
     iso_date = target_dt.isoformat()
 
-    holidays, loaded_files = load_exchange_holidays(calendar_dir)
+    holidays, special_sessions, loaded_files = load_exchange_calendar(calendar_dir)
     is_weekend = target_dt.weekday() >= 5
     holiday_desc = holidays.get(iso_date)
 
+    # Verified special session declared in the canonical official exchange calendar
+    calendar_verified_special = iso_date in special_sessions
+    effective_special = is_special_session or calendar_verified_special
+    effective_special_verified = (
+        special_session_trigger_verified if is_special_session else calendar_verified_special
+    )
+
     is_regular_trading = (not is_weekend) and (holiday_desc is None)
-    is_trading_day = is_regular_trading or (is_special_session and special_session_trigger_verified)
+    is_trading_day = is_regular_trading or (effective_special and effective_special_verified)
 
     if explicit_cutoff_ist:
         cutoff_ist = explicit_cutoff_ist
@@ -85,8 +125,10 @@ def evaluate_calendar_gate(
     else:
         notes_parts.append("Weekday/weekend calendar checked (no custom holiday JSON/CSV loaded yet)")
 
-    if is_special_session:
+    if effective_special and effective_special_verified:
         notes_parts.append("Special session verified trigger active")
+    elif effective_special and not effective_special_verified:
+        notes_parts.append("Special session flagged but trigger unverified (fail-closed)")
     elif holiday_desc:
         notes_parts.append(f"Non-trading holiday: {holiday_desc}")
     elif is_weekend:
@@ -97,8 +139,8 @@ def evaluate_calendar_gate(
     return CalendarGateStatus(
         session_date=iso_date,
         is_trading_day=is_trading_day,
-        is_special_session=is_special_session,
-        special_session_trigger_verified=special_session_trigger_verified,
+        is_special_session=effective_special,
+        special_session_trigger_verified=effective_special_verified,
         exchange_calendar_checked=True,
         start_time_ist=now_ist.isoformat(),
         cutoff_time_ist=cutoff_ist,

@@ -1,0 +1,51 @@
+{
+  "year": 2026,
+  "reviewed_at": "2026-11-05",
+  "source": "https://www.bseindia.com/static/markets/marketinfo/listholi.aspx",
+  "nse_sources": [
+    "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+    "https://www.nseindia.com/resources/exchange-communication-holidays?apiversion=v2",
+    "https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf",
+    "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf"
+  ],
+  "holidays": [
+    "2026-01-15",
+    "2026-01-26",
+    "2026-03-03",
+    "2026-03-26",
+    "2026-03-31",
+    "2026-04-03",
+    "2026-04-14",
+    "2026-05-01",
+    "2026-05-28",
+    "2026-06-26",
+    "2026-09-14",
+    "2026-10-02",
+    "2026-10-20",
+    "2026-11-10",
+    "2026-11-24",
+    "2026-12-25"
+  ],
+  "holiday_names": {
+    "2026-01-15": "Municipal Corporation Election / Exchange Holiday",
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas"
+  },
+  "special_sessions": [
+    "2026-02-01",
+    "2026-11-08"
+  ]
+}
