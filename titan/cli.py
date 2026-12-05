@@ -25,6 +25,7 @@ from titan.outcomes.failures import FailureLedger
 from titan.outcomes.recall import MarketMoverEntry, evaluate_missed_mover_recall
 from titan.outcomes.reconcile import OutcomeLedger, summarize_cohort_performance
 from titan.pipeline.morning import PreOpenObservation, resolve_parent_evening_run
+from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.staged_loader import load_staged_session_data
 from titan.pipeline.weekly import (
     V3OutcomeObservation,
@@ -429,6 +430,20 @@ def _run_formal_pipeline_job(
     latest_watermarks = list(watermark_ledger.load_latest_by_source().values())
     completed_gate = mark_completed(gate)
 
+    triage = None
+    if mode in (RunMode.EVENING_DISCOVERY, RunMode.MORNING_SCAN) and staged_data and staged_data.loaded_sources:
+        triage = run_discovery_triage(staged_data, session_date=session_date, run_id=run_id)
+        completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
+        logger.info(
+            "Phase 5A Discovery Triage | raw=%d | unique=%d | routine=%d | headline=%d | flagged=%d | pending=%d",
+            triage.accounting.raw_items,
+            triage.accounting.unique_items,
+            triage.accounting.routine_items,
+            len(triage.headline_decisions),
+            len(triage.flagged_decisions),
+            len(triage.pending_items),
+        )
+
     report = TitanRunReport(
         run_id=run_id,
         mode=mode,
@@ -436,14 +451,24 @@ def _run_formal_pipeline_job(
         watermarks=latest_watermarks,
         routes_coverage=routes_matrix,
         completeness=completeness,
-        accounting=UniqueItemAccounting(
-            raw_items=0,
-            unique_items=0,
-            routine_items=0,
-            assessed_items=0,
-            pending_items=0,
-            candidate_signals_separate=0,
+        accounting=(
+            triage.accounting
+            if triage
+            else UniqueItemAccounting(
+                raw_items=0,
+                unique_items=0,
+                routine_items=0,
+                assessed_items=0,
+                pending_items=0,
+                candidate_signals_separate=0,
+            )
         ),
+        routine_items=triage.routine_items if triage else [],
+        pending_items=triage.pending_items if triage else [],
+        headline_decisions=triage.headline_decisions if triage else [],
+        flagged_decisions=triage.flagged_decisions if triage else [],
+        developing_restriction_items=triage.developing_restriction_items if triage else [],
+        rejected_thesis_items=triage.rejected_thesis_items if triage else [],
         freeze_record=FreezeRecord(
             artifact_basename=basename,
             json_state=JsonFreezeState.UNVERIFIED,

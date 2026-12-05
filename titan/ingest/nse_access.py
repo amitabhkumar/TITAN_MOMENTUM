@@ -355,11 +355,11 @@ def reconciled_record_to_access_status(
     reg1_blockers = list(constraints.get("blockers") or [])
     band_raw = str(rec.get("band_percent_raw") or "")
 
-    stages = [
-        r.get("rule", "")
-        for r in (constraints.get("rules") or [])
-        if r.get("rule") and r.get("rule") != "GSM_IDENTIFIED_STAGE_0"
-    ]
+    stages = []
+    for r in (constraints.get("rules") or []):
+        rule_val = r.get("rule", "") if isinstance(r, dict) else str(r)
+        if rule_val and rule_val != "GSM_IDENTIFIED_STAGE_0":
+            stages.append(rule_val)
     tft = series in {"BE", "BZ", "ST", "SM"} or any(
         r.get("trade_for_trade") for r in (constraints.get("rules") or [])
     )
