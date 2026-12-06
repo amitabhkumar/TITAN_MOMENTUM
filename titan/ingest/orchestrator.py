@@ -302,7 +302,7 @@ def run_ingest_job(
     run_dir = staging_root / job / date_tag
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    wl = watermark_ledger or WatermarkLedger(Path("data_local/ledgers/watermarks.jsonl"))
+    wl = watermark_ledger or WatermarkLedger(Path("data_local/ledger/watermarks.jsonl"))
     plan = _build_default_plan(
         job,
         now_ist=clock,

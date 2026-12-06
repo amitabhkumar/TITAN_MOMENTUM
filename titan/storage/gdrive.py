@@ -1,0 +1,343 @@
+"""Google Drive OAuth 2.0 durable storage & state sync for TITAN MOMENTUM SOP V3.0.
+
+Implements:
+- ArtifactStorageBackend (SOP-14): uploads frozen JSON/receipts to Drive `frozen/`
+  and reads bytes back directly from Google Drive for byte-level SHA-256 verification.
+- PdfStorageBackend (SOP-15): uploads PDFs to Drive `pdf/`, returns clickable
+  `webViewLink`, and reads PDF bytes back directly from Drive for readability verification.
+- Pre/post state sync for append-only JSONL ledgers (`ledger/`), prior frozen JSONs
+  (`frozen/`), and session JSON manifests (`staging/<job>/<date>/`).
+"""
+from __future__ import annotations
+
+import io
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+logger = logging.getLogger("titan.storage.gdrive")
+
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+FOLDER_MIME = "application/vnd.google-apps.folder"
+TOKEN_URI = "https://oauth2.googleapis.com/token"
+
+LEDGER_FILES = (
+    "watermarks.jsonl",
+    "outcomes.jsonl",
+    "failures.jsonl",
+    "weekly_reviews.jsonl",
+)
+
+STAGING_MANIFEST_NAMES = (
+    "ingest_summary.json",
+    "routes_coverage.json",
+    "same_cutoff_baseline.json",
+    "recall_report.json",
+)
+
+
+@dataclass(frozen=True)
+class GDriveConfig:
+    root_folder_id: str
+    client_id: str
+    client_secret: str
+    refresh_token: str
+
+    @classmethod
+    def from_env(cls) -> "GDriveConfig | None":
+        root_id = os.getenv("GDRIVE_ROOT_FOLDER_ID", "").strip()
+        client_id = os.getenv("GDRIVE_CLIENT_ID", "").strip()
+        client_secret = os.getenv("GDRIVE_CLIENT_SECRET", "").strip()
+        refresh_token = os.getenv("GDRIVE_REFRESH_TOKEN", "").strip()
+        if not all([root_id, client_id, client_secret, refresh_token]):
+            return None
+        return cls(
+            root_folder_id=root_id,
+            client_id=client_id,
+            client_secret=client_secret,
+            refresh_token=refresh_token,
+        )
+
+
+def build_drive_service(config: GDriveConfig) -> Any:
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    creds = Credentials(
+        token=None,
+        refresh_token=config.refresh_token,
+        token_uri=TOKEN_URI,
+        client_id=config.client_id,
+        client_secret=config.client_secret,
+        scopes=DRIVE_SCOPES,
+    )
+    creds.refresh(Request())
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+class GoogleDriveClient:
+    """Thin wrapper over Google Drive API v3 scoped to TITAN_MOMENTUM_STRATEGY root."""
+
+    def __init__(self, service: Any, root_folder_id: str) -> None:
+        self.service = service
+        self.root_folder_id = root_folder_id
+        self._folder_cache: dict[tuple[str, str], str] = {}
+
+    @staticmethod
+    def _escape_query(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("'", "\\'")
+
+    def ensure_folder(self, name: str, parent_id: str | None = None) -> str:
+        parent = parent_id or self.root_folder_id
+        key = (parent, name)
+        if key in self._folder_cache:
+            return self._folder_cache[key]
+
+        q = (
+            f"name = '{self._escape_query(name)}' "
+            f"and '{self._escape_query(parent)}' in parents "
+            f"and mimeType = '{FOLDER_MIME}' "
+            f"and trashed = false"
+        )
+        res = self.service.files().list(q=q, fields="files(id, name)", pageSize=5).execute()
+        files = res.get("files", [])
+        if files:
+            folder_id = str(files[0]["id"])
+        else:
+            meta = {"name": name, "mimeType": FOLDER_MIME, "parents": [parent]}
+            created = self.service.files().create(body=meta, fields="id").execute()
+            folder_id = str(created["id"])
+            logger.info("Created Drive folder '%s' (id=%s)", name, folder_id)
+
+        self._folder_cache[key] = folder_id
+        return folder_id
+
+    def ensure_path(self, parts: tuple[str, ...] | list[str]) -> str:
+        parent = self.root_folder_id
+        for part in parts:
+            parent = self.ensure_folder(part, parent_id=parent)
+        return parent
+
+    def list_files(self, folder_id: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        page_token: str | None = None
+        q = (
+            f"'{self._escape_query(folder_id)}' in parents "
+            f"and mimeType != '{FOLDER_MIME}' "
+            f"and trashed = false"
+        )
+        while True:
+            res = (
+                self.service.files()
+                .list(
+                    q=q,
+                    fields="nextPageToken, files(id, name, webViewLink, modifiedTime)",
+                    pageSize=200,
+                    pageToken=page_token,
+                )
+                .execute()
+            )
+            results.extend(res.get("files", []))
+            page_token = res.get("nextPageToken")
+            if not page_token:
+                break
+        return results
+
+    def find_file(self, folder_id: str, filename: str) -> dict[str, Any] | None:
+        q = (
+            f"name = '{self._escape_query(filename)}' "
+            f"and '{self._escape_query(folder_id)}' in parents "
+            f"and trashed = false"
+        )
+        res = (
+            self.service.files()
+            .list(q=q, fields="files(id, name, webViewLink)", pageSize=5)
+            .execute()
+        )
+        files = res.get("files", [])
+        return files[0] if files else None
+
+    @staticmethod
+    def _make_media_upload(data: bytes, mimetype: str) -> Any:
+        from googleapiclient.http import MediaIoBaseUpload
+
+        return MediaIoBaseUpload(io.BytesIO(data), mimetype=mimetype, resumable=False)
+
+    def upsert_bytes(
+        self,
+        folder_id: str,
+        filename: str,
+        data: bytes,
+        *,
+        mimetype: str = "application/octet-stream",
+    ) -> tuple[str, str]:
+        media = self._make_media_upload(data, mimetype)
+        existing = self.find_file(folder_id, filename)
+        if existing:
+            updated = (
+                self.service.files()
+                .update(
+                    fileId=existing["id"],
+                    media_body=media,
+                    fields="id, webViewLink",
+                )
+                .execute()
+            )
+            file_id = str(updated["id"])
+            link = str(updated.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view")
+            return file_id, link
+
+        created = (
+            self.service.files()
+            .create(
+                body={"name": filename, "parents": [folder_id]},
+                media_body=media,
+                fields="id, webViewLink",
+            )
+            .execute()
+        )
+        file_id = str(created["id"])
+        link = str(created.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view")
+        return file_id, link
+
+    def download_bytes(self, file_id: str) -> bytes:
+        from googleapiclient.http import MediaIoBaseDownload
+
+        request = self.service.files().get_media(fileId=file_id)
+        buf = io.BytesIO()
+        downloader = MediaIoBaseDownload(buf, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        return buf.getvalue()
+
+
+class GoogleDriveArtifactStorage:
+    """SOP-14 durable JSON storage backed by Google Drive `frozen/` + local read cache."""
+
+    def __init__(self, client: GoogleDriveClient, local_cache_dir: Path = Path("output_local/frozen")) -> None:
+        self.client = client
+        self.base_dir = local_cache_dir
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.folder_id = client.ensure_folder("frozen")
+
+    def write_bytes(self, filename: str, data: bytes) -> str:
+        file_id, _ = self.client.upsert_bytes(
+            self.folder_id,
+            filename,
+            data,
+            mimetype="application/json",
+        )
+        (self.base_dir / filename).write_bytes(data)
+        return file_id
+
+    def read_bytes(self, file_id: str) -> bytes:
+        return self.client.download_bytes(file_id)
+
+
+class GoogleDrivePdfStorage:
+    """SOP-15 durable PDF storage backed by Google Drive `pdf/` with clickable webViewLink."""
+
+    def __init__(self, client: GoogleDriveClient, local_cache_dir: Path = Path("output_local/pdf")) -> None:
+        self.client = client
+        self.base_dir = local_cache_dir
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.folder_id = client.ensure_folder("pdf")
+
+    def write_pdf_bytes(self, filename: str, data: bytes) -> tuple[str, str]:
+        file_id, link = self.client.upsert_bytes(
+            self.folder_id,
+            filename,
+            data,
+            mimetype="application/pdf",
+        )
+        (self.base_dir / filename).write_bytes(data)
+        return file_id, link
+
+    def read_pdf_bytes(self, file_id: str) -> bytes:
+        return self.client.download_bytes(file_id)
+
+
+class GoogleDriveStateSync:
+    """Pre-run pull and post-run push for JSONL ledgers, frozen history, and staging manifests."""
+
+    def __init__(
+        self,
+        client: GoogleDriveClient,
+        *,
+        ledger_dir: Path = Path("data_local/ledger"),
+        frozen_dir: Path = Path("output_local/frozen"),
+        staging_dir: Path = Path("data_local/staging"),
+    ) -> None:
+        self.client = client
+        self.ledger_dir = ledger_dir
+        self.frozen_dir = frozen_dir
+        self.staging_dir = staging_dir
+
+    def sync_down(self) -> dict[str, int]:
+        self.ledger_dir.mkdir(parents=True, exist_ok=True)
+        self.frozen_dir.mkdir(parents=True, exist_ok=True)
+
+        ledger_folder_id = self.client.ensure_folder("ledger")
+        frozen_folder_id = self.client.ensure_folder("frozen")
+
+        ledgers_pulled = 0
+        for item in self.client.list_files(ledger_folder_id):
+            name = str(item.get("name", ""))
+            if name.endswith(".jsonl"):
+                raw = self.client.download_bytes(str(item["id"]))
+                (self.ledger_dir / name).write_bytes(raw)
+                ledgers_pulled += 1
+
+        frozen_pulled = 0
+        for item in self.client.list_files(frozen_folder_id):
+            name = str(item.get("name", ""))
+            if name.startswith("TITAN_V3.0_") and name.endswith(".json") and not name.endswith(".freeze_receipt.json"):
+                raw = self.client.download_bytes(str(item["id"]))
+                (self.frozen_dir / name).write_bytes(raw)
+                frozen_pulled += 1
+
+        logger.info(
+            "Drive sync_down complete | ledgers=%d | prior_frozen=%d",
+            ledgers_pulled,
+            frozen_pulled,
+        )
+        return {"ledgers_pulled": ledgers_pulled, "frozen_pulled": frozen_pulled}
+
+    def sync_up(self) -> dict[str, int]:
+        ledger_folder_id = self.client.ensure_folder("ledger")
+        ledgers_pushed = 0
+        if self.ledger_dir.exists():
+            for p in sorted(self.ledger_dir.glob("*.jsonl")):
+                self.client.upsert_bytes(
+                    ledger_folder_id,
+                    p.name,
+                    p.read_bytes(),
+                    mimetype="application/x-ndjson",
+                )
+                ledgers_pushed += 1
+
+        manifests_pushed = 0
+        if self.staging_dir.exists():
+            for manifest_name in STAGING_MANIFEST_NAMES:
+                for p in sorted(self.staging_dir.rglob(manifest_name)):
+                    rel_parts = p.relative_to(self.staging_dir).parts[:-1]
+                    target_folder = self.client.ensure_path(["staging", *rel_parts])
+                    self.client.upsert_bytes(
+                        target_folder,
+                        p.name,
+                        p.read_bytes(),
+                        mimetype="application/json",
+                    )
+                    manifests_pushed += 1
+
+        logger.info(
+            "Drive sync_up complete | ledgers=%d | staging_manifests=%d",
+            ledgers_pushed,
+            manifests_pushed,
+        )
+        return {"ledgers_pushed": ledgers_pushed, "manifests_pushed": manifests_pushed}

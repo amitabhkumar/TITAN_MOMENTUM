@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from titan.common.calendar_gate import evaluate_calendar_gate, mark_completed
 from titan.freeze.freezer import (
+    ArtifactStorageBackend,
     LocalFilesystemStorage,
     build_artifact_basename,
     freeze_and_verify_report,
@@ -35,8 +36,17 @@ from titan.pipeline.weekly import (
 )
 from titan.render.pdf_delivery import (
     LocalPdfStorage,
+    PdfStorageBackend,
     deliver_and_verify_pdf,
     extract_carry_forward_deliveries,
+)
+from titan.storage.gdrive import (
+    GDriveConfig,
+    GoogleDriveArtifactStorage,
+    GoogleDriveClient,
+    GoogleDrivePdfStorage,
+    GoogleDriveStateSync,
+    build_drive_service,
 )
 from titan.schemas.sop_v3_models import (
     FreezeRecord,
@@ -71,6 +81,11 @@ VALID_JOBS = {
     "pipeline-postmarket": "16:10-16:18 IST (Ready 12m before 16:30) | H1-H5 Reconcile + Top-20 Recall + Freeze/PDF",
     "ingest-weekly": "06:50-07:20 Sat (30m) | Refresh Weekly Shareholding, VaR Margin, Exchange Calendar",
     "pipeline-weekly": "07:20-07:45 Sat (Ready 15m before 08:00) | Weekly & Cumulative Review + Freeze/PDF",
+    # Sequential Composite Cloud Run Jobs (ADR 0000: ingest-* immediately followed by pipeline-*)
+    "run-evening": "20:45 IST | Sequential ingest-eod -> pipeline-evening + Drive sync",
+    "run-morning": "07:20 IST | Sequential ingest-morning -> pipeline-morning + Drive sync",
+    "run-postmarket": "16:02 IST | Sequential ingest-postmarket -> pipeline-postmarket + Drive sync",
+    "run-weekly": "06:50 Sat IST | Sequential ingest-weekly -> pipeline-weekly + Drive sync",
     # Manual SOP V3.0 Commands
     "reconcile": "Manual | Reconcile specific date (--date YYYY-MM-DD)",
     "audit-missed-mover": "Manual | Independent Top-20 missed-mover audit (--date YYYY-MM-DD)",
@@ -89,6 +104,13 @@ JOB_TO_MODE: dict[str, RunMode] = {
     "reconcile": RunMode.MANUAL_AUDIT,
     "audit-missed-mover": RunMode.MANUAL_AUDIT,
     "trace-source": RunMode.MANUAL_AUDIT,
+}
+
+SEQUENTIAL_JOBS: dict[str, tuple[str, str]] = {
+    "run-evening": ("ingest-eod", "pipeline-evening"),
+    "run-morning": ("ingest-morning", "pipeline-morning"),
+    "run-postmarket": ("ingest-postmarket", "pipeline-postmarket"),
+    "run-weekly": ("ingest-weekly", "pipeline-weekly"),
 }
 
 PIPELINE_TO_INGEST_JOB: dict[str, str] = {
@@ -246,8 +268,8 @@ def _run_formal_pipeline_job(
     target_date: str | None,
     *,
     watermark_ledger: WatermarkLedger,
-    frozen_storage: LocalFilesystemStorage,
-    pdf_storage: LocalPdfStorage,
+    frozen_storage: ArtifactStorageBackend,
+    pdf_storage: PdfStorageBackend,
     outcome_ledger: OutcomeLedger,
     failure_ledger: FailureLedger,
     weekly_ledger: WeeklyReviewLedger,
@@ -614,44 +636,106 @@ def dispatch(
         logger.info("Dry-run verified for job='%s' (%s).", job, VALID_JOBS[job])
         return 0
 
+    drive_sync: GoogleDriveStateSync | None = None
+    gdrive_cfg = GDriveConfig.from_env()
+    if gdrive_cfg is not None:
+        logger.info(
+            "Google Drive durable storage ACTIVE | root_folder_id=%s",
+            gdrive_cfg.root_folder_id,
+        )
+        service = build_drive_service(gdrive_cfg)
+        drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
+        drive_sync = GoogleDriveStateSync(
+            drive_client,
+            frozen_dir=DEFAULT_FROZEN_DIR,
+            staging_dir=staging_dir,
+        )
+        drive_sync.sync_down()
+        frozen_storage: ArtifactStorageBackend = GoogleDriveArtifactStorage(
+            drive_client, local_cache_dir=DEFAULT_FROZEN_DIR
+        )
+        pdf_storage: PdfStorageBackend = GoogleDrivePdfStorage(
+            drive_client, local_cache_dir=DEFAULT_PDF_DIR
+        )
+    else:
+        frozen_storage = LocalFilesystemStorage(DEFAULT_FROZEN_DIR)
+        pdf_storage = LocalPdfStorage(DEFAULT_PDF_DIR)
+
     watermark_ledger = WatermarkLedger()
-    frozen_storage = LocalFilesystemStorage(DEFAULT_FROZEN_DIR)
-    pdf_storage = LocalPdfStorage(DEFAULT_PDF_DIR)
     outcome_ledger = OutcomeLedger()
     failure_ledger = FailureLedger()
     weekly_ledger = WeeklyReviewLedger()
 
-    if job.startswith("ingest-"):
-        return _run_ingest_job(
-            job,
-            target_date,
-            watermark_ledger=watermark_ledger,
-            staging_dir=staging_dir,
-        )
+    try:
+        if job in SEQUENTIAL_JOBS:
+            ingest_job, pipeline_job = SEQUENTIAL_JOBS[job]
+            logger.info(
+                "ADR-0000 Sequential Run '%s' | Step 1: %s -> Step 2: %s",
+                job,
+                ingest_job,
+                pipeline_job,
+            )
+            ingest_rc = _run_ingest_job(
+                ingest_job,
+                target_date,
+                watermark_ledger=watermark_ledger,
+                staging_dir=staging_dir,
+            )
+            if ingest_rc != 0:
+                logger.warning(
+                    "Sequential Run '%s': '%s' returned rc=%d; proceeding to '%s' so PRELIMINARY JSON & PDF are still delivered (SOP-04/15).",
+                    job,
+                    ingest_job,
+                    ingest_rc,
+                    pipeline_job,
+                )
+            pipeline_rc = _run_formal_pipeline_job(
+                pipeline_job,
+                target_date,
+                watermark_ledger=watermark_ledger,
+                frozen_storage=frozen_storage,
+                pdf_storage=pdf_storage,
+                outcome_ledger=outcome_ledger,
+                failure_ledger=failure_ledger,
+                weekly_ledger=weekly_ledger,
+                staging_dir=staging_dir,
+            )
+            return 0 if (ingest_rc == 0 and pipeline_rc == 0) else 1
 
-    if job.startswith("pipeline-"):
-        return _run_formal_pipeline_job(
+        if job.startswith("ingest-"):
+            return _run_ingest_job(
+                job,
+                target_date,
+                watermark_ledger=watermark_ledger,
+                staging_dir=staging_dir,
+            )
+
+        if job.startswith("pipeline-"):
+            return _run_formal_pipeline_job(
+                job,
+                target_date,
+                watermark_ledger=watermark_ledger,
+                frozen_storage=frozen_storage,
+                pdf_storage=pdf_storage,
+                outcome_ledger=outcome_ledger,
+                failure_ledger=failure_ledger,
+                weekly_ledger=weekly_ledger,
+                staging_dir=staging_dir,
+            )
+
+        return _run_manual_command(
             job,
             target_date,
+            ticker,
             watermark_ledger=watermark_ledger,
-            frozen_storage=frozen_storage,
-            pdf_storage=pdf_storage,
             outcome_ledger=outcome_ledger,
             failure_ledger=failure_ledger,
-            weekly_ledger=weekly_ledger,
+            frozen_dir=DEFAULT_FROZEN_DIR,
             staging_dir=staging_dir,
         )
-
-    return _run_manual_command(
-        job,
-        target_date,
-        ticker,
-        watermark_ledger=watermark_ledger,
-        outcome_ledger=outcome_ledger,
-        failure_ledger=failure_ledger,
-        frozen_dir=DEFAULT_FROZEN_DIR,
-        staging_dir=staging_dir,
-    )
+    finally:
+        if drive_sync is not None:
+            drive_sync.sync_up()
 
 
 def build_parser() -> argparse.ArgumentParser:
