@@ -228,7 +228,7 @@ def run_nse_deals_ingest(
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=headless_mode,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"],
         )
         context = browser.new_context()
         page = context.new_page()

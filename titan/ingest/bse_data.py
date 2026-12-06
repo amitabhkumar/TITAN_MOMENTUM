@@ -1635,7 +1635,7 @@ def run_bse_data_ingest(
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             headless=headless_mode,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"],
         )
         try:
             context = browser.new_context(accept_downloads=True)
