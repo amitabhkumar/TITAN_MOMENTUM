@@ -135,7 +135,12 @@ def test_gdrive_artifact_pdf_and_state_sync(tmp_path: Path, monkeypatch) -> None
         staging_dir=staging_dir,
     )
     pushed = syncer.sync_up()
-    assert pushed == {"ledgers_pushed": 1, "manifests_pushed": 1}
+    assert pushed == {
+        "ledgers_pushed": 1,
+        "manifests_pushed": 1,
+        "staging_files_pushed": 1,
+        "staging_folders_pruned": 0,
+    }
 
     (ledger_dir / "watermarks.jsonl").unlink()
     (frozen_dir / "TITAN_V3.0_2026-12-04_EVENING_RUN123456.json").unlink()

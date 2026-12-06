@@ -59,7 +59,7 @@ def test_sessions_and_publication_gates(now_iso: str, expected_date: str, expect
 
 def test_unknown_calendar_and_bad_explicit_dates() -> None:
     with pytest.raises(ValueError, match="CALENDAR_COVERAGE_MISSING"):
-        select_date(dt.datetime(2027, 1, 4, 8, 30, tzinfo=IST))
+        select_date(dt.datetime(2029, 1, 4, 8, 30, tzinfo=IST))
 
     for bad_date in ("2026-11-07", "2026-11-10", "2026-12-01"):
         with pytest.raises(ValueError):

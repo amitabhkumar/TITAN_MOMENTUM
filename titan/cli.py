@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from titan.common.calendar_gate import evaluate_calendar_gate, mark_completed
+from titan.common.calendar_gate import evaluate_calendar_gate, mark_completed, previous_trading_day
 from titan.freeze.freezer import (
     ArtifactStorageBackend,
     LocalFilesystemStorage,
@@ -395,7 +395,8 @@ def _run_formal_pipeline_job(
 
     # Morning continuity check (SOP-13)
     if mode == RunMode.MORNING_SCAN and gate.is_trading_day:
-        prev_day = (date.fromisoformat(session_date) - timedelta(days=1)).isoformat()
+        prev_day = previous_trading_day(session_date)
+        logger.info("SOP-13 Morning Continuity | session=%s | expected_parent_evening=%s", session_date, prev_day)
         parent_res = resolve_parent_evening_run(
             expected_parent_date=prev_day,
             archive_dir=frozen_storage.base_dir,

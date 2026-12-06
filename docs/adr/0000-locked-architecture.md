@@ -6,3 +6,8 @@
 - **Build & Orchestration:** Google Cloud Build -> Artifact Registry (`titan-momentum`) -> Cloud Run Jobs (`--tasks=1 --parallelism=1 --max-retries=0`) -> Cloud Scheduler (`Asia/Kolkata`).
 - **Concurrency & Drive Ledger Safety:** 4 sequential Cloud Run Jobs (each executes `ingest-*` immediately followed by its paired `pipeline-*` in one execution) targeting the 4 SOP V3.0 clocks (`08:30`, `16:30`, `22:00`, Sat `08:00` IST) to eliminate cross-job JSONL overwrite races on Google Drive.
 - **Excluded:** No Windows Task Scheduler, no GitHub Actions cron, no local Docker requirement.
+
+## Storage Rule (SOP §1, §5, Ref A)
+- All raw source data (`staging/`), ledgers (`ledger/`), frozen JSON (`frozen/`), and PDFs (`pdf/`) are stored on Google Drive.
+- Discarding raw exchange files on container exit is a SOP V3 violation, not a storage optimization.
+- **Retention policy:** 30-day rolling retention for `staging/`, indefinite retention for `ledger/`, `frozen/`, and `pdf/`.

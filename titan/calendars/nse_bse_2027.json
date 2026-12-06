@@ -1,0 +1,18 @@
+{
+  "year": 2027,
+  "status": "provisional",
+  "official": false,
+  "reviewed_at": "2026-12-06",
+  "note": "Provisional 2027 calendar pending official NSE/BSE 2027 trading holiday circular (typically published mid-to-late December 2026). Replace immediately with official exchange circular dates once published.",
+  "source": "https://www.bseindia.com/static/markets/marketinfo/listholi.aspx",
+  "nse_sources": [
+    "https://www.nseindia.com/resources/exchange-communication-holidays?apiversion=v2"
+  ],
+  "holidays": [
+    "2027-01-26"
+  ],
+  "holiday_names": {
+    "2027-01-26": "Republic Day"
+  },
+  "special_sessions": []
+}

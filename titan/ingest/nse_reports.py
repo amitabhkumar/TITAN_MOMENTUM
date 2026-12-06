@@ -213,7 +213,10 @@ REG1_MAPS.update(
 
 
 def is_session(d: date) -> bool:
-    if d.year != 2026:
+    from titan.common.calendar_gate import _load_calendar_year_metadata
+
+    covered_years, _provisional = _load_calendar_year_metadata()
+    if d.year not in covered_years:
         raise ValueError("CALENDAR_COVERAGE_MISSING: " + str(d))
     return d.isoformat() in SPECIAL or (d.weekday() < 5 and d.isoformat() not in HOLIDAYS)
 

@@ -11,6 +11,9 @@ Implements:
 from __future__ import annotations
 
 import io
+import mimetypes
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 import logging
 import os
 from dataclasses import dataclass
@@ -147,6 +150,38 @@ class GoogleDriveClient:
                 break
         return results
 
+    def list_folders(self, folder_id: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        page_token: str | None = None
+        q = (
+            f"'{self._escape_query(folder_id)}' in parents "
+            f"and mimeType = '{FOLDER_MIME}' "
+            f"and trashed = false"
+        )
+        while True:
+            res = (
+                self.service.files()
+                .list(
+                    q=q,
+                    fields="nextPageToken, files(id, name, modifiedTime)",
+                    pageSize=200,
+                    pageToken=page_token,
+                )
+                .execute()
+            )
+            results.extend(res.get("files", []))
+            page_token = res.get("nextPageToken")
+            if not page_token:
+                break
+        return results
+
+    def trash_item(self, file_id: str) -> None:
+        self.service.files().update(
+            fileId=file_id,
+            body={"trashed": True},
+            fields="id, trashed",
+        ).execute()
+
     def find_file(self, folder_id: str, filename: str) -> dict[str, Any] | None:
         q = (
             f"name = '{self._escape_query(filename)}' "
@@ -165,7 +200,7 @@ class GoogleDriveClient:
     def _make_media_upload(data: bytes, mimetype: str) -> Any:
         from googleapiclient.http import MediaIoBaseUpload
 
-        return MediaIoBaseUpload(io.BytesIO(data), mimetype=mimetype, resumable=False)
+        return MediaIoBaseUpload(io.BytesIO(data), mimetype=mimetype, resumable=len(data) > 4 * 1024 * 1024)
 
     def upsert_bytes(
         self,
@@ -308,7 +343,62 @@ class GoogleDriveStateSync:
         )
         return {"ledgers_pulled": ledgers_pulled, "frozen_pulled": frozen_pulled}
 
-    def sync_up(self) -> dict[str, int]:
+    DEFAULT_STAGING_RETENTION_DAYS = 30
+
+    @staticmethod
+    def _guess_mimetype(path: Path) -> str:
+        ext = path.suffix.lower()
+        overrides = {
+            ".json": "application/json",
+            ".jsonl": "application/x-ndjson",
+            ".csv": "text/csv",
+            ".zip": "application/zip",
+            ".pdf": "application/pdf",
+            ".txt": "text/plain",
+            ".xml": "application/xml",
+            ".html": "text/html",
+        }
+        if ext in overrides:
+            return overrides[ext]
+        guessed, _ = mimetypes.guess_type(path.name)
+        return guessed or "application/octet-stream"
+
+    def _prune_old_staging_folders(
+        self,
+        *,
+        retention_days: int,
+        reference_date: date | None = None,
+    ) -> int:
+        if retention_days <= 0:
+            return 0
+        if not (hasattr(self.client, "list_folders") and hasattr(self.client, "trash_item")):
+            return 0
+
+        ref_dt = reference_date or datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        cutoff_dt = ref_dt - timedelta(days=retention_days)
+        pruned = 0
+
+        staging_root_id = self.client.ensure_folder("staging")
+        for job_folder in self.client.list_folders(staging_root_id):
+            job_folder_id = str(job_folder["id"])
+            for date_folder in self.client.list_folders(job_folder_id):
+                folder_name = str(date_folder.get("name", ""))
+                if len(folder_name) == 10 and folder_name[4] == "-" and folder_name[7] == "-":
+                    try:
+                        folder_dt = date.fromisoformat(folder_name)
+                    except ValueError:
+                        continue
+                    if folder_dt < cutoff_dt:
+                        self.client.trash_item(str(date_folder["id"]))
+                        pruned += 1
+        return pruned
+
+    def sync_up(
+        self,
+        *,
+        retention_days: int | None = None,
+        reference_date: date | None = None,
+    ) -> dict[str, int]:
         ledger_folder_id = self.client.ensure_folder("ledger")
         ledgers_pushed = 0
         if self.ledger_dir.exists():
@@ -322,22 +412,44 @@ class GoogleDriveStateSync:
                 ledgers_pushed += 1
 
         manifests_pushed = 0
+        staging_files_pushed = 0
+        folder_cache: dict[tuple[str, ...], str] = {}
         if self.staging_dir.exists():
-            for manifest_name in STAGING_MANIFEST_NAMES:
-                for p in sorted(self.staging_dir.rglob(manifest_name)):
-                    rel_parts = p.relative_to(self.staging_dir).parts[:-1]
-                    target_folder = self.client.ensure_path(["staging", *rel_parts])
-                    self.client.upsert_bytes(
-                        target_folder,
-                        p.name,
-                        p.read_bytes(),
-                        mimetype="application/json",
-                    )
+            for p in sorted(self.staging_dir.rglob("*")):
+                if not p.is_file() or p.name.startswith(".") or p.name.endswith(".tmp"):
+                    continue
+                rel_parts = p.relative_to(self.staging_dir).parts[:-1]
+                cache_key = ("staging", *rel_parts)
+                target_folder = folder_cache.get(cache_key)
+                if target_folder is None:
+                    target_folder = self.client.ensure_path(list(cache_key))
+                    folder_cache[cache_key] = target_folder
+                self.client.upsert_bytes(
+                    target_folder,
+                    p.name,
+                    p.read_bytes(),
+                    mimetype=self._guess_mimetype(p),
+                )
+                staging_files_pushed += 1
+                if p.name in STAGING_MANIFEST_NAMES:
                     manifests_pushed += 1
 
-        logger.info(
-            "Drive sync_up complete | ledgers=%d | staging_manifests=%d",
-            ledgers_pushed,
-            manifests_pushed,
+        days = self.DEFAULT_STAGING_RETENTION_DAYS if retention_days is None else retention_days
+        staging_folders_pruned = self._prune_old_staging_folders(
+            retention_days=days,
+            reference_date=reference_date,
         )
-        return {"ledgers_pushed": ledgers_pushed, "manifests_pushed": manifests_pushed}
+
+        logger.info(
+            "Drive sync_up complete | ledgers=%d | staging_files=%d | staging_manifests=%d | staging_pruned=%d",
+            ledgers_pushed,
+            staging_files_pushed,
+            manifests_pushed,
+            staging_folders_pruned,
+        )
+        return {
+            "ledgers_pushed": ledgers_pushed,
+            "manifests_pushed": manifests_pushed,
+            "staging_files_pushed": staging_files_pushed,
+            "staging_folders_pruned": staging_folders_pruned,
+        }
