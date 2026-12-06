@@ -355,8 +355,18 @@ def run_ingest_job(
             logger.info("Running ingest step '%s' for job='%s' -> %s", step_name, job, step_dir)
             step_res = fn(step_dir)
             ok = _connector_succeeded(step_res)
+            step_status = step_res.get("status", "UNKNOWN")
             if ok:
                 succeeded += 1
+                logger.info("Ingest step '%s' OK | status=%s", step_name, step_status)
+            else:
+                diag = json.dumps(step_res, default=str)[:1500]
+                logger.warning(
+                    "Ingest step '%s' NOT OK | status=%s | detail=%s",
+                    step_name,
+                    step_status,
+                    diag,
+                )
             summary["steps"][step_name] = {
                 "status": step_res.get("status", "UNKNOWN"),
                 "ok": ok,
