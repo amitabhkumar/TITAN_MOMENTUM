@@ -336,12 +336,24 @@ class GoogleDriveStateSync:
                 (self.frozen_dir / name).write_bytes(raw)
                 frozen_pulled += 1
 
+        processed_dir = self.staging_dir.parent / "processed"
+        processed_dir.mkdir(parents=True, exist_ok=True)
+        processed_pulled = 0
+        processed_folder_id = self.client.ensure_folder("processed")
+        for item in self.client.list_files(processed_folder_id):
+            name = str(item.get("name", ""))
+            if name.endswith(".json"):
+                raw = self.client.download_bytes(str(item["id"]))
+                (processed_dir / name).write_bytes(raw)
+                processed_pulled += 1
+
         logger.info(
-            "Drive sync_down complete | ledgers=%d | prior_frozen=%d",
+            "Drive sync_down complete | ledgers=%d | prior_frozen=%d | processed=%d",
             ledgers_pulled,
             frozen_pulled,
+            processed_pulled,
         )
-        return {"ledgers_pulled": ledgers_pulled, "frozen_pulled": frozen_pulled}
+        return {"ledgers_pulled": ledgers_pulled, "frozen_pulled": frozen_pulled, "processed_pulled": processed_pulled}
 
     DEFAULT_STAGING_RETENTION_DAYS = 30
 
@@ -434,6 +446,21 @@ class GoogleDriveStateSync:
                 if p.name in STAGING_MANIFEST_NAMES:
                     manifests_pushed += 1
 
+        processed_dir = self.staging_dir.parent / "processed"
+        processed_files_pushed = 0
+        if processed_dir.exists():
+            processed_folder_id = self.client.ensure_folder("processed")
+            for p in sorted(processed_dir.glob("*.json")):
+                if p.name.startswith(".") or p.name.endswith(".tmp"):
+                    continue
+                self.client.upsert_bytes(
+                    processed_folder_id,
+                    p.name,
+                    p.read_bytes(),
+                    mimetype="application/json",
+                )
+                processed_files_pushed += 1
+
         days = self.DEFAULT_STAGING_RETENTION_DAYS if retention_days is None else retention_days
         staging_folders_pruned = self._prune_old_staging_folders(
             retention_days=days,
@@ -441,15 +468,17 @@ class GoogleDriveStateSync:
         )
 
         logger.info(
-            "Drive sync_up complete | ledgers=%d | staging_files=%d | staging_manifests=%d | staging_pruned=%d",
+            "Drive sync_up complete | ledgers=%d | staging_files=%d | staging_manifests=%d | processed_files=%d | staging_pruned=%d",
             ledgers_pushed,
             staging_files_pushed,
             manifests_pushed,
+            processed_files_pushed,
             staging_folders_pruned,
         )
         return {
             "ledgers_pushed": ledgers_pushed,
             "manifests_pushed": manifests_pushed,
             "staging_files_pushed": staging_files_pushed,
+            "processed_files_pushed": processed_files_pushed,
             "staging_folders_pruned": staging_folders_pruned,
         }

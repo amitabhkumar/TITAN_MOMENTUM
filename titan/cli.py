@@ -26,6 +26,7 @@ from titan.outcomes.failures import FailureLedger
 from titan.outcomes.recall import MarketMoverEntry, evaluate_missed_mover_recall
 from titan.outcomes.reconcile import OutcomeLedger, summarize_cohort_performance
 from titan.pipeline.morning import PreOpenObservation, resolve_parent_evening_run
+from titan.pipeline.digest_exporter import export_sop_v3_processed_artifacts
 from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.staged_loader import load_staged_session_data
 from titan.pipeline.weekly import (
@@ -358,6 +359,7 @@ def _run_formal_pipeline_job(
             )
 
     # SOP-17: Post-market Top-20 missed-mover recall from staged exchange files
+    recall_rep = None
     if mode == RunMode.POST_MARKET_REVIEW and gate.is_trading_day:
         eod_staged = load_staged_session_data(
             staging_root=staging_dir,
@@ -524,6 +526,24 @@ def _run_formal_pipeline_job(
         "SOP-15 PDF Delivery | state=%s | %s",
         pdf_res.pdf_state.value,
         pdf_res.final_response_footer,
+    )
+
+    processed_dir = staging_dir.parent / "processed"
+    digest_path, recall_summary_path = export_sop_v3_processed_artifacts(
+        processed_dir=processed_dir,
+        report=_final_report,
+        staged_data=staged_data,
+        staging_dir=staging_dir,
+        outcome_ledger=outcome_ledger,
+        failure_ledger=failure_ledger,
+        recall_report=recall_rep,
+    )
+    logger.info(
+        "SOP V3 Processed Digest Exported | digest=%s (%d B) | recall=%s (%d B)",
+        digest_path.name,
+        digest_path.stat().st_size,
+        recall_summary_path.name,
+        recall_summary_path.stat().st_size,
     )
 
     if not freeze_res.durably_frozen or pdf_res.pdf_state.value != "Linked":

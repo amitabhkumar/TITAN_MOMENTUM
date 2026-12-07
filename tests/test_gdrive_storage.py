@@ -139,6 +139,7 @@ def test_gdrive_artifact_pdf_and_state_sync(tmp_path: Path, monkeypatch) -> None
         "ledgers_pushed": 1,
         "manifests_pushed": 1,
         "staging_files_pushed": 1,
+        "processed_files_pushed": 0,
         "staging_folders_pruned": 0,
     }
 
@@ -146,7 +147,7 @@ def test_gdrive_artifact_pdf_and_state_sync(tmp_path: Path, monkeypatch) -> None
     (frozen_dir / "TITAN_V3.0_2026-12-04_EVENING_RUN123456.json").unlink()
 
     pulled = syncer.sync_down()
-    assert pulled == {"ledgers_pulled": 1, "frozen_pulled": 1}
+    assert pulled == {"ledgers_pulled": 1, "frozen_pulled": 1, "processed_pulled": 0}
     assert (ledger_dir / "watermarks.jsonl").read_text(encoding="utf-8") == '{"feed":"NSE"}\n'
 
 

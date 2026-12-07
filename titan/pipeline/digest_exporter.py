@@ -1,0 +1,678 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from titan.outcomes.failures import FailureLedger, summarize_failures_by_category
+from titan.outcomes.recall import MissedMoverRecallReport
+from titan.outcomes.reconcile import OutcomeLedger
+from titan.pipeline.staged_loader import StagedSessionData
+from titan.schemas.sop_v3_models import SOP_VERSION_LOCK, TitanRunReport
+
+IST = ZoneInfo("Asia/Kolkata")
+DIGEST_FILENAME = "sop_v3_latest_session_digest.json"
+RECALL_SUMMARY_FILENAME = "sop_v3_recall_summary.json"
+DIGEST_SCHEMA_VERSION = "TITAN_SOP_V3_DIGEST_1.0"
+RECALL_SCHEMA_VERSION = "TITAN_SOP_V3_RECALL_1.0"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _access_label_str(access_obj: Any) -> str:
+    if access_obj is None:
+        return "Unknown"
+    lbl = getattr(access_obj, "label", access_obj)
+    return str(lbl.value if hasattr(lbl, "value") else lbl)
+
+
+def _lookup_access(staged: StagedSessionData, symbol: str) -> Any:
+    sym = symbol.strip().upper()
+    if not sym:
+        return None
+    for series in ("EQ", "BE", "BZ", "SM", "ST"):
+        hit = staged.access_by_symbol_series.get((sym, series))
+        if hit is not None:
+            return hit
+    for (s, _ser), val in staged.access_by_symbol_series.items():
+        if s == sym:
+            return val
+    return None
+
+
+def _resolve_symbol_from_scrip(staged: StagedSessionData, scrip_code: str) -> str:
+    code = scrip_code.strip()
+    if not code:
+        return ""
+    by_bse = getattr(staged.universe, "_by_bse_code", None)
+    if isinstance(by_bse, dict):
+        sec = by_bse.get(code)
+        if sec is not None:
+            return str(getattr(sec, "nse_symbol", "") or getattr(sec, "bse_symbol", "") or "").strip().upper()
+    for sec in getattr(staged.universe, "_by_isin", {}).values():
+        if str(getattr(sec, "bse_scrip_code", "") or "").strip() == code:
+            return str(getattr(sec, "nse_symbol", "") or getattr(sec, "bse_symbol", "") or "").strip().upper()
+    return ""
+
+
+def _load_price_band_changes(staging_dir: Path) -> dict[str, Any]:
+    reports_dir = staging_dir / "nse_reports"
+    if not reports_dir.exists():
+        return {"files": [], "total_count": 0, "records": []}
+
+    records: list[dict[str, Any]] = []
+    loaded_files: list[str] = []
+
+    eff_files = sorted(reports_dir.glob("eq_band_changes_*.csv.effective.json"), reverse=True)
+    if eff_files:
+        for ef in eff_files:
+            try:
+                payload = json.loads(ef.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            eff_date = str(payload.get("effective_date") or "")
+            loaded_files.append(ef.name)
+            for rec in payload.get("records") or []:
+                records.append(
+                    {
+                        "effective_date": eff_date,
+                        "symbol": str(rec.get("symbol") or rec.get("Symbol") or "").strip().upper(),
+                        "series": str(rec.get("series") or rec.get("Series") or "").strip().upper(),
+                        "security_name": str(rec.get("security_name") or rec.get("Security Name") or "").strip(),
+                        "from_band": str(rec.get("from_band") or rec.get("from") or rec.get("From") or "").strip(),
+                        "to_band": str(rec.get("to_band") or rec.get("to") or rec.get("To") or "").strip(),
+                    }
+                )
+    else:
+        for cf in sorted(reports_dir.glob("eq_band_changes_*.csv"), reverse=True):
+            loaded_files.append(cf.name)
+            for row in csv.DictReader(io.StringIO(cf.read_text(encoding="utf-8-sig"))):
+                records.append(
+                    {
+                        "effective_date": "",
+                        "symbol": str(row.get("Symbol") or "").strip().upper(),
+                        "series": str(row.get("Series") or "").strip().upper(),
+                        "security_name": str(row.get("Security Name") or "").strip(),
+                        "from_band": str(row.get("From") or "").strip(),
+                        "to_band": str(row.get("To") or "").strip(),
+                    }
+                )
+
+    return {
+        "files": loaded_files,
+        "total_count": len(records),
+        "records": records,
+    }
+
+
+def _load_bse_surveillance_counts(staging_dir: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name in ("asm", "gsm"):
+        mf = staging_dir / "bse_data" / name / "manifest.json"
+        if mf.exists():
+            try:
+                payload = json.loads(mf.read_text(encoding="utf-8"))
+                out[name] = {
+                    "status": payload.get("status"),
+                    "requested_report_date": payload.get("requested_report_date"),
+                    "coverage": payload.get("coverage"),
+                }
+            except Exception:
+                out[name] = {"status": "PARSE_ERROR"}
+    return out
+
+
+def _extract_nse_delivery_metrics(staged: StagedSessionData) -> dict[str, dict[str, Any]]:
+    by_sym: dict[str, dict[str, Any]] = {}
+    for row in staged.nse_equity_rows:
+        valid_obj = getattr(row, "validation", None)
+        if valid_obj is not None and not getattr(valid_obj, "is_valid", True):
+            continue
+        sym = str(getattr(row, "symbol", "") or "").strip().upper()
+        series = str(getattr(row, "series", "") or "").strip().upper()
+        if not sym:
+            continue
+        if sym in by_sym and series != "EQ":
+            continue
+        bar = getattr(row, "bar", None)
+        close = getattr(bar, "close", None)
+        volume = getattr(bar, "volume", None)
+        prev_close = getattr(row, "prev_close", None)
+
+        deliv_pct = (
+            getattr(row, "delivery_pct", None)
+            if getattr(row, "delivery_pct", None) is not None
+            else getattr(row, "deliverable_pct", getattr(row, "deliv_pct", None))
+        )
+        turnover_cr = getattr(row, "turnover_cr", None)
+        if turnover_cr is None:
+            t_lacs = getattr(row, "turnover_lacs", None)
+            if t_lacs is not None:
+                turnover_cr = float(t_lacs) / 100.0
+            elif close is not None and volume is not None:
+                turnover_cr = (float(close) * float(volume)) / 1e7
+
+        ret_pct = (
+            round(((float(close) - float(prev_close)) / float(prev_close)) * 100.0, 2)
+            if close is not None and prev_close is not None and float(prev_close) > 0
+            else None
+        )
+        by_sym[sym] = {
+            "symbol": sym,
+            "series": series,
+            "close": round(float(close), 2) if close is not None else None,
+            "prev_close": round(float(prev_close), 2) if prev_close is not None else None,
+            "return_pct": ret_pct,
+            "volume": int(volume) if volume is not None else None,
+            "turnover_cr": round(float(turnover_cr), 2) if turnover_cr is not None else None,
+            "delivery_pct": round(float(deliv_pct), 2) if deliv_pct is not None else None,
+        }
+    return by_sym
+
+
+def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set[str]]:
+    nse_metrics = _extract_nse_delivery_metrics(staged)
+    mover_entries = staged.build_market_mover_entries() if hasattr(staged, "build_market_mover_entries") else []
+
+    by_isin: dict[str, dict[str, Any]] = {}
+    for entry in mover_entries:
+        close = getattr(entry.signal_bar, "close", None)
+        prev = entry.prev_close
+        if close is None or not prev or prev <= 0:
+            continue
+        isin = entry.isin.strip().upper()
+        # Keep NSE preferred over BSE when cross-listed, never mix prices
+        if isin in by_isin and by_isin[isin]["exchange"] == "NSE" and entry.exchange != "NSE":
+            continue
+        sym = entry.ticker.strip().upper()
+        nse_m = nse_metrics.get(sym, {}) if entry.exchange == "NSE" else {}
+        vol = getattr(entry.signal_bar, "volume", None)
+        turnover_cr = nse_m.get("turnover_cr")
+        if turnover_cr is None and vol is not None:
+            turnover_cr = round((float(close) * float(vol)) / 1e7, 2)
+        by_isin[isin] = {
+            "symbol": sym,
+            "issuer_name": entry.issuer_name,
+            "exchange": entry.exchange,
+            "series": entry.series,
+            "isin": isin,
+            "prev_close": round(float(prev), 2),
+            "close": round(float(close), 2),
+            "return_pct": round(((float(close) - float(prev)) / float(prev)) * 100.0, 2),
+            "volume": int(vol) if vol is not None else None,
+            "turnover_cr": turnover_cr,
+            "delivery_pct": nse_m.get("delivery_pct"),
+            "rvol20": round(float(entry.rvol20), 2) if entry.rvol20 is not None else None,
+            "sector": staged.symbol_sector_map.get(sym, "Unmapped"),
+            "access_label": _access_label_str(_lookup_access(staged, sym)),
+        }
+
+    all_movers = list(by_isin.values())
+    top_gainers = sorted([m for m in all_movers if m["return_pct"] > 0], key=lambda x: x["return_pct"], reverse=True)[:30]
+    top_losers = sorted([m for m in all_movers if m["return_pct"] < 0], key=lambda x: x["return_pct"])[:30]
+    high_delivery = sorted(
+        [
+            m
+            for m in all_movers
+            if m["delivery_pct"] is not None and m["delivery_pct"] >= 50.0 and abs(m["return_pct"]) >= 2.0
+        ],
+        key=lambda x: abs(x["return_pct"]),
+        reverse=True,
+    )[:30]
+    high_turnover = sorted(
+        [
+            m
+            for m in all_movers
+            if m["turnover_cr"] is not None and abs(m["return_pct"]) >= 2.0
+        ],
+        key=lambda x: float(x["turnover_cr"] or 0.0),
+        reverse=True,
+    )[:30]
+
+    mover_symbols = {
+        m["symbol"] for m in (top_gainers + top_losers + high_delivery + high_turnover) if m.get("symbol")
+    }
+    summary = {
+        "eligible_unique_equities": len(all_movers),
+        "nse_equity_rows": len(staged.nse_equity_rows),
+        "bse_equity_rows": len(staged.bse_equity_rows),
+        "top_gainers": top_gainers,
+        "top_losers": top_losers,
+        "high_delivery_movers": high_delivery,
+        "high_turnover_movers": high_turnover,
+    }
+    return summary, mover_symbols
+
+
+def _read_outcome_records(outcome_ledger: OutcomeLedger) -> list[dict[str, Any]]:
+    for method_name in ("load_all_records", "load_latest_records", "load_all"):
+        fn = getattr(outcome_ledger, method_name, None)
+        if callable(fn):
+            recs = fn()
+            return [r.model_dump() if hasattr(r, "model_dump") else dict(r) for r in recs]
+    lpath = getattr(outcome_ledger, "ledger_path", None)
+    if isinstance(lpath, Path) and lpath.exists():
+        rows: list[dict[str, Any]] = []
+        for ln in lpath.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                try:
+                    rows.append(json.loads(ln))
+                except Exception:
+                    continue
+        return rows
+    return []
+
+
+def _summarize_cohorts_from_outcomes(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
+    # Deduplicate by decision_id keeping latest entry
+    latest_by_id: dict[str, dict[str, Any]] = {}
+    for idx, rec in enumerate(outcomes):
+        key = str(rec.get("decision_id") or rec.get("outcome_id") or f"row_{idx}")
+        latest_by_id[key] = rec
+
+    buckets: dict[str, dict[str, int]] = {
+        "Pre-Open": {"total": 0, "scored": 0, "hits": 0, "misses": 0},
+        "Late": {"total": 0, "scored": 0, "hits": 0, "misses": 0},
+        "Other": {"total": 0, "scored": 0, "hits": 0, "misses": 0},
+    }
+    for rec in latest_by_id.values():
+        cohort_raw = str(rec.get("cohort") or rec.get("cohort_type") or "").lower()
+        if "pre" in cohort_raw:
+            bkey = "Pre-Open"
+        elif "late" in cohort_raw:
+            bkey = "Late"
+        else:
+            bkey = "Other"
+        b = buckets[bkey]
+        b["total"] += 1
+        hit_flag = rec.get("directional_hit")
+        if hit_flag is True:
+            b["scored"] += 1
+            b["hits"] += 1
+        elif hit_flag is False:
+            b["scored"] += 1
+            b["misses"] += 1
+
+    formatted: dict[str, Any] = {}
+    for name, b in buckets.items():
+        if b["scored"] > 0:
+            pct = round(100.0 * b["hits"] / b["scored"], 1)
+            display = f"{b['hits']}/{b['scored']} ({pct:.1f}%)"
+        else:
+            pct = None
+            display = "N/A (0/0)"
+        formatted[name] = {
+            **b,
+            "directional_hit_rate_pct": pct,
+            "directional_hit_rate_display": display,
+        }
+    return formatted
+
+
+def _collect_rolling_recall_history(staging_dir: Path, limit: int = 20) -> list[dict[str, Any]]:
+    pm_dir = staging_dir / "pipeline-postmarket"
+    if not pm_dir.exists():
+        return []
+    history: list[dict[str, Any]] = []
+    for rf in sorted(pm_dir.glob("*/recall_report.json"), reverse=True)[:limit]:
+        try:
+            doc = json.loads(rf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        history.append(
+            {
+                "session_date": doc.get("session_date"),
+                "eligible_unique_issuers": doc.get("eligible_unique_issuers"),
+                "top20_gainers_headline": (doc.get("top20_gainers_recall") or {}).get("headline_recall_display"),
+                "top20_gainers_expanded": (doc.get("top20_gainers_recall") or {}).get("expanded_recall_display"),
+                "top20_losers_headline": (doc.get("top20_losers_recall") or {}).get("headline_recall_display"),
+                "top20_losers_expanded": (doc.get("top20_losers_recall") or {}).get("expanded_recall_display"),
+                "missed_movers_count": len(doc.get("missed_top20_gainers") or [])
+                + len(doc.get("missed_top20_losers") or []),
+            }
+        )
+    return history
+
+
+def export_sop_v3_processed_artifacts(
+    *,
+    processed_dir: Path,
+    report: TitanRunReport,
+    staged_data: StagedSessionData | None,
+    staging_dir: Path,
+    outcome_ledger: OutcomeLedger,
+    failure_ledger: FailureLedger,
+    recall_report: MissedMoverRecallReport | None = None,
+) -> tuple[Path, Path]:
+    """
+    Build and atomically write the two compact ChatGPT-ready SOP V3.0 JSONs:
+      1. processed/sop_v3_latest_session_digest.json
+      2. processed/sop_v3_recall_summary.json
+    """
+    now_ist = datetime.now(IST).isoformat()
+    session_date = report.calendar_gate.session_date
+
+    # --- 1. Sector map honest coverage (Gate 4) ---
+    universe_equities = len(getattr(staged_data.universe, "_by_isin", {})) if staged_data else 0
+    mapped_symbols = len(staged_data.symbol_sector_map) if staged_data else 0
+    if universe_equities > 0 and mapped_symbols > 0:
+        cov_pct: float | None = round(100.0 * mapped_symbols / universe_equities, 2)
+        cov_status = "COMPLETE" if cov_pct >= 95.0 else "PARTIAL"
+    elif mapped_symbols > 0:
+        cov_pct = None
+        cov_status = "PARTIAL"
+    else:
+        cov_pct = 0.0 if universe_equities > 0 else None
+        cov_status = "UNAVAILABLE"
+
+    sector_map_coverage = {
+        "status": cov_status,
+        "mapped_symbols": mapped_symbols,
+        "universe_equities": universe_equities,
+        "coverage_pct": cov_pct,
+        "note": (
+            f"NSE sector constituents map covers {mapped_symbols}/{universe_equities} "
+            f"({cov_pct:.2f}%)."
+            if cov_pct is not None and universe_equities > 0
+            else "Sector constituent mapping unavailable or unhydrated in this run."
+        ),
+    }
+
+    # --- 2. Market context & movers ---
+    if staged_data is not None:
+        ctx = staged_data.build_market_context()
+        market_context = ctx.model_dump() if hasattr(ctx, "model_dump") else dict(ctx)
+        market_context["indices_snapshot"] = {
+            idx_name: {
+                "close": round(float(row.close_value), 2) if row.close_value is not None else None,
+                "change_pct": round(float(row.change_pct), 2) if row.change_pct is not None else None,
+            }
+            for idx_name, row in sorted(staged_data.indices.items())
+        }
+        market_movers, mover_symbols = _build_market_movers(staged_data)
+    else:
+        market_context = {"indices_snapshot": {}, "note": "No staged market data for this run mode."}
+        market_movers = {
+            "eligible_unique_equities": 0,
+            "nse_equity_rows": 0,
+            "bse_equity_rows": 0,
+            "top_gainers": [],
+            "top_losers": [],
+            "high_delivery_movers": [],
+            "high_turnover_movers": [],
+        }
+        mover_symbols = set()
+
+    # --- 3. Incoming evidence (zero silent drops) ---
+    bulk_rows: list[dict[str, Any]] = []
+    block_rows: list[dict[str, Any]] = []
+    active_symbols: set[str] = set(mover_symbols)
+
+    if staged_data is not None:
+        for d in staged_data.nse_deals:
+            val_cr = round((float(d.quantity) * float(d.trade_price)) / 1e7, 2)
+            sym = d.symbol.strip().upper()
+            active_symbols.add(sym)
+            row = {
+                "deal_date": d.deal_date,
+                "symbol": sym,
+                "security_name": d.security_name,
+                "client_name": d.client_name,
+                "side": d.side,
+                "quantity": d.quantity,
+                "trade_price": round(float(d.trade_price), 2),
+                "value_cr": val_cr,
+                "sector": staged_data.symbol_sector_map.get(sym, "Unmapped"),
+                "access_label": _access_label_str(_lookup_access(staged_data, sym)),
+                "remarks": d.remarks,
+            }
+            if d.deal_type == "block_deals":
+                block_rows.append(row)
+            else:
+                bulk_rows.append(row)
+
+    bulk_rows.sort(key=lambda x: x["value_cr"], reverse=True)
+    block_rows.sort(key=lambda x: x["value_cr"], reverse=True)
+
+    ca_rows: list[dict[str, Any]] = []
+    if staged_data is not None:
+        for ca in staged_data.ca_events:
+            sym = str(ca.get("symbol") or ca.get("SYMBOL") or "").strip().upper()
+            if sym:
+                active_symbols.add(sym)
+            ca_rows.append(
+                {
+                    "symbol": sym,
+                    "isin": str(ca.get("isin") or ca.get("ISIN") or "").strip(),
+                    "ex_date": str(ca.get("ex_date") or "").strip(),
+                    "ca_type": str(ca.get("ca_type") or "").strip(),
+                    "purpose": str(ca.get("purpose") or "").strip(),
+                    "price_factor": str(ca.get("price_factor") or "").strip(),
+                }
+            )
+
+    band_changes = (
+        _load_price_band_changes(staged_data.staging_dir)
+        if staged_data is not None
+        else {"files": [], "total_count": 0, "records": []}
+    )
+    for rec in band_changes["records"]:
+        if rec.get("symbol"):
+            active_symbols.add(rec["symbol"])
+
+    # Deduplicated compact BSE announcements (all unique items preserved)
+    ann_items: list[dict[str, Any]] = []
+    seen_ann_keys: set[tuple[str, str, str]] = set()
+    raw_ann_count = len(staged_data.bse_announcements) if staged_data else 0
+    if staged_data is not None:
+        for ann in staged_data.bse_announcements:
+            scrip = str(ann.get("SCRIP_CD") or "").strip()
+            subj = str(ann.get("NEWSSUB") or ann.get("HEADLINE") or "").strip()
+            news_dt = str(ann.get("NEWS_DT") or ann.get("DT_TM") or "").strip()
+            news_id = str(ann.get("NEWSID") or "").strip()
+            dedup_key = (news_id, "", "") if news_id else (scrip, subj.lower(), news_dt)
+            if dedup_key in seen_ann_keys:
+                continue
+            seen_ann_keys.add(dedup_key)
+            sym = _resolve_symbol_from_scrip(staged_data, scrip)
+            if sym:
+                active_symbols.add(sym)
+            ann_items.append(
+                {
+                    "news_id": news_id,
+                    "scrip_code": scrip,
+                    "symbol": sym,
+                    "company_name": str(ann.get("SLONGNAME") or "").strip(),
+                    "news_dt": news_dt,
+                    "category": str(ann.get("CATEGORYNAME") or "").strip(),
+                    "subject": subj,
+                    "attachment": str(ann.get("ATTACHMENTNAME") or "").strip(),
+                    "sector": staged_data.symbol_sector_map.get(sym, "Unmapped") if sym else "Unmapped",
+                    "access_label": _access_label_str(_lookup_access(staged_data, sym)) if sym else "Unknown",
+                }
+            )
+    ann_items.sort(key=lambda x: x["news_dt"], reverse=True)
+
+    # Surveillance & restriction summary (counts across all securities + full records for active/overlapping symbols)
+    counts_by_label: dict[str, int] = {}
+    active_restrictions: list[dict[str, Any]] = []
+    non_full_total = 0
+    if staged_data is not None:
+        for (sym, ser), acc in sorted(staged_data.access_by_symbol_series.items()):
+            lbl = _access_label_str(acc)
+            counts_by_label[lbl] = counts_by_label.get(lbl, 0) + 1
+            if lbl != "Full":
+                non_full_total += 1
+                if sym in active_symbols:
+                    active_restrictions.append(
+                        {
+                            "symbol": sym,
+                            "series": ser,
+                            "label": lbl,
+                            "price_band": acc.price_band,
+                            "asm_gsm_esm_stage": acc.asm_gsm_esm_stage,
+                            "tft_gross_delivery": acc.tft_gross_delivery,
+                            "fno_ban_only": acc.fno_ban_only,
+                            "circuit_locked": acc.circuit_locked,
+                            "effective_date": acc.effective_date,
+                            "notes": acc.notes,
+                        }
+                    )
+
+    surveillance_summary = {
+        "total_securities_scanned": len(staged_data.access_by_symbol_series) if staged_data else 0,
+        "counts_by_label": counts_by_label,
+        "non_full_total": non_full_total,
+        "active_evidence_restrictions_count": len(active_restrictions),
+        "active_evidence_restrictions": active_restrictions,
+        "bse_surveillance_manifests": (
+            _load_bse_surveillance_counts(staged_data.staging_dir) if staged_data is not None else {}
+        ),
+    }
+
+    # --- 4. Failure investigation templates & ledger summary ---
+    all_failures = failure_ledger.load_all_records()
+    failure_counts = summarize_failures_by_category(all_failures)
+    failure_templates = {
+        "canonical_categories": list(failure_counts.keys()),
+        "cumulative_counts_by_category": failure_counts,
+        "total_recorded_failures": len(all_failures),
+        "recent_failures": [rec.model_dump() for rec in all_failures[-25:]],
+        "investigation_template": {
+            "subject_type": "MissedTop20Mover | DirectionalMiss | DataOrReportingDefect",
+            "ticker": "",
+            "exchange": "NSE | BSE",
+            "isin": "",
+            "category": "One of canonical_categories",
+            "pre_cutoff_evidence": "",
+            "sources_checked": [],
+            "next_check": "",
+        },
+    }
+
+    # --- 5. Assemble & write sop_v3_latest_session_digest.json ---
+    digest_payload: dict[str, Any] = {
+        "schema_version": DIGEST_SCHEMA_VERSION,
+        "sop_version": SOP_VERSION_LOCK,
+        "generated_at_ist": now_ist,
+        "run_metadata": {
+            "run_id": report.run_id,
+            "mode": report.mode.value,
+            "session_date": session_date,
+            "completeness": report.completeness.value,
+            "artifact_basename": report.freeze_record.artifact_basename,
+            "is_trading_day": report.calendar_gate.is_trading_day,
+            "cutoff_time_ist": report.calendar_gate.cutoff_time_ist,
+            "completion_time_ist": report.calendar_gate.completion_time_ist,
+            "calendar_notes": report.calendar_gate.notes,
+            "loaded_sources": list(staged_data.loaded_sources) if staged_data else [],
+            "watermarks": [
+                {
+                    "source_name": w.source_name,
+                    "status": w.status.value,
+                    "last_successful_coverage": w.last_successful_coverage,
+                    "attempted_at": w.attempted_at,
+                }
+                for w in report.watermarks
+            ],
+        },
+        "routes_coverage": [r.model_dump() for r in report.routes_coverage],
+        "sector_map_coverage": sector_map_coverage,
+        "market_context": market_context,
+        "market_movers": market_movers,
+        "incoming_evidence": {
+            "bulk_deals": {"total_count": len(bulk_rows), "rows": bulk_rows},
+            "block_deals": {"total_count": len(block_rows), "rows": block_rows},
+            "corporate_actions": {"total_count": len(ca_rows), "rows": ca_rows},
+            "price_band_changes": band_changes,
+            "surveillance_restrictions": surveillance_summary,
+            "bse_announcements": {
+                "total_raw": raw_ann_count,
+                "total_unique": len(ann_items),
+                "rows": ann_items,
+            },
+        },
+        "triage_summary": {
+            "accounting": report.accounting.model_dump(),
+            "headline_decisions": [d.model_dump() for d in report.headline_decisions],
+            "flagged_decisions": [d.model_dump() for d in report.flagged_decisions],
+            "developing_restriction_items": [d.model_dump() for d in report.developing_restriction_items],
+            "rejected_thesis_items": [d.model_dump() for d in report.rejected_thesis_items],
+            "routine_items_count": len(report.routine_items),
+            "pending_items_count": len(report.pending_items),
+        },
+        "failure_investigation_templates": failure_templates,
+    }
+
+    digest_path = processed_dir / DIGEST_FILENAME
+    _atomic_write_json(digest_path, digest_payload)
+
+    # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
+    recall_path = processed_dir / RECALL_SUMMARY_FILENAME
+    prior_recall_doc: dict[str, Any] = {}
+    if recall_path.exists():
+        try:
+            prior_recall_doc = json.loads(recall_path.read_text(encoding="utf-8"))
+        except Exception:
+            prior_recall_doc = {}
+
+    if recall_report is not None:
+        latest_recall_block: dict[str, Any] | None = recall_report.model_dump()
+        recall_status = "AVAILABLE"
+    elif prior_recall_doc.get("latest_postmarket_recall"):
+        latest_recall_block = prior_recall_doc["latest_postmarket_recall"]
+        recall_status = "CARRIED_FORWARD_FROM_PRIOR_POSTMARKET"
+    else:
+        latest_recall_block = None
+        recall_status = "AWAITING_POSTMARKET_EOD_BHAVCOPY"
+
+    history_from_disk = _collect_rolling_recall_history(staging_dir, limit=20)
+    merged_history_by_date: dict[str, dict[str, Any]] = {}
+    for entry in prior_recall_doc.get("rolling_sessions_history") or []:
+        sd = str(entry.get("session_date") or "")
+        if sd:
+            merged_history_by_date[sd] = entry
+    for entry in history_from_disk:
+        sd = str(entry.get("session_date") or "")
+        if sd:
+            merged_history_by_date[sd] = entry
+    if recall_report is not None:
+        merged_history_by_date[recall_report.session_date] = {
+            "session_date": recall_report.session_date,
+            "eligible_unique_issuers": recall_report.eligible_unique_issuers,
+            "top20_gainers_headline": recall_report.top20_gainers_recall.headline_recall_display,
+            "top20_gainers_expanded": recall_report.top20_gainers_recall.expanded_recall_display,
+            "top20_losers_headline": recall_report.top20_losers_recall.headline_recall_display,
+            "top20_losers_expanded": recall_report.top20_losers_recall.expanded_recall_display,
+            "missed_movers_count": len(recall_report.missed_top20_gainers)
+            + len(recall_report.missed_top20_losers),
+        }
+    rolling_history = [
+        merged_history_by_date[d] for d in sorted(merged_history_by_date.keys(), reverse=True)[:20]
+    ]
+
+    outcomes = _read_outcome_records(outcome_ledger)
+    recall_payload: dict[str, Any] = {
+        "schema_version": RECALL_SCHEMA_VERSION,
+        "sop_version": SOP_VERSION_LOCK,
+        "generated_at_ist": now_ist,
+        "latest_session_date": session_date,
+        "latest_run_mode": report.mode.value,
+        "recall_status": recall_status,
+        "latest_postmarket_recall": latest_recall_block,
+        "cohort_performance": _summarize_cohorts_from_outcomes(outcomes),
+        "failure_category_counts": failure_counts,
+        "rolling_sessions_history": rolling_history,
+    }
+    _atomic_write_json(recall_path, recall_payload)
+
+    return digest_path, recall_path
