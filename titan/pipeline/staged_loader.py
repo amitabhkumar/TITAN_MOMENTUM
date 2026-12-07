@@ -353,11 +353,12 @@ def load_staged_session_data(
             data.nse_deals.extend(parsed_rows)
             data.loaded_sources.append(deal_file.name)
 
-    # 7. BSE Announcements
-    ann_dir = run_dir / "bse_data" / "announcements"
-    if ann_dir.exists():
-        ann_files = sorted(ann_dir.glob("announcements*.json"))
-        for af in ann_files:
+    # 7. BSE Announcements (ingest-morning/eod -> bse_data; ingest-postmarket -> bse_postmarket_snapshots)
+    for bse_root_name in ("bse_data", "bse_postmarket_snapshots"):
+        ann_dir = run_dir / bse_root_name / "announcements"
+        if not ann_dir.exists():
+            continue
+        for af in sorted(ann_dir.glob("announcements*.json")):
             if af.name.endswith("checkpoint.json"):
                 continue
             loaded = json.loads(af.read_text(encoding="utf-8"))
