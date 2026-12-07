@@ -140,6 +140,66 @@ def previous_trading_day(
     return (date.fromisoformat(session_date) - timedelta(days=1)).isoformat()
 
 
+def next_trading_day(
+    session_date: str,
+    calendar_dir: Path = DEFAULT_CALENDAR_DIR,
+) -> str:
+    """Resolve the next NSE/BSE trading day strictly after session_date."""
+    holidays, special_sessions, _loaded = load_exchange_calendar(calendar_dir)
+    cursor = date.fromisoformat(session_date) + timedelta(days=1)
+    for _ in range(14):
+        iso = cursor.isoformat()
+        if (cursor.weekday() < 5 and iso not in holidays) or (iso in special_sessions):
+            return iso
+        cursor += timedelta(days=1)
+    return (date.fromisoformat(session_date) + timedelta(days=1)).isoformat()
+
+
+def next_trading_day(
+    session_date: str,
+    calendar_dir: Path = DEFAULT_CALENDAR_DIR,
+) -> str:
+    """Resolve the next NSE/BSE trading day strictly after session_date."""
+    holidays, special_sessions, _loaded = load_exchange_calendar(calendar_dir)
+    cursor = date.fromisoformat(session_date) + timedelta(days=1)
+    for _ in range(14):
+        iso = cursor.isoformat()
+        if (cursor.weekday() < 5 and iso not in holidays) or (iso in special_sessions):
+            return iso
+        cursor += timedelta(days=1)
+    return (date.fromisoformat(session_date) + timedelta(days=1)).isoformat()
+
+
+def next_trading_day(
+    session_date: str,
+    calendar_dir: Path = DEFAULT_CALENDAR_DIR,
+) -> str:
+    """Resolve the next NSE/BSE trading day strictly after session_date."""
+    holidays, special_sessions, _loaded = load_exchange_calendar(calendar_dir)
+    cursor = date.fromisoformat(session_date) + timedelta(days=1)
+    for _ in range(14):
+        iso = cursor.isoformat()
+        if (cursor.weekday() < 5 and iso not in holidays) or (iso in special_sessions):
+            return iso
+        cursor += timedelta(days=1)
+    return (date.fromisoformat(session_date) + timedelta(days=1)).isoformat()
+
+
+def next_trading_day(
+    session_date: str,
+    calendar_dir: Path = DEFAULT_CALENDAR_DIR,
+) -> str:
+    """Resolve the next NSE/BSE trading day strictly after session_date."""
+    holidays, special_sessions, _loaded = load_exchange_calendar(calendar_dir)
+    cursor = date.fromisoformat(session_date) + timedelta(days=1)
+    for _ in range(14):
+        iso = cursor.isoformat()
+        if (cursor.weekday() < 5 and iso not in holidays) or (iso in special_sessions):
+            return iso
+        cursor += timedelta(days=1)
+    return (date.fromisoformat(session_date) + timedelta(days=1)).isoformat()
+
+
 def load_exchange_holidays(
     calendar_dir: Path = DEFAULT_CALENDAR_DIR,
 ) -> tuple[dict[str, str], list[str]]:

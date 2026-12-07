@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from titan.common.calendar_gate import next_trading_day
 from titan.common.calendar_gate import evaluate_calendar_gate, mark_completed, previous_trading_day
 from titan.freeze.freezer import (
     ArtifactStorageBackend,
@@ -336,14 +337,16 @@ def _run_formal_pipeline_job(
                 len(staged_data.bse_announcements),
             )
 
-    # SOP-19: Build same-cutoff RVOL20 baseline strictly before cutoff (never backfill after cutoff)
+    # SOP-19: Build same-cutoff RVOL20 baseline for next trading session strictly before its pre-open cutoff
     if mode == RunMode.EVENING_DISCOVERY and staged_data and staged_data.loaded_sources:
-        cutoff_dt = datetime.fromisoformat(gate.cutoff_time_ist)
+        next_session = next_trading_day(session_date)
+        next_gate = evaluate_calendar_gate(RunMode.MORNING_SCAN, next_session)
+        cutoff_dt = datetime.fromisoformat(next_gate.cutoff_time_ist)
         candidates = staged_data.build_baseline_candidates()
         if candidates and now_ist <= cutoff_dt:
             baseline = build_same_cutoff_rvol20_baseline(
-                session_date=session_date,
-                cutoff_time_ist=gate.cutoff_time_ist,
+                session_date=next_session,
+                cutoff_time_ist=next_gate.cutoff_time_ist,
                 created_at_ist=now_ist.isoformat(),
                 candidates=candidates,
             )
