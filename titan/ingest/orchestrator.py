@@ -126,7 +126,7 @@ def _build_default_plan(
             (
                 "nse_deals",
                 "NSE_BULK_BLOCK_DEALS",
-                4,
+                6,
                 lambda d: nse_deals.run_nse_deals_ingest(
                     explicit_date=explicit_date,
                     output_dir=d,
@@ -138,7 +138,7 @@ def _build_default_plan(
             (
                 "bse_bhavcopy",
                 "BSE_BHAVCOPY_EOD",
-                2,
+                1,
                 lambda d: bse_bhavcopy.run_bse_bhavcopy_ingest(
                     explicit_date=explicit_date,
                     output_dir=d,
@@ -150,7 +150,7 @@ def _build_default_plan(
             (
                 "bse_data",
                 "BSE_CORPORATE_ANNOUNCEMENTS",
-                1,
+                5,
                 lambda d: bse_data.run_bse_data_ingest(
                     datasets=BSE_EOD_DATASETS,
                     explicit_date=explicit_date,
@@ -163,7 +163,7 @@ def _build_default_plan(
             (
                 "reference_data",
                 "NSE_CORPORATE_ACTIONS",
-                5,
+                9,
                 lambda d: reference_data.run_reference_data_ingest(
                     now_ist=now_ist,
                     output_dir=d,
@@ -189,7 +189,7 @@ def _build_default_plan(
             (
                 "nse_deals",
                 "NSE_BULK_BLOCK_DEALS",
-                4,
+                6,
                 lambda d: nse_deals.run_nse_deals_ingest(
                     explicit_date=explicit_date,
                     output_dir=d,
@@ -201,7 +201,7 @@ def _build_default_plan(
             (
                 "bse_data",
                 "BSE_CORPORATE_ANNOUNCEMENTS",
-                1,
+                5,
                 lambda d: bse_data.run_bse_data_ingest(
                     datasets=BSE_MORNING_DATASETS,
                     explicit_date=explicit_date,
@@ -214,7 +214,7 @@ def _build_default_plan(
             (
                 "reference_data",
                 "NSE_CORPORATE_ACTIONS",
-                5,
+                9,
                 lambda d: reference_data.run_reference_data_ingest(
                     now_ist=now_ist,
                     output_dir=d,
@@ -229,7 +229,7 @@ def _build_default_plan(
             (
                 "bse_postmarket_snapshots",
                 "BSE_MARKET_QUOTES",
-                8,
+                1,
                 lambda d: bse_data.run_bse_data_ingest(
                     datasets=BSE_POSTMARKET_DATASETS,
                     explicit_date=explicit_date,
@@ -246,7 +246,7 @@ def _build_default_plan(
             (
                 "reference_data",
                 "NSE_EQUITY_L_MASTER",
-                5,
+                9,
                 lambda d: reference_data.run_reference_data_ingest(
                     now_ist=now_ist,
                     output_dir=d,
@@ -257,7 +257,7 @@ def _build_default_plan(
             (
                 "bse_weekly",
                 "BSE_SHAREHOLDING",
-                5,
+                6,
                 lambda d: bse_data.run_bse_data_ingest(
                     datasets=BSE_WEEKLY_DATASETS,
                     explicit_date=explicit_date,
@@ -333,6 +333,11 @@ def run_ingest_job(
             )
         if coverage_builder:
             coverage_builder.record_route(
+                1,
+                status=RouteStatus.PARTIAL,
+                source="Post-market 16:02 IST close snapshots (Awaiting 17:30-18:30 IST EOD Bhavcopies)",
+            )
+            coverage_builder.record_route(
                 2,
                 status=RouteStatus.PARTIAL,
                 source="Post-market 16:02 IST close snapshots (Awaiting 17:30-18:30 IST EOD Bhavcopies)",
@@ -341,6 +346,11 @@ def run_ingest_job(
                 3,
                 status=RouteStatus.UNAVAILABLE,
                 source="Awaiting 17:30-18:30 IST exchange MTO/SCBSEALL delivery release",
+            )
+            coverage_builder.record_route(
+                4,
+                status=RouteStatus.UNAVAILABLE,
+                source="Awaiting 17:30-18:30 IST EOD Bhavcopies for OHLC structure",
             )
         summary["awaiting_eod_feeds"] = list(POSTMARKET_AWAITING_EOD_FEEDS)
 

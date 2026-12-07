@@ -209,7 +209,7 @@ def run_discovery_triage(
                 "scrip_code": None,
                 "symbol": deal.symbol,
                 "headline": headline,
-                "public_time": f"{session_date}T20:35:00+05:30",
+                "public_time": f"{deal.deal_date}T20:35:00+05:30",
                 "setup_type": SetupType.EVENT,
                 "deal_side": deal.side,
             }

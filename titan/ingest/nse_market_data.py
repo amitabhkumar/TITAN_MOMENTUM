@@ -338,21 +338,33 @@ def collect(
 
         if coverage_builder:
             eq_status = RouteStatus.DONE if eq_ok else RouteStatus.UNAVAILABLE
-            idx_status = RouteStatus.DONE if idx_ok else RouteStatus.UNAVAILABLE
+            idx_status = RouteStatus.PARTIAL if idx_ok else RouteStatus.UNAVAILABLE
+            eq_tag = dataset_status_map.get("equity_delivery", manifest.get("status"))
+            idx_tag = dataset_status_map.get("indices", manifest.get("status"))
+            coverage_builder.record_route(
+                1,
+                status=eq_status,
+                source=f"NSE sec_bhavdata_full ({eq_tag})",
+            )
             coverage_builder.record_route(
                 2,
                 status=eq_status,
-                source=f"NSE sec_bhavdata_full ({dataset_status_map.get('equity_delivery', manifest.get('status'))})",
+                source=f"NSE sec_bhavdata_full ({eq_tag})",
             )
             coverage_builder.record_route(
                 3,
                 status=eq_status,
-                source=f"NSE sec_bhavdata_full Delivery ({dataset_status_map.get('equity_delivery', manifest.get('status'))})",
+                source=f"NSE sec_bhavdata_full Delivery ({eq_tag})",
+            )
+            coverage_builder.record_route(
+                4,
+                status=eq_status,
+                source=f"NSE sec_bhavdata_full OHLC ({eq_tag})",
             )
             coverage_builder.record_route(
                 8,
                 status=idx_status,
-                source=f"NSE ind_close_all ({dataset_status_map.get('indices', manifest.get('status'))})",
+                source=f"NSE ind_close_all ({idx_tag}; domestic indices only, global cues pending)",
             )
 
     return manifest

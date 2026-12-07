@@ -6,6 +6,9 @@ objects for evening/morning discovery, post-market H1-H5 reconciliation,
 and Top-20 missed-mover recall.
 """
 from __future__ import annotations
+import logging
+import re
+logger = logging.getLogger(__name__)
 
 import csv
 import datetime as dt
@@ -298,15 +301,57 @@ def load_staged_session_data(
     # 6. NSE Bulk & Block Deals
     deals_dir = run_dir / "nse_deals"
     target_day = dt.date.fromisoformat(session_date)
+    deal_manifest_dates: dict[str, dt.date] = {}
+    deals_manifest_file = deals_dir / "manifest.json"
+    if deals_manifest_file.exists():
+        manifest_payload = json.loads(deals_manifest_file.read_text(encoding="utf-8"))
+        for ds_entry in manifest_payload.get("datasets") or []:
+            ds_name = str(ds_entry.get("dataset") or "").strip()
+            req_date = str(ds_entry.get("requested_date") or "").strip()
+            if ds_name and req_date:
+                deal_manifest_dates[ds_name] = dt.date.fromisoformat(req_date)
+
     for deal_type in ("bulk_deals", "block_deals"):
-        deal_file = _first_match(deals_dir, f"{deal_type}_*.csv")
-        if deal_file:
-            try:
-                data.nse_deals.extend(parse_nse_deals_csv(deal_file.read_bytes(), target_day, deal_type))
+        deal_files = sorted(deals_dir.glob(f"{deal_type}_*.csv")) if deals_dir.exists() else []
+        for deal_file in deal_files:
+            raw_bytes = deal_file.read_bytes()
+            non_empty_lines = [
+                ln for ln in raw_bytes.decode("utf-8-sig", errors="replace").splitlines() if ln.strip()
+            ]
+            if len(non_empty_lines) <= 1:
+                logger.info("NSE %s file '%s' is header-only (0 rows).", deal_type, deal_file.name)
                 data.loaded_sources.append(deal_file.name)
-            except ValueError:
-                # Header-only or unvalidated file is already tracked in manifest
-                pass
+                continue
+
+            deal_day = deal_manifest_dates.get(deal_type)
+            if deal_day is None:
+                m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", deal_file.name)
+                m_digits = re.search(r"(\d{8})(?=\.csv$)", deal_file.name)
+                if m_iso:
+                    deal_day = dt.date.fromisoformat(m_iso.group(1))
+                elif m_digits:
+                    tok = m_digits.group(1)
+                    if tok.startswith(("19", "20")):
+                        deal_day = dt.date(int(tok[0:4]), int(tok[4:6]), int(tok[6:8]))
+                    else:
+                        deal_day = dt.date(int(tok[4:8]), int(tok[2:4]), int(tok[0:2]))
+                else:
+                    deal_day = target_day
+
+            if deal_day > target_day:
+                raise ValueError(
+                    f"NSE deal file '{deal_file.name}' has future date {deal_day.isoformat()} "
+                    f"beyond session {target_day.isoformat()}"
+                )
+
+            parsed_rows = parse_nse_deals_csv(raw_bytes, deal_day, deal_type)
+            if not parsed_rows:
+                raise ValueError(
+                    f"NSE deal file '{deal_file.name}' had {len(non_empty_lines) - 1} data rows "
+                    f"but parsed 0 rows for deal_day={deal_day.isoformat()}"
+                )
+            data.nse_deals.extend(parsed_rows)
+            data.loaded_sources.append(deal_file.name)
 
     # 7. BSE Announcements
     ann_dir = run_dir / "bse_data" / "announcements"

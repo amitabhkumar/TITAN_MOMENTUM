@@ -42,15 +42,15 @@ VALIDATED_STATUSES = {
 
 # SOP-04 route mapping for BSE datasets
 BSE_DATASET_TO_ROUTE: dict[str, int] = {
-    "announcements": 1,
+    "announcements": 5,
     "delivery": 3,
-    "bulk_block": 4,
-    "shareholding": 5,
-    "pledges": 5,
-    "corporate_actions": 5,
-    "high_low": 8,
+    "bulk_block": 6,
+    "shareholding": 6,
+    "pledges": 6,
+    "corporate_actions": 9,
+    "high_low": 4,
     "breadth": 8,
-    "market_quotes": 8,
+    "market_quotes": 1,
     "asm": 9,
     "gsm": 9,
     "var_margin": 9,
@@ -1590,13 +1590,14 @@ def record_bse_results_to_sop(
     if coverage_builder:
         for route_id, items in route_states.items():
             if all(ok for _, ok in items):
-                r_status = RouteStatus.DONE
+                r_status = RouteStatus.PARTIAL if route_id == 8 else RouteStatus.DONE
             elif any(ok for _, ok in items):
                 r_status = RouteStatus.PARTIAL
             else:
                 r_status = RouteStatus.UNAVAILABLE
             summary = ", ".join(f"{ds}={'OK' if ok else 'FAIL'}" for ds, ok in items)
-            coverage_builder.record_route(route_id, status=r_status, source=f"BSE ({summary})")
+            suffix = "; domestic breadth only, global cues pending" if route_id == 8 else ""
+            coverage_builder.record_route(route_id, status=r_status, source=f"BSE ({summary}{suffix})")
 
 
 def run_bse_data_ingest(

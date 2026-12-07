@@ -497,9 +497,19 @@ def run_bse_bhavcopy_ingest(
         )
     if coverage_builder:
         coverage_builder.record_route(
+            1,
+            status=r_status,
+            source=f"BSE UDiFF Bhavcopy ({manifest['status']})",
+        )
+        coverage_builder.record_route(
             2,
             status=r_status,
             source=f"BSE UDiFF Bhavcopy ({manifest['status']})",
+        )
+        coverage_builder.record_route(
+            4,
+            status=r_status,
+            source=f"BSE UDiFF Bhavcopy OHLC ({manifest['status']})",
         )
 
     return manifest

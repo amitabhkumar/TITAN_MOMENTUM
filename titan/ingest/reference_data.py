@@ -452,17 +452,27 @@ def run_reference_data_ingest(
             )
 
     if coverage_builder:
-        ca_ok = results["fetches"].get("ca_feed", {}).get("status") == "ok"
-        sec_ok = results["fetches"].get("symbol_sector_map", {}).get("status") == "ok"
+        ca_info = results["fetches"].get("ca_feed", {})
+        sec_info = results["fetches"].get("symbol_sector_map", {})
+        eq_info = results["fetches"].get("equity_l", {})
+        ca_ok = ca_info.get("status") == "ok"
+        sec_ok = sec_info.get("status") == "ok"
+        sec_rows = int(sec_info.get("rows") or 0)
+        eq_rows = int(eq_info.get("rows") or 0)
+        cov_str = (
+            f"{sec_rows}/{eq_rows} ({100.0 * sec_rows / eq_rows:.2f}%)"
+            if eq_rows > 0
+            else f"{sec_rows} rows"
+        )
         coverage_builder.record_route(
-            5,
+            9,
             status=RouteStatus.DONE if ca_ok else RouteStatus.UNAVAILABLE,
-            source=f"NSE Corporate Actions ({results['fetches']['ca_feed']['status']})",
+            source=f"NSE Corporate Actions ({ca_info.get('status', 'missing')})",
         )
         coverage_builder.record_route(
             8,
-            status=RouteStatus.DONE if sec_ok else RouteStatus.UNAVAILABLE,
-            source=f"NSE Sector Constituents ({results['fetches']['symbol_sector_map']['status']})",
+            status=RouteStatus.PARTIAL if sec_ok else RouteStatus.UNAVAILABLE,
+            source=f"NSE Sector Constituents ({sec_info.get('status', 'missing')}, {cov_str}; global/index cues pending)",
         )
 
     ok_count = sum(1 for v in results["fetches"].values() if v.get("status") == "ok")

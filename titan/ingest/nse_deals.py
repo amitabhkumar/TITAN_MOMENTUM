@@ -199,7 +199,7 @@ def run_nse_deals_ingest(
                 )
             if coverage_builder:
                 coverage_builder.record_route(
-                    4,
+                    6,
                     status=RouteStatus.UNAVAILABLE,
                     source="NSE Bulk/Block Deals (Pending 20:35 IST publication window)",
                 )
@@ -215,7 +215,7 @@ def run_nse_deals_ingest(
             )
         if coverage_builder:
             coverage_builder.record_route(
-                4,
+                6,
                 status=RouteStatus.UNAVAILABLE,
                 source=f"NSE Bulk/Block Deals (BLOCKED: {exc})",
             )
@@ -428,7 +428,7 @@ def run_nse_deals_ingest(
                 )
             if coverage_builder:
                 coverage_builder.record_route(
-                    4,
+                    6,
                     status=route_status,
                     source=f"NSE Bulk/Block Deals ({manifest['status']})",
                 )

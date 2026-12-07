@@ -102,15 +102,36 @@ class NineRouteCoverageBuilder:
             raise ValueError(f"SOP-04: Route {route_id} requires an explicit source description.")
 
         spec = spec_map[route_id]
-        entry = RouteCoverage(
-            route_id=spec.route_id,
-            workstream=spec.workstream,
-            route_name=spec.route_name,
-            status=status,
-            source=source.strip(),
-            window=(window or self.default_window).strip(),
-            scope=(scope or spec.default_scope).strip(),
-        )
+        clean_source = source.strip()
+        clean_window = (window or self.default_window).strip()
+        clean_scope = (scope or spec.default_scope).strip()
+
+        existing = self._recorded.get(route_id)
+        if existing is not None:
+            parts = [p.strip() for p in existing.source.split(";") if p.strip()]
+            if clean_source not in parts:
+                parts.append(clean_source)
+            merged_source = "; ".join(parts)
+            merged_status = existing.status if existing.status == status else RouteStatus.PARTIAL
+            entry = RouteCoverage(
+                route_id=spec.route_id,
+                workstream=spec.workstream,
+                route_name=spec.route_name,
+                status=merged_status,
+                source=merged_source,
+                window=clean_window,
+                scope=clean_scope,
+            )
+        else:
+            entry = RouteCoverage(
+                route_id=spec.route_id,
+                workstream=spec.workstream,
+                route_name=spec.route_name,
+                status=status,
+                source=clean_source,
+                window=clean_window,
+                scope=clean_scope,
+            )
         self._recorded[route_id] = entry
         return entry
 
