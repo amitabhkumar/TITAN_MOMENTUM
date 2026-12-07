@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from tests.test_cli_pipeline_e2e import _seed_staged_eod
 from titan.cli import _run_formal_pipeline_job
 from titan.freeze.freezer import LocalFilesystemStorage
 from titan.ledger.watermarks import WatermarkLedger
@@ -84,17 +85,29 @@ def _seed_morning_staging(staging_root: Path, session_date: str = "2026-12-07") 
         ),
         encoding="utf-8",
     )
+    # Exact production nested schema of eq_band_changes_*.csv.effective.json
     (run_dir / "nse_reports" / "eq_band_changes_07122026.csv.effective.json").write_text(
         json.dumps(
             {
+                "status": "OK",
                 "effective_date": "2026-12-07",
                 "records": [
                     {
-                        "symbol": "CORONA",
-                        "series": "EQ",
-                        "security_name": "CORONA Remedies Limited",
-                        "from_band": "20",
-                        "to_band": "10",
+                        "csv_record": {
+                            "Sr. No": "1",
+                            "Symbol": "CORONA",
+                            "Series": "EQ",
+                            "Security Name": "CORONA Remedies Limited",
+                            "From": "20",
+                            "To": "10",
+                        },
+                        "official_record": {
+                            "effectiveDate": "07-DEC-2026",
+                            "fromPriceBand": "20",
+                            "secName": "CORONA Remedies Limited",
+                            "symbol": "CORONA",
+                            "toPriceBand": "10",
+                        },
                     }
                 ],
             }
@@ -107,7 +120,7 @@ def _seed_morning_staging(staging_root: Path, session_date: str = "2026-12-07") 
                 {
                     "NEWSID": "N1",
                     "SCRIP_CD": "500209",
-                    "SLONGNAME": "Infosys Limited",
+                    "SLONGNAME": "Infosys Ltd",
                     "NEWSSUB": "Infosys wins USD 500M multi-year cloud contract",
                     "NEWS_DT": "2026-12-07T07:10:00+05:30",
                     "CATEGORYNAME": "Company Update",
@@ -116,7 +129,7 @@ def _seed_morning_staging(staging_root: Path, session_date: str = "2026-12-07") 
                 {
                     "NEWSID": "N1",
                     "SCRIP_CD": "500209",
-                    "SLONGNAME": "Infosys Limited",
+                    "SLONGNAME": "Infosys Ltd",
                     "NEWSSUB": "Infosys wins USD 500M multi-year cloud contract",
                     "NEWS_DT": "2026-12-07T07:10:00+05:30",
                     "CATEGORYNAME": "Company Update",
@@ -159,22 +172,35 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     assert digest["run_metadata"]["session_date"] == "2026-12-07"
     assert len(digest["routes_coverage"]) == 9
 
-    # Honest Gate 4 sector coverage (1 / 4 = 25.0%)
     sec_cov = digest["sector_map_coverage"]
     assert sec_cov["status"] == "PARTIAL"
     assert sec_cov["mapped_symbols"] == 1
     assert sec_cov["universe_equities"] == 4
     assert sec_cov["coverage_pct"] == 25.0
 
-    # Zero silent drops on Friday block deal, corporate action, band change, deduplicated announcements
     ev = digest["incoming_evidence"]
     assert ev["block_deals"]["total_count"] == 1
     assert ev["block_deals"]["rows"][0]["symbol"] == "CORONA"
     assert ev["block_deals"]["rows"][0]["value_cr"] == 256.21
     assert ev["corporate_actions"]["total_count"] == 1
+
+    # Nested eq_band_changes parsed cleanly with zero blank fields
     assert ev["price_band_changes"]["total_count"] == 1
+    band_row = ev["price_band_changes"]["records"][0]
+    assert band_row["symbol"] == "CORONA"
+    assert band_row["series"] == "EQ"
+    assert band_row["from_band"] == "20"
+    assert band_row["to_band"] == "10"
+
+    # BSE announcement resolved 'Infosys Ltd' -> 'INFY' + sector + access_label
     assert ev["bse_announcements"]["total_raw"] == 2
     assert ev["bse_announcements"]["total_unique"] == 1
+    ann_row = ev["bse_announcements"]["rows"][0]
+    assert ann_row["symbol"] == "INFY"
+    assert ann_row["sector"] == "NIFTY IT"
+    assert ann_row["access_label"] == "No known special constraint"
+
+    # Surveillance excludes unconstrained stocks
     surv = ev["surveillance_restrictions"]
     assert surv["non_full_total"] == 1
     assert surv["active_evidence_restrictions_count"] == 1
@@ -185,6 +211,7 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     recall = json.loads(recall_file.read_text(encoding="utf-8"))
     assert recall["recall_status"] == "AWAITING_POSTMARKET_EOD_BHAVCOPY"
     assert recall["latest_postmarket_recall"] is None
+    assert "Pre-Open Issued" in recall["cohort_performance"] or len(recall["cohort_performance"]) == 3
 
     # Verify prior post-market recall is preserved across subsequent ephemeral morning runs
     frozen_json = next(p for p in frozen_dir.glob("TITAN_V3.0_*.json") if not p.name.endswith(".freeze_receipt.json"))
@@ -222,7 +249,6 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
         failure_ledger=FailureLedger(ledger_dir / "failures.jsonl"),
         recall_report=sample_recall,
     )
-    # Run again with recall_report=None (morning run) -> must preserve 2026-12-04 recall
     export_sop_v3_processed_artifacts(
         processed_dir=processed_dir,
         report=rep,
@@ -236,3 +262,33 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     assert carried["recall_status"] == "CARRIED_FORWARD_FROM_PRIOR_POSTMARKET"
     assert carried["latest_postmarket_recall"]["session_date"] == "2026-12-04"
     assert carried["rolling_sessions_history"][0]["top20_gainers_headline"] == "4/20 (20.0%)"
+
+
+def test_evening_pipeline_runs_sop17_recall_and_populates_market_movers(tmp_path: Path) -> None:
+    staging_dir = tmp_path / "staging"
+    _seed_staged_eod(staging_dir, "2026-12-04")
+
+    rc = _run_formal_pipeline_job(
+        "pipeline-evening",
+        "2026-12-04",
+        watermark_ledger=WatermarkLedger(tmp_path / "watermarks.jsonl"),
+        frozen_storage=LocalFilesystemStorage(tmp_path / "frozen"),
+        pdf_storage=LocalPdfStorage(tmp_path / "pdf"),
+        outcome_ledger=OutcomeLedger(tmp_path / "outcomes.jsonl"),
+        failure_ledger=FailureLedger(tmp_path / "failures.jsonl"),
+        weekly_ledger=WeeklyReviewLedger(tmp_path / "weekly.jsonl"),
+        staging_dir=staging_dir,
+    )
+    assert rc == 0
+
+    recall_json = staging_dir / "pipeline-postmarket" / "2026-12-04" / "recall_report.json"
+    assert recall_json.exists()
+
+    digest = json.loads((tmp_path / "processed" / DIGEST_FILENAME).read_text(encoding="utf-8"))
+    assert digest["market_movers"]["eligible_unique_equities"] > 0
+    assert len(digest["market_movers"]["top_gainers"]) > 0
+
+    recall = json.loads((tmp_path / "processed" / RECALL_SUMMARY_FILENAME).read_text(encoding="utf-8"))
+    assert recall["recall_status"] == "AVAILABLE"
+    assert recall["latest_postmarket_recall"]["session_date"] == "2026-12-04"
+    assert recall["rolling_sessions_history"][0]["session_date"] == "2026-12-04"

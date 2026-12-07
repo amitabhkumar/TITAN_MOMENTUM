@@ -358,15 +358,18 @@ def _run_formal_pipeline_job(
                 len(candidates),
             )
 
-    # SOP-17: Post-market Top-20 missed-mover recall from staged exchange files
+    # SOP-17: Top-20 missed-mover recall once official EOD Bhavcopies are staged (16:02 post-market or 20:45 evening)
     recall_rep = None
-    if mode == RunMode.POST_MARKET_REVIEW and gate.is_trading_day:
-        eod_staged = load_staged_session_data(
-            staging_root=staging_dir,
-            ingest_job="ingest-eod",
-            session_date=session_date,
-        )
-        recall_source = eod_staged if eod_staged.loaded_sources else staged_data
+    if mode in (RunMode.POST_MARKET_REVIEW, RunMode.EVENING_DISCOVERY) and gate.is_trading_day:
+        if mode == RunMode.EVENING_DISCOVERY and staged_data and staged_data.loaded_sources:
+            recall_source = staged_data
+        else:
+            eod_staged = load_staged_session_data(
+                staging_root=staging_dir,
+                ingest_job="ingest-eod",
+                session_date=session_date,
+            )
+            recall_source = eod_staged if eod_staged.loaded_sources else staged_data
         market_entries = recall_source.build_market_mover_entries() if recall_source else []
         if market_entries:
             prior_reports_today = [
@@ -383,7 +386,7 @@ def _run_formal_pipeline_job(
                 market_entries=market_entries,
                 assessed_decisions=assessed_today,
             )
-            out_dir = staging_dir / job / session_date
+            out_dir = staging_dir / "pipeline-postmarket" / session_date
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "recall_report.json").write_text(
                 recall_rep.model_dump_json(indent=2) + "\n", encoding="utf-8"

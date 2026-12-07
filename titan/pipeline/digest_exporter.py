@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from titan.outcomes.failures import FailureLedger, summarize_failures_by_category
 from titan.outcomes.recall import MissedMoverRecallReport
-from titan.outcomes.reconcile import OutcomeLedger
+from titan.outcomes.reconcile import OutcomeLedger, OutcomeRecord, summarize_cohort_performance
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.sop_v3_models import SOP_VERSION_LOCK, TitanRunReport
 
@@ -49,19 +50,52 @@ def _lookup_access(staged: StagedSessionData, symbol: str) -> Any:
     return None
 
 
-def _resolve_symbol_from_scrip(staged: StagedSessionData, scrip_code: str) -> str:
-    code = scrip_code.strip()
-    if not code:
-        return ""
-    by_bse = getattr(staged.universe, "_by_bse_code", None)
-    if isinstance(by_bse, dict):
-        sec = by_bse.get(code)
-        if sec is not None:
-            return str(getattr(sec, "nse_symbol", "") or getattr(sec, "bse_symbol", "") or "").strip().upper()
-    for sec in getattr(staged.universe, "_by_isin", {}).values():
-        if str(getattr(sec, "bse_scrip_code", "") or "").strip() == code:
-            return str(getattr(sec, "nse_symbol", "") or getattr(sec, "bse_symbol", "") or "").strip().upper()
-    return ""
+def _norm_company_name(name: str) -> str:
+    """Normalize issuer names safely (e.g., 'Infosys Ltd.' == 'INFOSYS LIMITED')."""
+    s = name.upper().replace("&", " AND ")
+    s = re.sub(r"[^A-Z0-9\s]", " ", s)
+    tokens = s.split()
+    if tokens and tokens[-1] == "LIMITED":
+        tokens[-1] = "LTD"
+    return " ".join(tokens)
+
+
+def _build_bse_symbol_resolvers(
+    staged: StagedSessionData,
+) -> tuple[dict[str, str], dict[str, str | None]]:
+    """
+    Build deterministic resolvers from UniverseRegistry:
+      1. Exact ISIN cross-listing map: BSE scrip code -> NSE symbol.
+      2. Unambiguous normalized company name -> NSE symbol (returns None on collisions).
+    """
+    bse_scrip_to_nse: dict[str, str] = {}
+    name_to_nse: dict[str, str | None] = {}
+
+    by_isin = getattr(staged.universe, "_by_isin", {})
+    for listings in by_isin.values():
+        if not isinstance(listings, list):
+            listings = [listings]
+        secs = [getattr(x, "security", x) for x in listings]
+        nse_sec = next((s for s in secs if getattr(s, "exchange", "") == "NSE"), None)
+        bse_secs = [s for s in secs if getattr(s, "exchange", "") == "BSE"]
+
+        if nse_sec is not None:
+            nse_sym = str(getattr(nse_sec, "ticker", "") or "").strip().upper()
+            if nse_sym:
+                for b in bse_secs:
+                    code = str(getattr(b, "ticker", "") or "").strip()
+                    if code:
+                        bse_scrip_to_nse[code] = nse_sym
+                for sec in [nse_sec, *bse_secs]:
+                    norm = _norm_company_name(str(getattr(sec, "issuer_name", "") or ""))
+                    if not norm:
+                        continue
+                    if norm not in name_to_nse:
+                        name_to_nse[norm] = nse_sym
+                    elif name_to_nse[norm] != nse_sym:
+                        name_to_nse[norm] = None  # ambiguous: never guess
+
+    return bse_scrip_to_nse, name_to_nse
 
 
 def _load_price_band_changes(staging_dir: Path) -> dict[str, Any]:
@@ -82,14 +116,48 @@ def _load_price_band_changes(staging_dir: Path) -> dict[str, Any]:
             eff_date = str(payload.get("effective_date") or "")
             loaded_files.append(ef.name)
             for rec in payload.get("records") or []:
+                if not isinstance(rec, dict):
+                    continue
+                csv_rec = rec.get("csv_record") if isinstance(rec.get("csv_record"), dict) else {}
+                off_rec = rec.get("official_record") if isinstance(rec.get("official_record"), dict) else {}
                 records.append(
                     {
-                        "effective_date": eff_date,
-                        "symbol": str(rec.get("symbol") or rec.get("Symbol") or "").strip().upper(),
-                        "series": str(rec.get("series") or rec.get("Series") or "").strip().upper(),
-                        "security_name": str(rec.get("security_name") or rec.get("Security Name") or "").strip(),
-                        "from_band": str(rec.get("from_band") or rec.get("from") or rec.get("From") or "").strip(),
-                        "to_band": str(rec.get("to_band") or rec.get("to") or rec.get("To") or "").strip(),
+                        "effective_date": eff_date or str(off_rec.get("effectiveDate") or ""),
+                        "symbol": str(
+                            csv_rec.get("Symbol")
+                            or off_rec.get("symbol")
+                            or rec.get("symbol")
+                            or rec.get("Symbol")
+                            or ""
+                        ).strip().upper(),
+                        "series": str(
+                            csv_rec.get("Series")
+                            or off_rec.get("series")
+                            or rec.get("series")
+                            or rec.get("Series")
+                            or ""
+                        ).strip().upper(),
+                        "security_name": str(
+                            csv_rec.get("Security Name")
+                            or off_rec.get("secName")
+                            or rec.get("security_name")
+                            or rec.get("Security Name")
+                            or ""
+                        ).strip(),
+                        "from_band": str(
+                            csv_rec.get("From")
+                            or off_rec.get("fromPriceBand")
+                            or rec.get("from_band")
+                            or rec.get("From")
+                            or ""
+                        ).strip(),
+                        "to_band": str(
+                            csv_rec.get("To")
+                            or off_rec.get("toPriceBand")
+                            or rec.get("to_band")
+                            or rec.get("To")
+                            or ""
+                        ).strip(),
                     }
                 )
     else:
@@ -134,32 +202,23 @@ def _load_bse_surveillance_counts(staging_dir: Path) -> dict[str, Any]:
 def _extract_nse_delivery_metrics(staged: StagedSessionData) -> dict[str, dict[str, Any]]:
     by_sym: dict[str, dict[str, Any]] = {}
     for row in staged.nse_equity_rows:
-        valid_obj = getattr(row, "validation", None)
-        if valid_obj is not None and not getattr(valid_obj, "is_valid", True):
+        if not row.validation.is_valid:
             continue
-        sym = str(getattr(row, "symbol", "") or "").strip().upper()
-        series = str(getattr(row, "series", "") or "").strip().upper()
+        sym = row.symbol.strip().upper()
+        series = row.series.strip().upper()
         if not sym:
             continue
         if sym in by_sym and series != "EQ":
             continue
-        bar = getattr(row, "bar", None)
-        close = getattr(bar, "close", None)
-        volume = getattr(bar, "volume", None)
-        prev_close = getattr(row, "prev_close", None)
+        close = row.bar.close
+        volume = row.bar.volume
+        prev_close = row.prev_close
 
-        deliv_pct = (
-            getattr(row, "delivery_pct", None)
-            if getattr(row, "delivery_pct", None) is not None
-            else getattr(row, "deliverable_pct", getattr(row, "deliv_pct", None))
-        )
-        turnover_cr = getattr(row, "turnover_cr", None)
-        if turnover_cr is None:
-            t_lacs = getattr(row, "turnover_lacs", None)
-            if t_lacs is not None:
-                turnover_cr = float(t_lacs) / 100.0
-            elif close is not None and volume is not None:
-                turnover_cr = (float(close) * float(volume)) / 1e7
+        turnover_cr: float | None = None
+        if row.turnover_lacs is not None:
+            turnover_cr = float(row.turnover_lacs) / 100.0
+        elif close is not None and volume is not None:
+            turnover_cr = (float(close) * float(volume)) / 1e7
 
         ret_pct = (
             round(((float(close) - float(prev_close)) / float(prev_close)) * 100.0, 2)
@@ -174,7 +233,7 @@ def _extract_nse_delivery_metrics(staged: StagedSessionData) -> dict[str, dict[s
             "return_pct": ret_pct,
             "volume": int(volume) if volume is not None else None,
             "turnover_cr": round(float(turnover_cr), 2) if turnover_cr is not None else None,
-            "delivery_pct": round(float(deliv_pct), 2) if deliv_pct is not None else None,
+            "delivery_pct": round(float(row.delivery_pct), 2) if row.delivery_pct is not None else None,
         }
     return by_sym
 
@@ -185,7 +244,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
 
     by_isin: dict[str, dict[str, Any]] = {}
     for entry in mover_entries:
-        close = getattr(entry.signal_bar, "close", None)
+        close = entry.signal_bar.close
         prev = entry.prev_close
         if close is None or not prev or prev <= 0:
             continue
@@ -195,7 +254,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
             continue
         sym = entry.ticker.strip().upper()
         nse_m = nse_metrics.get(sym, {}) if entry.exchange == "NSE" else {}
-        vol = getattr(entry.signal_bar, "volume", None)
+        vol = entry.signal_bar.volume
         turnover_cr = nse_m.get("turnover_cr")
         if turnover_cr is None and vol is not None:
             turnover_cr = round((float(close) * float(vol)) / 1e7, 2)
@@ -253,66 +312,31 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
     return summary, mover_symbols
 
 
-def _read_outcome_records(outcome_ledger: OutcomeLedger) -> list[dict[str, Any]]:
-    for method_name in ("load_all_records", "load_latest_records", "load_all"):
-        fn = getattr(outcome_ledger, method_name, None)
-        if callable(fn):
-            recs = fn()
-            return [r.model_dump() if hasattr(r, "model_dump") else dict(r) for r in recs]
-    lpath = getattr(outcome_ledger, "ledger_path", None)
-    if isinstance(lpath, Path) and lpath.exists():
-        rows: list[dict[str, Any]] = []
-        for ln in lpath.read_text(encoding="utf-8").splitlines():
-            if ln.strip():
-                try:
-                    rows.append(json.loads(ln))
-                except Exception:
-                    continue
-        return rows
-    return []
+def _load_latest_outcome_records(outcome_ledger: OutcomeLedger) -> list[OutcomeRecord]:
+    if hasattr(outcome_ledger, "load_latest_records"):
+        return list(outcome_ledger.load_latest_records())
+    all_recs = outcome_ledger.load_all_records()
+    latest: dict[str, OutcomeRecord] = {}
+    for rec in all_recs:
+        prev = latest.get(rec.decision_id)
+        if prev is None or rec.revision >= prev.revision:
+            latest[rec.decision_id] = rec
+    return list(latest.values())
 
 
-def _summarize_cohorts_from_outcomes(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
-    # Deduplicate by decision_id keeping latest entry
-    latest_by_id: dict[str, dict[str, Any]] = {}
-    for idx, rec in enumerate(outcomes):
-        key = str(rec.get("decision_id") or rec.get("outcome_id") or f"row_{idx}")
-        latest_by_id[key] = rec
-
-    buckets: dict[str, dict[str, int]] = {
-        "Pre-Open": {"total": 0, "scored": 0, "hits": 0, "misses": 0},
-        "Late": {"total": 0, "scored": 0, "hits": 0, "misses": 0},
-        "Other": {"total": 0, "scored": 0, "hits": 0, "misses": 0},
-    }
-    for rec in latest_by_id.values():
-        cohort_raw = str(rec.get("cohort") or rec.get("cohort_type") or "").lower()
-        if "pre" in cohort_raw:
-            bkey = "Pre-Open"
-        elif "late" in cohort_raw:
-            bkey = "Late"
-        else:
-            bkey = "Other"
-        b = buckets[bkey]
-        b["total"] += 1
-        hit_flag = rec.get("directional_hit")
-        if hit_flag is True:
-            b["scored"] += 1
-            b["hits"] += 1
-        elif hit_flag is False:
-            b["scored"] += 1
-            b["misses"] += 1
-
+def _build_cohort_performance(outcome_ledger: OutcomeLedger) -> dict[str, Any]:
+    latest = _load_latest_outcome_records(outcome_ledger)
+    raw = summarize_cohort_performance(latest)
     formatted: dict[str, Any] = {}
-    for name, b in buckets.items():
-        if b["scored"] > 0:
-            pct = round(100.0 * b["hits"] / b["scored"], 1)
-            display = f"{b['hits']}/{b['scored']} ({pct:.1f}%)"
-        else:
-            pct = None
-            display = "N/A (0/0)"
-        formatted[name] = {
-            **b,
-            "directional_hit_rate_pct": pct,
+    for cohort_enum, metrics in raw.items():
+        scored = int(metrics.get("directional_scored") or 0)
+        correct = int(metrics.get("correct") or 0)
+        pct = metrics.get("directional_hit_rate_pct")
+        rounded_pct = round(float(pct), 1) if pct is not None else None
+        display = f"{correct}/{scored} ({rounded_pct:.1f}%)" if scored > 0 and rounded_pct is not None else "N/A (0/0)"
+        formatted[cohort_enum.value] = {
+            **metrics,
+            "directional_hit_rate_pct": rounded_pct,
             "directional_hit_rate_display": display,
         }
     return formatted
@@ -469,13 +493,15 @@ def export_sop_v3_processed_artifacts(
         if rec.get("symbol"):
             active_symbols.add(rec["symbol"])
 
-    # Deduplicated compact BSE announcements (all unique items preserved)
+    # Deduplicated compact BSE announcements with ISIN + unambiguous company-name NSE symbol resolution
     ann_items: list[dict[str, Any]] = []
     seen_ann_keys: set[tuple[str, str, str]] = set()
     raw_ann_count = len(staged_data.bse_announcements) if staged_data else 0
     if staged_data is not None:
+        bse_scrip_to_nse, name_to_nse = _build_bse_symbol_resolvers(staged_data)
         for ann in staged_data.bse_announcements:
             scrip = str(ann.get("SCRIP_CD") or "").strip()
+            comp_name = str(ann.get("SLONGNAME") or "").strip()
             subj = str(ann.get("NEWSSUB") or ann.get("HEADLINE") or "").strip()
             news_dt = str(ann.get("NEWS_DT") or ann.get("DT_TM") or "").strip()
             news_id = str(ann.get("NEWSID") or "").strip()
@@ -483,7 +509,8 @@ def export_sop_v3_processed_artifacts(
             if dedup_key in seen_ann_keys:
                 continue
             seen_ann_keys.add(dedup_key)
-            sym = _resolve_symbol_from_scrip(staged_data, scrip)
+
+            sym = bse_scrip_to_nse.get(scrip) or (name_to_nse.get(_norm_company_name(comp_name)) or "")
             if sym:
                 active_symbols.add(sym)
             ann_items.append(
@@ -491,7 +518,7 @@ def export_sop_v3_processed_artifacts(
                     "news_id": news_id,
                     "scrip_code": scrip,
                     "symbol": sym,
-                    "company_name": str(ann.get("SLONGNAME") or "").strip(),
+                    "company_name": comp_name,
                     "news_dt": news_dt,
                     "category": str(ann.get("CATEGORYNAME") or "").strip(),
                     "subject": subj,
@@ -660,7 +687,6 @@ def export_sop_v3_processed_artifacts(
         merged_history_by_date[d] for d in sorted(merged_history_by_date.keys(), reverse=True)[:20]
     ]
 
-    outcomes = _read_outcome_records(outcome_ledger)
     recall_payload: dict[str, Any] = {
         "schema_version": RECALL_SCHEMA_VERSION,
         "sop_version": SOP_VERSION_LOCK,
@@ -669,7 +695,7 @@ def export_sop_v3_processed_artifacts(
         "latest_run_mode": report.mode.value,
         "recall_status": recall_status,
         "latest_postmarket_recall": latest_recall_block,
-        "cohort_performance": _summarize_cohorts_from_outcomes(outcomes),
+        "cohort_performance": _build_cohort_performance(outcome_ledger),
         "failure_category_counts": failure_counts,
         "rolling_sessions_history": rolling_history,
     }
