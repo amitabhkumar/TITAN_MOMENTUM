@@ -10,10 +10,12 @@ Each fetch is isolated so partial upstream throttling never blocks remaining fee
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import hashlib
 import io
 import json
+import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -88,6 +90,56 @@ def _parse_ex_date(raw: str) -> str | None:
     return None
 
 
+class _PlaywrightResponse:
+    """Minimal requests.Response-compatible wrapper around Playwright APIResponse."""
+
+    def __init__(self, status_code: int, content: bytes, url: str) -> None:
+        self.status_code = status_code
+        self.content = content
+        self.url = url
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise requests.HTTPError(
+                f"{self.status_code} Client Error for url: {self.url}",
+                response=self,  # type: ignore[arg-type]
+            )
+
+    def json(self) -> Any:
+        return json.loads(self.content.decode("utf-8"))
+
+
+class _PlaywrightContextSession:
+    """Adapter exposing .get() backed by an Akamai-warmed Playwright BrowserContext."""
+
+    def __init__(self, context: Any) -> None:
+        self._context = context
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30,
+    ) -> _PlaywrightResponse:
+        # Preserve Chromium's native User-Agent / sec-ch-ua headers so Akamai _abck cookies match
+        merged = {
+            k: v
+            for k, v in NSE_HEADERS.items()
+            if k.lower() != "user-agent"
+        }
+        if headers:
+            for k, v in headers.items():
+                if k.lower() != "user-agent":
+                    merged[k] = v
+        resp = self._context.request.get(url, headers=merged, timeout=int(timeout * 1000))
+        return _PlaywrightResponse(
+            status_code=int(resp.status),
+            content=bytes(resp.body()),
+            url=url,
+        )
+
+
 def make_nse_session() -> requests.Session:
     sess = requests.Session()
     sess.headers.update(NSE_HEADERS)
@@ -96,6 +148,48 @@ def make_nse_session() -> requests.Session:
     except Exception:
         pass
     return sess
+
+
+@contextmanager
+def _open_live_nse_session() -> Any:
+    """Open a Chromium browser context warmed on nseindia.com, falling back to requests."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        yield make_nse_session()
+        return
+
+    headless_mode = os.getenv("PLAYWRIGHT_HEADLESS", "false").lower() == "true"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=headless_mode,
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                ],
+            )
+            try:
+                context = browser.new_context()
+                page = context.new_page()
+                page.set_default_timeout(45000)
+                page.goto("https://www.nseindia.com/", wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(2500)
+                try:
+                    page.goto(
+                        "https://www.nseindia.com/market-data/live-equity-market",
+                        wait_until="domcontentloaded",
+                        timeout=30000,
+                    )
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    pass
+                yield _PlaywrightContextSession(context)
+            finally:
+                browser.close()
+    except Exception:
+        yield make_nse_session()
 
 
 def parse_ca_purpose(purpose: str) -> tuple[str, float | None, bool]:
@@ -412,7 +506,6 @@ def run_reference_data_ingest(
     ddmmyyyy = clock.strftime("%d%m%Y")
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    sess = session or make_nse_session()
     results: dict[str, Any] = {
         "generated_at_ist": clock.isoformat(),
         "fetches": {},
@@ -425,31 +518,40 @@ def run_reference_data_ingest(
         "ca_feed": "NSE_CORPORATE_ACTIONS",
     }
 
-    tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = [
-        ("equity_l", lambda: fetch_equity_l(sess, output_dir, uploader=uploader)),
-        ("symbol_sector_map", lambda: fetch_symbol_sector_map(sess, output_dir, today_iso, uploader=uploader)),
-        ("etf_list", lambda: fetch_etf_list(sess, output_dir, ddmmyyyy, uploader=uploader)),
-        ("ca_feed", lambda: fetch_ca_feed(sess, output_dir, ddmmyyyy, clock, uploader=uploader)),
-    ]
+    @contextmanager
+    def _session_scope() -> Any:
+        if session is not None:
+            yield session
+        else:
+            with _open_live_nse_session() as live_sess:
+                yield live_sess
 
-    for name, fn in tasks:
-        try:
-            res = fn()
-            results["fetches"][name] = res
-            ok = res.get("status") == "ok"
-        except Exception as exc:
-            results["fetches"][name] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-            ok = False
+    with _session_scope() as sess:
+        tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+            ("equity_l", lambda: fetch_equity_l(sess, output_dir, uploader=uploader)),
+            ("symbol_sector_map", lambda: fetch_symbol_sector_map(sess, output_dir, today_iso, uploader=uploader)),
+            ("etf_list", lambda: fetch_etf_list(sess, output_dir, ddmmyyyy, uploader=uploader)),
+            ("ca_feed", lambda: fetch_ca_feed(sess, output_dir, ddmmyyyy, clock, uploader=uploader)),
+        ]
 
-        finished_ist = datetime.now(IST).isoformat()
-        if watermark_ledger:
-            watermark_ledger.record_attempt(
-                feed_map[name],
-                status=RouteStatus.DONE if ok else RouteStatus.UNAVAILABLE,
-                new_covered_through_ist=finished_ist if ok else None,
-                overlap_minutes=30,
-                attempted_at_ist=finished_ist,
-            )
+        for name, fn in tasks:
+            try:
+                res = fn()
+                results["fetches"][name] = res
+                ok = res.get("status") == "ok"
+            except Exception as exc:
+                results["fetches"][name] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                ok = False
+
+            finished_ist = datetime.now(IST).isoformat()
+            if watermark_ledger:
+                watermark_ledger.record_attempt(
+                    feed_map[name],
+                    status=RouteStatus.DONE if ok else RouteStatus.UNAVAILABLE,
+                    new_covered_through_ist=finished_ist if ok else None,
+                    overlap_minutes=30,
+                    attempted_at_ist=finished_ist,
+                )
 
     if coverage_builder:
         ca_info = results["fetches"].get("ca_feed", {})
