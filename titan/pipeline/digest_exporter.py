@@ -510,7 +510,7 @@ def export_sop_v3_processed_artifacts(
         for (sym, ser), acc in sorted(staged_data.access_by_symbol_series.items()):
             lbl = _access_label_str(acc)
             counts_by_label[lbl] = counts_by_label.get(lbl, 0) + 1
-            if lbl != "Full":
+            if lbl not in ("No known special constraint", "Full"):
                 non_full_total += 1
                 if sym in active_symbols:
                     active_restrictions.append(

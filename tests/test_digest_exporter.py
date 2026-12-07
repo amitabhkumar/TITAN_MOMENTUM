@@ -54,6 +54,36 @@ def _seed_morning_staging(staging_root: Path, session_date: str = "2026-12-07") 
         json.dumps({"datasets": [{"dataset": "block_deals", "requested_date": "2026-12-04"}]}),
         encoding="utf-8",
     )
+    (run_dir / "nse_reports" / "security_access_evidence.json").write_text(
+        json.dumps(
+            {
+                "report_date": "2026-12-04",
+                "target_date": "2026-12-07",
+                "records": [
+                    {
+                        "symbol": "INFY",
+                        "series": "EQ",
+                        "master_snapshot": {"blockers": []},
+                        "gsm_esm_constraints": {"rules": [], "blockers": []},
+                        "band_percent_raw": "No Band",
+                        "band_snapshot_status": "OK",
+                    },
+                    {
+                        "symbol": "CORONA",
+                        "series": "EQ",
+                        "master_snapshot": {"blockers": []},
+                        "gsm_esm_constraints": {
+                            "rules": [{"rule": "LT-ASM Stage 1"}],
+                            "blockers": [],
+                        },
+                        "band_percent_raw": "10",
+                        "band_snapshot_status": "OK",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     (run_dir / "nse_reports" / "eq_band_changes_07122026.csv.effective.json").write_text(
         json.dumps(
             {
@@ -145,6 +175,11 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     assert ev["price_band_changes"]["total_count"] == 1
     assert ev["bse_announcements"]["total_raw"] == 2
     assert ev["bse_announcements"]["total_unique"] == 1
+    surv = ev["surveillance_restrictions"]
+    assert surv["non_full_total"] == 1
+    assert surv["active_evidence_restrictions_count"] == 1
+    assert surv["active_evidence_restrictions"][0]["symbol"] == "CORONA"
+    assert surv["active_evidence_restrictions"][0]["label"] != "No known special constraint"
     assert len(digest["failure_investigation_templates"]["canonical_categories"]) == 9
 
     recall = json.loads(recall_file.read_text(encoding="utf-8"))
