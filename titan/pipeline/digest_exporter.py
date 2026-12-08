@@ -492,7 +492,7 @@ def export_sop_v3_processed_artifacts(
             scrip = str(ann.get("SCRIP_CD") or "").strip()
             comp_name = str(ann.get("SLONGNAME") or "").strip()
             subj = str(ann.get("NEWSSUB") or ann.get("HEADLINE") or "").strip()
-            news_dt = str(ann.get("NEWS_DT") or ann.get("DT_TM") or "").strip()
+            news_dt = str(ann.get("DissemDT") or ann.get("NEWS_DT") or ann.get("DT_TM") or "").strip()
             news_id = str(ann.get("NEWSID") or "").strip()
             dedup_key = (news_id, "", "") if news_id else (scrip, subj.lower(), news_dt)
             if dedup_key in seen_ann_keys:
@@ -522,6 +522,7 @@ def export_sop_v3_processed_artifacts(
                     "news_dt": news_dt,
                     "category": str(ann.get("CATEGORYNAME") or "").strip(),
                     "subject": subj,
+                    "exchange_summary": str(ann.get("MORE") or ann.get("HEADLINE") or "").strip(),
                     "attachment": str(ann.get("ATTACHMENTNAME") or "").strip(),
                     "sector": staged_data.symbol_sector_map.get(sym, "Unmapped") if sym else "Unmapped",
                     "access_label": _access_label_str(access),
@@ -636,6 +637,8 @@ def export_sop_v3_processed_artifacts(
             "rejected_thesis_items": [d.model_dump() for d in report.rejected_thesis_items],
             "routine_items_count": len(report.routine_items),
             "pending_items_count": len(report.pending_items),
+            "routine_items": [r.model_dump() for r in report.routine_items],
+            "pending_items": [p.model_dump() for p in report.pending_items],
         },
         "failure_investigation_templates": failure_templates,
     }

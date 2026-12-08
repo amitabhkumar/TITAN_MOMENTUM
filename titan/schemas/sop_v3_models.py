@@ -212,6 +212,8 @@ class RoutineItem(BaseModel):
     security: SecurityIdentifier
     headline: str
     specific_routine_reason: str
+    source_record_id: str = ""
+    attachment: str = ""
 
     @field_validator("specific_routine_reason")
     @classmethod
@@ -229,6 +231,10 @@ class PendingItem(BaseModel):
     event_summary: str
     public_time: str
     source: str
+    source_record_id: str = ""
+    attachment: str = ""
+    lineage_id: str = ""
+    research_priority: Literal["Priority", "Standard"] = "Standard"
     exact_unanswered_question: str
     why_it_matters: str
     next_checkpoint: str

@@ -50,7 +50,7 @@ def test_discovery_triage_dedup_routine_and_pipeline_evening_freeze(tmp_path: Pa
         json.dumps(
             [
                 {"NEWSID": "N1", "SCRIP_CD": "500325", "NEWS_DT": "2026-12-04T19:15:00", "HEADLINE": "Major EPC order win of Rs 2000 Cr"},
-                {"NEWSID": "N1_DUP", "SCRIP_CD": "500325", "NEWS_DT": "2026-12-04T19:16:00", "HEADLINE": "Major EPC order win of Rs 2000 Cr"},
+                {"NEWSID": "N1", "SCRIP_CD": "500325", "NEWS_DT": "2026-12-04T19:16:00", "HEADLINE": "Major EPC order win of Rs 2000 Cr"},
                 {"NEWSID": "N2", "SCRIP_CD": "500325", "NEWS_DT": "2026-12-04T19:20:00", "HEADLINE": "Intimation of Closure of Trading Window"},
                 {"NEWSID": "N3", "SCRIP_CD": "999999", "NEWS_DT": "2026-12-04T19:25:00", "HEADLINE": "Board approves capex expansion"},
             ]
@@ -68,10 +68,12 @@ def test_discovery_triage_dedup_routine_and_pipeline_evening_freeze(tmp_path: Pa
     assert res.accounting.raw_items == 5  # 4 BSE announcements + 1 NSE bulk deal
     assert res.accounting.unique_items == 4  # 1 duplicate collapsed
     assert res.accounting.routine_items == 1
-    assert res.accounting.pending_items == 1
-    assert res.accounting.assessed_items == 2
-    assert len(res.headline_decisions) == 2
-    assert all(d.direction == Direction.BULLISH for d in res.headline_decisions)
+    assert res.accounting.pending_items == 2
+    assert res.accounting.assessed_items == 1
+    assert len(res.headline_decisions) == 1
+    assert res.headline_decisions[0].direction == Direction.BULLISH
+    assert "Alpha Fund" in res.headline_decisions[0].verified_facts
+    assert {p.source_record_id for p in res.pending_items} == {"N1", "N3"}
     assert res.headline_decisions[0].extension_review.requires_extension_review is True  # +5.0%
 
     # End-to-end pipeline-evening freezes populated report & delivers linked PDF
@@ -93,6 +95,6 @@ def test_discovery_triage_dedup_routine_and_pipeline_evening_freeze(tmp_path: Pa
         if not p.name.endswith(".freeze_receipt.json")
     ]
     rep = TitanRunReport.model_validate_json(frozen_files[0].read_text(encoding="utf-8"))
-    assert len(rep.headline_decisions) == 2
+    assert len(rep.headline_decisions) == 1
     assert len(rep.routine_items) == 1
-    assert len(rep.pending_items) == 1
+    assert len(rep.pending_items) == 2

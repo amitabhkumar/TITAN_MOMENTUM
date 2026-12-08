@@ -7,7 +7,7 @@ from titan.ingest.coverage import NineRouteCoverageBuilder
 from titan.outcomes.failures import FailureLedger
 from titan.outcomes.reconcile import OutcomeLedger
 from titan.pipeline.digest_exporter import export_sop_v3_processed_artifacts
-from titan.pipeline.discovery import run_discovery_triage
+from titan.pipeline.discovery import _resolve_security_and_return, run_discovery_triage
 from titan.pipeline.staged_loader import load_staged_session_data
 from titan.schemas.sop_v3_models import FreezeRecord, RunMode, TitanRunReport
 
@@ -20,11 +20,13 @@ def staged(tmp_path):
     # Only DHRUV has a bar for its exact listing. There are no BSE bars.
     codes = (541302, 503681, 550001, 550002, 599999)
     # Deliberate name collisions must not override a known BSE-only or conflicting scrip.
-    names = {550001: "Dhruv Consultancy Services Ltd", 550002: "EL CID Investments Ltd"}
+    names = {550001: "Dhruv Consultancy Services Ltd", 550002: "EL CID Investments Ltd",
+             599999: "Unmapped Issuer Ltd"}
     files = {
         "bse_data/announcements/announcements.json": json.dumps([
             {"SCRIP_CD": code, "NEWSID": str(code), "SLONGNAME": names.get(code, ""),
-             "HEADLINE": f"Order win {code}"}
+             "HEADLINE": f"Order win {code}", "ATTACHMENTNAME": f"{code}.pdf",
+             "NEWS_DT": f"{DAY}T18:30:00"}
             for code in codes
         ]),
         "bse_data/security_master/security_master.csv": (
@@ -56,10 +58,12 @@ def staged(tmp_path):
 def test_discovery_uses_exact_listing_price_and_keeps_known_unpriced_names_pending(staged):
     result = run_discovery_triage(staged, session_date=DAY, run_id="RUN1")
     assert result.accounting.unique_items == 5
-    assert [d.security.ticker for d in result.headline_decisions] == ["DHRUV"]
-    dhruv = result.headline_decisions[0]
-    assert (dhruv.security.exchange, dhruv.security.isin) == ("NSE", "INE506Z01015")
-    assert dhruv.extension_review.prior_rise_pct == 6
+    assert result.accounting.pending_items == 5
+    assert result.accounting.assessed_items == 0
+    dhruv, prior_return, _ = _resolve_security_and_return(staged, scrip_code="541302")
+    assert (dhruv.exchange, dhruv.ticker, dhruv.isin) == ("NSE", "DHRUV", "INE506Z01015")
+    assert prior_return == 6
+    assert _resolve_security_and_return(staged, scrip_code="503681")[1] is None
     pending = {p.security.ticker: p.security for p in result.pending_items}
     assert (pending["ELCIDIN"].isin, pending["ELCIDIN"].series) == ("INE927X01018", "BE")
     bse = pending["550001"]
@@ -69,6 +73,10 @@ def test_discovery_uses_exact_listing_price_and_keeps_known_unpriced_names_pendi
 
 
 def test_compact_digest_exports_the_same_exact_identities(staged, tmp_path):
+    staged.bse_announcements.append({
+        "NEWSID": "ROUTINE", "SCRIP_CD": 503681, "NEWS_DT": f"{DAY}T18:35:00",
+        "HEADLINE": "Intimation of Closure of Trading Window",
+    })
     triage = run_discovery_triage(staged, session_date=DAY, run_id="RUN1")
     mode = RunMode.EVENING_DISCOVERY
     report = TitanRunReport(
@@ -82,7 +90,24 @@ def test_compact_digest_exports_the_same_exact_identities(staged, tmp_path):
         processed_dir=tmp_path / "processed", report=report, staged_data=staged, staging_dir=tmp_path,
         outcome_ledger=OutcomeLedger(tmp_path / "outcomes.jsonl"), failure_ledger=FailureLedger(tmp_path / "failures.jsonl"),
     )
-    announcements = json.loads(path.read_text())["incoming_evidence"]["bse_announcements"]
+    digest = json.loads(path.read_text())
+    summary = digest["triage_summary"]
+    assert summary["pending_items_count"] == len(summary["pending_items"]) == 5
+    assert summary["routine_items_count"] == len(summary["routine_items"]) == 1
+    routine = summary["routine_items"][0]
+    assert routine["source_record_id"] == "ROUTINE"
+    assert routine["security"]["ticker"] == "ELCIDIN"
+    assert routine["specific_routine_reason"]
+    pending = {item["source_record_id"]: item for item in summary["pending_items"]}
+    assert pending["599999"]["security"]["issuer_name"] == "Unmapped Issuer Ltd"
+    for record_id, item in pending.items():
+        assert item["attachment"] == f"{record_id}.pdf"
+        assert item["public_time"] == f"{DAY}T18:30:00"
+        assert item["source"] == "BSE_ANNOUNCEMENTS"
+        assert item["is_consequential"]
+        assert item["exact_unanswered_question"] and item["why_it_matters"] and item["next_checkpoint"]
+
+    announcements = digest["incoming_evidence"]["bse_announcements"]
     rows = {r["scrip_code"]: r for r in announcements["rows"]}
     for code, expected in {
         "541302": ("DHRUV", "NSE", "DHRUV", "EQ", "INE506Z01015"),
@@ -109,3 +134,27 @@ def test_morning_uses_only_an_earlier_eod_security_master(staged, tmp_path):
     loaded = load_staged_session_data(staging_root=tmp_path, ingest_job="ingest-morning", session_date=DAY)
     assert loaded.bse_announcement_listings["541302"].ticker == "DHRUV"
     assert "ingest-eod/2026-12-07/bse_data/security_master/security_master.csv" in loaded.loaded_sources
+
+
+def test_results_and_orders_keep_their_own_filing_identity_despite_routine_wording(staged):
+    # A public attachment and summary are locators and leads; neither proves the filing was assessed.
+    base = {
+        "SCRIP_CD": 541302, "NEWS_DT": f"{DAY}T18:30:00",
+        "HEADLINE": "Please find attached the newspaper publication.",
+        "CATEGORYNAME": "Company Update",
+    }
+    results = dict(base, NEWSID="R1", ATTACHMENTNAME="results.pdf",
+                   NEWSSUB="Unaudited Financial Results", SUBCATNAME="Financial Results")
+    order = dict(base, NEWSID="O1", ATTACHMENTNAME="order.pdf",
+                 NEWSSUB="Award of order", MORE="The order is for supply of equipment.")
+    staged.bse_announcements = [results, order, dict(order, NEWSID="O1_COPY")]
+    triage = run_discovery_triage(staged, session_date=DAY, run_id="RUN1")
+    assert triage.accounting.raw_items == 3
+    assert triage.accounting.unique_items == triage.accounting.pending_items == 2
+    assert triage.accounting.assessed_items == triage.accounting.routine_items == 0
+    pending = {item.attachment: item for item in triage.pending_items}
+    assert set(pending) == {"results.pdf", "order.pdf"}
+    assert pending["results.pdf"].source_record_id == "R1"
+    assert pending["order.pdf"].source_record_id in {"O1", "O1_COPY"}
+    assert all(item.is_consequential and item.security.ticker == "DHRUV" for item in pending.values())
+    assert pending["results.pdf"].exact_unanswered_question != pending["order.pdf"].exact_unanswered_question

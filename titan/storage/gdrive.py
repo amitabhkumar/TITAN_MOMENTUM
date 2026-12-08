@@ -623,7 +623,7 @@ class GoogleDriveStateSync:
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
             for p in sorted(processed_dir.glob("*.json")):
-                if p.name.startswith(".") or p.name.endswith(".tmp"):
+                if p.name.startswith(".") or p.name.endswith(".tmp") or p.name == "sop_v3_bse_filing_reviews.json":
                     continue
                 self.client.upsert_bytes(
                     processed_folder_id,

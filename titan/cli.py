@@ -29,6 +29,7 @@ from titan.outcomes.reconcile import OutcomeLedger, summarize_cohort_performance
 from titan.pipeline.morning import PreOpenObservation, resolve_parent_evening_run
 from titan.pipeline.digest_exporter import export_sop_v3_processed_artifacts
 from titan.pipeline.discovery import run_discovery_triage
+from titan.pipeline.filing_reviews import load_bse_filing_reviews
 from titan.pipeline.staged_loader import load_staged_session_data
 from titan.pipeline.weekly import (
     V3OutcomeObservation,
@@ -463,7 +464,11 @@ def _run_formal_pipeline_job(
 
     triage = None
     if mode in (RunMode.EVENING_DISCOVERY, RunMode.MORNING_SCAN) and staged_data and staged_data.loaded_sources:
-        triage = run_discovery_triage(staged_data, session_date=session_date, run_id=run_id)
+        triage = run_discovery_triage(
+            staged_data, session_date=session_date, run_id=run_id,
+            reviews=load_bse_filing_reviews(staging_dir.parent / "processed"),
+            cutoff=min(now_ist, datetime.fromisoformat(gate.cutoff_time_ist)),
+        )
         completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
         logger.info(
             "Phase 5A Discovery Triage | raw=%d | unique=%d | routine=%d | headline=%d | flagged=%d | pending=%d",

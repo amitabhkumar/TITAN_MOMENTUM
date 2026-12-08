@@ -7,9 +7,12 @@ NSE/BSE OHLCV bars, and access restrictions) into validated SOP V3.0
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from titan.features.universe import compute_release_lineage_id
+from titan.pipeline.bse_triage import classify_bse_notice
+from titan.pipeline.filing_reviews import BseFilingReview, eligible_review
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.sop_v3_models import (
     AccessLabel,
@@ -172,30 +175,54 @@ def run_discovery_triage(
     *,
     session_date: str,
     run_id: str,
+    reviews: dict[str, BseFilingReview] | None = None,
+    cutoff: datetime | None = None,
 ) -> DiscoveryTriageResult:
     """
     Triage staged BSE announcements and NSE bulk/block deals into SOP V3.0 buckets
     with strict lineage deduplication, access checks, and max-5 placement caps.
     """
-    raw_events: list[dict[str, Any]] = []
-
-    for idx, ann in enumerate(staged.bse_announcements, start=1):
-        headline = str(ann.get("HEADLINE") or ann.get("NEWSSUB") or "").strip()
-        if not headline:
+    bse_events = {}
+    bse_row_count = 0
+    source_documents = {
+        (str(a.get("SCRIP_CD") or "").strip(), str(a["NEWSID"]).strip()): str(a["ATTACHMENTNAME"]).strip()
+        for a in staged.bse_announcements if a.get("NEWSID") and a.get("ATTACHMENTNAME")
+    }
+    for ann in staged.bse_announcements:
+        scrip = str(ann.get("SCRIP_CD") or "").strip()
+        news_id = str(ann.get("NEWSID") or "").strip()
+        attachment = str(ann.get("ATTACHMENTNAME") or "").strip()
+        headline = next((text for key in ("HEADLINE", "NEWSSUB", "MORE")
+                         if (text := str(ann.get(key) or "").strip())), "")
+        if not (headline or attachment):
             continue
-        raw_events.append(
-            {
-                "source": "BSE_ANNOUNCEMENTS",
-                "raw_id": str(ann.get("NEWSID") or f"BSE_ANN_{idx}"),
-                "scrip_code": str(ann.get("SCRIP_CD") or "").strip(),
-                "symbol": None,
-                "headline": headline,
-                "public_time": str(ann.get("NEWS_DT") or f"{session_date}T19:00:00+05:30"),
-                "setup_type": SetupType.EVENT,
-                "deal_side": None,
-            }
+        bse_row_count += 1
+        public_time = str(ann.get("DissemDT") or ann.get("NEWS_DT") or ann.get("DT_TM") or "Unknown").strip()
+        document = attachment or source_documents.get((scrip, news_id)) or news_id
+        lineage_id = compute_release_lineage_id(
+            isin=scrip, event_date="BSE",
+            normalized_subject=document or f"{public_time}|{ann.get('NEWSSUB', '')}|{headline}",
         )
+        sec = staged.bse_announcement_listings.get(scrip)
+        review = eligible_review(
+            reviews, news_id=news_id, scrip_code=scrip, isin=sec.isin,
+            attachment=attachment, public_time=public_time, cutoff=cutoff,
+        ) if sec and reviews else None
+        triage = classify_bse_notice(ann)
+        reason, _, _, priority = triage
+        # Preserve the best evidence across copies: reviewed, priority, ambiguous, then routine.
+        preference = (review is not None, priority, reason is None, bool(attachment))
+        if lineage_id in bse_events and preference <= bse_events[lineage_id]["preference"]:
+            continue
+        bse_events[lineage_id] = {
+            "source": "BSE_ANNOUNCEMENTS", "raw_id": news_id, "attachment": attachment,
+            "notice": ann, "review": review, "triage": triage, "preference": preference,
+            "lineage_id": lineage_id, "scrip_code": scrip, "symbol": None,
+            "headline": headline or "Exchange filing with no subject supplied",
+            "public_time": public_time, "setup_type": SetupType.EVENT, "deal_side": None,
+        }
 
+    raw_events: list[dict[str, Any]] = list(bse_events.values())
     for idx, deal in enumerate(staged.nse_deals, start=1):
         headline = (
             f"NSE {deal.deal_type.replace('_', ' ').title()}: "
@@ -220,31 +247,50 @@ def run_discovery_triage(
     candidate_pool: list[tuple[float, AssessedDecision]] = []
 
     seen_lineages: set[str] = set()
-    seq = 0
-
     for ev in raw_events:
         sec, prior_ret, sector_name = _resolve_security_and_return(
-            staged,
-            symbol=ev["symbol"],
-            scrip_code=ev["scrip_code"],
+            staged, symbol=ev["symbol"], scrip_code=ev["scrip_code"],
         )
         isin_key = sec.isin if sec else f"UNRESOLVED:{ev['symbol'] or ev['scrip_code']}"
-        lineage_id = compute_release_lineage_id(
-            isin=isin_key,
-            event_date=session_date,
-            normalized_subject=ev["headline"],
+        lineage_id = ev.get("lineage_id") or compute_release_lineage_id(
+            isin=isin_key, event_date=session_date, normalized_subject=ev["headline"],
         )
         if lineage_id in seen_lineages:
             continue
         seen_lineages.add(lineage_id)
-        seq += 1
-
+        seq = len(seen_lineages)
+        review = ev.get("review")
         event_id = f"EV-{session_date.replace('-', '')}-{seq:04d}"
         decision_id = f"DEC-{run_id}-{seq:04d}"
+        notice = ev.get("notice")
+        attachment = ev.get("attachment", "")
+        if notice is not None:
+            routine_reason, question, why, priority = ev["triage"]
+        else:
+            routine_reason = _match_routine_reason(ev["headline"])
 
-        if sec is None or (ev["scrip_code"] and prior_ret is None):
+        if sec and routine_reason and review is None:
+            routine_items.append(RoutineItem(
+                item_id=f"RTN-{seq:04d}", lineage_id=lineage_id, security=sec,
+                headline=ev["headline"], specific_routine_reason=routine_reason,
+                source_record_id=ev["raw_id"], attachment=attachment,
+            ))
+            continue
+
+        if sec is None or (notice is not None and review is None):
+            if notice is None or routine_reason:
+                question = "Which eligible exchange listing and ISIN match this source identifier?"
+                why = "The issuer identity or ordinary-equity eligibility remains unverified."
+                checkpoint = "Next settled EOD/reference ingest"
+                priority = False
+            else:
+                checkpoint = "Read the original exchange filing at the next research review."
+                if sec is None:
+                    question += " Which eligible listing and ISIN match this issuer?"
+                elif prior_ret is None:
+                    why += " A price response for this listing is also unavailable."
             fallback_sec = sec or SecurityIdentifier(
-                issuer_name=ev["symbol"] or ev["scrip_code"] or "Unknown Issuer",
+                issuer_name=(notice or {}).get("SLONGNAME") or ev["symbol"] or ev["scrip_code"] or "Unknown Issuer",
                 exchange="NSE" if ev["symbol"] else "BSE",
                 ticker=ev["symbol"] or ev["scrip_code"] or "UNKNOWN",
                 series="EQ",
@@ -260,30 +306,12 @@ def run_discovery_triage(
                     event_summary=ev["headline"],
                     public_time=ev["public_time"],
                     source=ev["source"],
-                    exact_unanswered_question=(
-                        f"What was the prior return for {sec.exchange} {sec.ticker} ({sec.series})?"
-                        if sec else "Which eligible exchange listing and ISIN match this source identifier?"
-                    ),
-                    why_it_matters=(
-                        "The staged prices do not supply a valid close-to-close return for the verified listing."
-                        if sec else "Cannot verify issuer identity or ordinary-equity eligibility."
-                    ),
-                    next_checkpoint="Next settled EOD/reference ingest",
-                    is_consequential=False,
-                )
-            )
-            continue
-
-        # Routine triage (SOP-07)
-        routine_reason = _match_routine_reason(ev["headline"])
-        if routine_reason is not None:
-            routine_items.append(
-                RoutineItem(
-                    item_id=f"RTN-{seq:04d}",
-                    lineage_id=lineage_id,
-                    security=sec,
-                    headline=ev["headline"],
-                    specific_routine_reason=routine_reason,
+                    source_record_id=ev["raw_id"], attachment=attachment, lineage_id=lineage_id,
+                    exact_unanswered_question=question, why_it_matters=why,
+                    next_checkpoint=checkpoint,
+                    research_priority="Priority" if priority else "Standard",
+                    # Unread BSE filings of unknown impact must also block a COMPLETE report.
+                    is_consequential=notice is not None and routine_reason is None,
                 )
             )
             continue
@@ -297,15 +325,18 @@ def run_discovery_triage(
                 notes="No REG1/price-band snapshot matched for security; fail-closed Unverified.",
             )
 
-        direction = _infer_direction(ev["headline"], deal_side=ev["deal_side"], prior_ret_pct=prior_ret)
+        direction = review.direction if review else _infer_direction(
+            ev["headline"], deal_side=ev["deal_side"], prior_ret_pct=prior_ret,
+        )
         ret_val = prior_ret if prior_ret is not None else 0.0
         ext_review = ExtensionReview(
-            prior_rise_pct=ret_val,
+            prior_rise_pct=prior_ret,
             requires_extension_review=ret_val >= 5.0,
             extension_assessment=(
                 f"Prior session return {ret_val:+.2f}% >= +5.0%; requires extension/exhaustion review."
                 if ret_val >= 5.0
-                else f"Prior session return {ret_val:+.2f}% within normal pre-catalyst range."
+                else (f"Prior session return {ret_val:+.2f}% within normal pre-catalyst range."
+                      if prior_ret is not None else "Prior session return unavailable for the verified listing.")
             ),
         )
         market_ctx = staged.build_market_context(sector_name)
@@ -317,6 +348,22 @@ def run_discovery_triage(
             else (DecisionBucket.FLAGGED if direction == Direction.UNCERTAIN else DecisionBucket.HEADLINE)
         )
 
+        if review:
+            assessment = review.assessment_fields()
+        else:
+            # Retain the existing structured NSE deal assessment.
+            assessment = {
+                "verified_facts": f"[{ev['source']}] {ev['headline']}",
+                "economic_flow_mechanism": "Institutional block/bulk liquidity transfer.",
+                "strongest_opposing_case": "Event may already be priced in or face intraday supply at open.",
+                "unresolved_evidence": "Awaiting pre-open order-book depth and follow-through volume.",
+                "materiality_level": MaterialityLevel.MEDIUM,
+                "materiality_denominator": "Staged EOD turnover / exchange disclosure",
+                "surprise_status": SurpriseStatus.PLAUSIBLE,
+                "confidence": ConfidenceLevel.MEDIUM if direction != Direction.UNCERTAIN else ConfidenceLevel.LOW,
+                "confidence_reason": "Hydrated from verified primary exchange feed with EOD price context.",
+                "ranking_tradeoff_and_displacement": "Ranked by catalyst direction clarity and 1D price/flow magnitude.",
+            }
         card = AssessedDecision(
             decision_id=decision_id,
             event_id=event_id,
@@ -325,25 +372,13 @@ def run_discovery_triage(
             bucket=initial_bucket,
             setup_type=ev["setup_type"],
             direction=direction,
-            verified_facts=f"[{ev['source']}] {ev['headline']}",
             public_timing=ev["public_time"],
-            economic_flow_mechanism=(
-                "Institutional block/bulk liquidity transfer."
-                if ev["setup_type"] == SetupType.EVENT
-                else "Primary exchange corporate disclosure catalyst."
-            ),
-            prior_price_response=f"1D close-to-close return: {ret_val:+.2f}%.",
-            strongest_opposing_case="Event may already be priced in or face intraday supply at open.",
-            unresolved_evidence="Awaiting pre-open order-book depth and follow-through volume.",
-            materiality_level=MaterialityLevel.MEDIUM,
-            materiality_denominator="Staged EOD turnover / exchange disclosure",
-            surprise_status=SurpriseStatus.PLAUSIBLE,
+            prior_price_response=(f"1D close-to-close return: {prior_ret:+.2f}%." if prior_ret is not None
+                                  else "Unavailable for the verified exchange listing."),
             market_sector_context=market_ctx,
             extension_review=ext_review,
             access_status=access,
-            confidence=ConfidenceLevel.MEDIUM if direction != Direction.UNCERTAIN else ConfidenceLevel.LOW,
-            confidence_reason="Hydrated from verified primary exchange feed with EOD price context.",
-            ranking_tradeoff_and_displacement="Ranked by catalyst direction clarity and 1D price/flow magnitude.",
+            **assessment,
             cohort=CohortType.PRE_OPEN_ISSUED,
         )
 
@@ -381,7 +416,7 @@ def run_discovery_triage(
         + len(rejected_thesis_items)
     )
     accounting = UniqueItemAccounting(
-        raw_items=len(raw_events),
+        raw_items=bse_row_count + len(staged.nse_deals),
         unique_items=len(routine_items) + assessed_total + len(pending_items),
         routine_items=len(routine_items),
         assessed_items=assessed_total,
@@ -392,7 +427,7 @@ def run_discovery_triage(
     return DiscoveryTriageResult(
         accounting=accounting,
         routine_items=routine_items,
-        pending_items=pending_items,
+        pending_items=sorted(pending_items, key=lambda p: p.research_priority != "Priority"),
         headline_decisions=headline_decisions,
         flagged_decisions=flagged_decisions,
         developing_restriction_items=developing_items,
