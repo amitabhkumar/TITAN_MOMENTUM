@@ -17,6 +17,9 @@ from zoneinfo import ZoneInfo
 import logging
 import os
 from dataclasses import dataclass
+import fnmatch
+import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -313,7 +316,152 @@ class GoogleDriveStateSync:
         self.frozen_dir = frozen_dir
         self.staging_dir = staging_dir
 
-    def sync_down(self) -> dict[str, int]:
+    DEFAULT_EOD_LOOKBACK = 0
+    RETRY_MAX_ATTEMPTS = 3
+    RETRY_BASE_DELAY_SECONDS = 0.5
+    EOD_SYNC_PATTERNS: tuple[tuple[str, str], ...] = (
+        ("nse_market_data", "sec_bhavdata_full_*.csv"),
+        ("nse_market_data", "ind_close_all_*.csv"),
+        ("bse_bhavcopy", "BhavCopy_BSE_CM_*.csv"),
+    )
+
+    def _call_with_retry(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        last_exc: Exception | None = None
+        for attempt in range(1, self.RETRY_MAX_ATTEMPTS + 1):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.RETRY_MAX_ATTEMPTS:
+                    delay = self.RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
+                    logger.warning(
+                        "Drive API call failed (attempt %d/%d): %s; retrying in %.2fs",
+                        attempt,
+                        self.RETRY_MAX_ATTEMPTS,
+                        exc,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
+
+    def _find_child_folder_id(self, parent_id: str, name: str) -> str | None:
+        for folder in self._call_with_retry(self.client.list_folders, parent_id):
+            if str(folder.get("name", "")) == name:
+                return str(folder["id"])
+        return None
+
+    def _sync_down_prior_eod(self, *, lookback: int, dry_run: bool = False) -> int:
+        if lookback <= 0 or not hasattr(self.client, "list_folders"):
+            return 0
+        root_id = getattr(self.client, "root_folder_id", None)
+        if not root_id:
+            return 0
+
+        t0 = time.monotonic()
+        staging_id = self._find_child_folder_id(str(root_id), "staging")
+        if staging_id is None:
+            logger.info("staging/ missing on Drive — proceeding without prior EOD")
+            return 0
+
+        eod_root_id = self._find_child_folder_id(staging_id, "ingest-eod")
+        if eod_root_id is None:
+            logger.info("staging/ingest-eod/ missing on Drive — proceeding without prior EOD")
+            return 0
+
+        dated_folders = sorted(
+            [
+                (str(f.get("name", "")), str(f["id"]))
+                for f in self._call_with_retry(self.client.list_folders, eod_root_id)
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(f.get("name", "")))
+            ],
+            key=lambda x: x[0],
+        )[-lookback:]
+
+        if not dated_folders:
+            logger.info("staging/ingest-eod/ has no dated session folders — proceeding without prior EOD")
+            return 0
+
+        pulled = 0
+        for session_name, date_folder_id in reversed(dated_folders):
+            subfolders = {
+                str(f.get("name", "")): str(f["id"])
+                for f in self._call_with_retry(self.client.list_folders, date_folder_id)
+            }
+            files_cache: dict[str, list[dict[str, Any]]] = {}
+            missing_patterns: list[str] = []
+            session_hits: list[str] = []
+
+            for subdir, pattern in self.EOD_SYNC_PATTERNS:
+                subdir_id = subfolders.get(subdir)
+                if subdir_id is None:
+                    missing_patterns.append(f"{subdir}/{pattern}")
+                    continue
+                if subdir not in files_cache:
+                    files_cache[subdir] = self._call_with_retry(self.client.list_files, subdir_id)
+                matches = sorted(
+                    [f for f in files_cache[subdir] if fnmatch.fnmatch(str(f.get("name", "")), pattern)],
+                    key=lambda x: str(x.get("name", "")),
+                )
+                if not matches:
+                    missing_patterns.append(f"{subdir}/{pattern}")
+                    continue
+                hit = matches[-1]
+                fname = str(hit["name"])
+                session_hits.append(fname)
+                if not dry_run:
+                    raw = self._call_with_retry(self.client.download_bytes, str(hit["id"]))
+                    local_dest = self.staging_dir / "ingest-eod" / session_name / subdir / fname
+                    local_dest.parent.mkdir(parents=True, exist_ok=True)
+                    local_dest.write_bytes(raw)
+                pulled += 1
+
+            if len(missing_patterns) == len(self.EOD_SYNC_PATTERNS):
+                logger.warning(
+                    "staging/ingest-eod/%s/ missing all %d EOD files — proceeding without it",
+                    session_name,
+                    len(self.EOD_SYNC_PATTERNS),
+                )
+            elif missing_patterns:
+                logger.warning(
+                    "Partial EOD staging for %s | found=%s | missing=%s",
+                    session_name,
+                    session_hits,
+                    missing_patterns,
+                )
+            if dry_run:
+                print(f"  {session_name}: {len(session_hits)} file(s) ({', '.join(session_hits) or 'none'})")
+
+        elapsed = time.monotonic() - t0
+        if dry_run:
+            logger.info("Dry-run EOD sync | sessions=%d | files=%d in %.2fs", len(dated_folders), pulled, elapsed)
+        else:
+            logger.info("Downloaded %d EOD files across %d session(s) in %.2fs", pulled, len(dated_folders), elapsed)
+        return pulled
+
+    def sync_down(
+        self,
+        *,
+        eod_lookback: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        effective_lookback = (
+            eod_lookback
+            if eod_lookback is not None
+            else int(os.getenv("SYNC_EOD_LOOKBACK", str(self.DEFAULT_EOD_LOOKBACK)))
+        )
+        if dry_run:
+            print(f"Would sync from staging/ingest-eod/ (lookback={effective_lookback}):")
+            eod_pulled = self._sync_down_prior_eod(lookback=effective_lookback, dry_run=True)
+            print(f"Total: {eod_pulled} file(s)")
+            return {
+                "ledgers_pulled": 0,
+                "frozen_pulled": 0,
+                "processed_pulled": 0,
+                "staging_eod_files": eod_pulled,
+            }
+
         self.ledger_dir.mkdir(parents=True, exist_ok=True)
         self.frozen_dir.mkdir(parents=True, exist_ok=True)
 
@@ -347,13 +495,27 @@ class GoogleDriveStateSync:
                 (processed_dir / name).write_bytes(raw)
                 processed_pulled += 1
 
+        eod_pulled = (
+            self._sync_down_prior_eod(lookback=effective_lookback, dry_run=False)
+            if effective_lookback > 0
+            else 0
+        )
+
         logger.info(
-            "Drive sync_down complete | ledgers=%d | prior_frozen=%d | processed=%d",
+            "Drive sync_down complete | ledgers=%d | prior_frozen=%d | processed=%d | staging_eod_files=%d",
             ledgers_pulled,
             frozen_pulled,
             processed_pulled,
+            eod_pulled,
         )
-        return {"ledgers_pulled": ledgers_pulled, "frozen_pulled": frozen_pulled, "processed_pulled": processed_pulled}
+        result = {
+            "ledgers_pulled": ledgers_pulled,
+            "frozen_pulled": frozen_pulled,
+            "processed_pulled": processed_pulled,
+        }
+        if effective_lookback > 0:
+            result["staging_eod_files"] = eod_pulled
+        return result
 
     DEFAULT_STAGING_RETENTION_DAYS = 30
 
@@ -482,3 +644,27 @@ class GoogleDriveStateSync:
             "processed_files_pushed": processed_files_pushed,
             "staging_folders_pruned": staging_folders_pruned,
         }
+
+
+def _cli_main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m titan.storage.gdrive")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_down = sub.add_parser("sync-down")
+    p_down.add_argument("--dry-run", action="store_true")
+    p_down.add_argument("--lookback", type=int, default=5)
+    args = parser.parse_args()
+
+    cfg = GDriveConfig.from_env()
+    if cfg is None:
+        print("ERROR: Drive env config not set (TITAN_GDRIVE_*).")
+        return 2
+    svc = build_drive_service(cfg)
+    sync = GoogleDriveStateSync(GoogleDriveClient(svc, cfg.root_folder_id))
+    sync.sync_down(eod_lookback=args.lookback, dry_run=args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

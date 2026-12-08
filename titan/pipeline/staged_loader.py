@@ -208,6 +208,26 @@ def _first_match(directory: Path, pattern: str) -> Path | None:
     return matches[-1] if matches else None
 
 
+def _latest_prior_eod_dir(staging_root: Path, session_date: str) -> Path | None:
+    eod_root = staging_root / "ingest-eod"
+    if not eod_root.exists():
+        return None
+    candidates = [
+        d
+        for d in sorted(eod_root.iterdir())
+        if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name) and d.name < session_date
+    ]
+    return candidates[-1] if candidates else None
+
+
+def _first_match_in_dirs(dirs: list[Path], subdir: str, pattern: str) -> Path | None:
+    for base in dirs:
+        hit = _first_match(base / subdir, pattern)
+        if hit is not None:
+            return hit
+    return None
+
+
 def load_staged_session_data(
     *,
     staging_root: Path,
@@ -219,8 +239,14 @@ def load_staged_session_data(
     Missing optional files are skipped cleanly so partial-ingest sessions remain inspectable.
     """
     run_dir = staging_root / ingest_job / session_date
+    prior_eod_dir = (
+        _latest_prior_eod_dir(staging_root, session_date)
+        if ingest_job == "ingest-morning"
+        else None
+    )
+    eod_search_dirs = [run_dir] + ([prior_eod_dir] if prior_eod_dir is not None else [])
     data = StagedSessionData(session_date=session_date, staging_dir=run_dir)
-    if not run_dir.exists():
+    if not run_dir.exists() and prior_eod_dir is None:
         return data
 
     # 1. Reference data: ETF list, EQUITY_L, symbol_sector_map, ca_feed
@@ -248,7 +274,7 @@ def load_staged_session_data(
         data.loaded_sources.append(ca_file.name)
 
     # 2. BSE Bhavcopy (load early to know BSE ISINs for dual-listing flags)
-    bse_bhav_file = _first_match(run_dir / "bse_bhavcopy", "BhavCopy_BSE_CM_*.csv")
+    bse_bhav_file = _first_match_in_dirs(eod_search_dirs, "bse_bhavcopy", "BhavCopy_BSE_CM_*.csv")
     bse_isins: set[str] = set()
     if bse_bhav_file:
         data.bse_equity_rows = parse_bse_udiff_bhavcopy(bse_bhav_file.read_bytes())
@@ -267,13 +293,12 @@ def load_staged_session_data(
         data.loaded_sources.append(eq_l_file.name)
 
     # 4. NSE Market Data (sec_bhavdata_full + ind_close_all)
-    nse_mkt_dir = run_dir / "nse_market_data"
-    bhav_file = _first_match(nse_mkt_dir, "sec_bhavdata_full_*.csv")
+    bhav_file = _first_match_in_dirs(eod_search_dirs, "nse_market_data", "sec_bhavdata_full_*.csv")
     if bhav_file:
         data.nse_equity_rows = parse_equity_delivery_csv(bhav_file.read_bytes())
         data.loaded_sources.append(bhav_file.name)
 
-    idx_file = _first_match(nse_mkt_dir, "ind_close_all_*.csv")
+    idx_file = _first_match_in_dirs(eod_search_dirs, "nse_market_data", "ind_close_all_*.csv")
     if idx_file:
         data.indices = parse_indices_close_csv(idx_file.read_bytes())
         data.loaded_sources.append(idx_file.name)
