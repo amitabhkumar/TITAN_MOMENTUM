@@ -114,12 +114,10 @@ def _resolve_security_and_return(
     scrip_code: str | None = None,
 ) -> tuple[SecurityIdentifier | None, float | None, str]:
     """Resolve SecurityIdentifier, 1D return %, and sector name from staged exchange data."""
-    nse_by_sym = staged.nse_row_by_symbol()
-
     # 1. Direct NSE symbol match
     if symbol:
         sym_u = symbol.strip().upper()
-        nse_row = nse_by_sym.get(sym_u)
+        nse_row = staged.nse_row_by_symbol().get(sym_u)
         if nse_row and nse_row.validation.is_valid and nse_row.prev_close and nse_row.bar.close is not None:
             ret_pct = round(((nse_row.bar.close - nse_row.prev_close) / nse_row.prev_close) * 100.0, 2)
             # Lookup ISIN from UniverseRegistry
@@ -144,26 +142,27 @@ def _resolve_security_and_return(
             sector = staged.symbol_sector_map.get(sym_u, "Broad Market")
             return sec, ret_pct, sector
 
-    # 2. BSE scrip code match (prefers NSE primary if dual-listed)
+    # 2. Resolve the listing before looking for its own exchange/series price.
     if scrip_code:
         sc = str(scrip_code).strip()
-        for bse_row in staged.bse_equity_rows:
-            if bse_row.scrip_code == sc:
-                nse_rec = staged.universe.get_exchange_record(bse_row.isin, "NSE") if bse_row.isin else None
-                if nse_rec and nse_rec.security.ticker in nse_by_sym:
-                    return _resolve_security_and_return(staged, symbol=nse_rec.security.ticker)
-                ret_pct = None
-                if bse_row.validation.is_valid and bse_row.prev_close and bse_row.bar.close is not None:
-                    ret_pct = round(((bse_row.bar.close - bse_row.prev_close) / bse_row.prev_close) * 100.0, 2)
-                sec = SecurityIdentifier(
-                    issuer_name=bse_row.issuer_name,
-                    exchange="BSE",
-                    ticker=bse_row.scrip_code,
-                    series=bse_row.series,
-                    isin=bse_row.isin or f"BSE:{sc}",
-                    segment="BSEOnly",
-                )
-                return sec, ret_pct, "Broad Market"
+        sec = staged.bse_announcement_listings.get(sc)
+        if sec is not None:
+            if sec.exchange == "NSE":
+                row = next((
+                    r for r in staged.nse_equity_rows
+                    if r.symbol == sec.ticker and r.series == sec.series
+                ), None)
+                sector = staged.symbol_sector_map.get(sec.ticker, "Broad Market")
+            else:
+                row = next((
+                    r for r in staged.bse_equity_rows
+                    if (r.scrip_code, r.isin, r.series) == (sc, sec.isin, sec.series)
+                ), None)
+                sector = "Broad Market"
+            ret_pct = None
+            if row and row.validation.is_valid and row.prev_close and row.prev_close > 0 and row.bar.close is not None:
+                ret_pct = round(((row.bar.close - row.prev_close) / row.prev_close) * 100.0, 2)
+            return sec, ret_pct, sector
 
     return None, None, "Broad Market"
 
@@ -243,9 +242,8 @@ def run_discovery_triage(
         event_id = f"EV-{session_date.replace('-', '')}-{seq:04d}"
         decision_id = f"DEC-{run_id}-{seq:04d}"
 
-        # Unmapped security -> PendingItem (fail-closed)
-        if sec is None:
-            fallback_sec = SecurityIdentifier(
+        if sec is None or (ev["scrip_code"] and prior_ret is None):
+            fallback_sec = sec or SecurityIdentifier(
                 issuer_name=ev["symbol"] or ev["scrip_code"] or "Unknown Issuer",
                 exchange="NSE" if ev["symbol"] else "BSE",
                 ticker=ev["symbol"] or ev["scrip_code"] or "UNKNOWN",
@@ -262,8 +260,14 @@ def run_discovery_triage(
                     event_summary=ev["headline"],
                     public_time=ev["public_time"],
                     source=ev["source"],
-                    exact_unanswered_question="Issuer ISIN/OHLCV mapping missing from staged bhavcopy.",
-                    why_it_matters="Cannot verify price response, liquidity, or ordinary-equity eligibility.",
+                    exact_unanswered_question=(
+                        f"What was the prior return for {sec.exchange} {sec.ticker} ({sec.series})?"
+                        if sec else "Which eligible exchange listing and ISIN match this source identifier?"
+                    ),
+                    why_it_matters=(
+                        "The staged prices do not supply a valid close-to-close return for the verified listing."
+                        if sec else "Cannot verify issuer identity or ordinary-equity eligibility."
+                    ),
                     next_checkpoint="Next settled EOD/reference ingest",
                     is_consequential=False,
                 )

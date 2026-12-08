@@ -35,7 +35,7 @@ from titan.ingest.nse_market_data import (
 from titan.ingest.reference_data import populate_universe_from_equity_l
 from titan.outcomes.recall import MarketMoverEntry
 from titan.pipeline.weekly import PreCutoffBaselineCandidate
-from titan.schemas.sop_v3_models import AccessStatus, MarketAndSectorContext, PeerReturnWindow
+from titan.schemas.sop_v3_models import AccessStatus, MarketAndSectorContext, PeerReturnWindow, SecurityIdentifier
 
 
 @dataclass
@@ -55,6 +55,7 @@ class StagedSessionData:
     bse_announcements: list[dict[str, Any]] = field(default_factory=list)
     ca_events: list[dict[str, str]] = field(default_factory=list)
     loaded_sources: list[str] = field(default_factory=list)
+    bse_announcement_listings: dict[str, SecurityIdentifier | None] = field(default_factory=dict)
 
     def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
         """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
@@ -228,6 +229,59 @@ def _first_match_in_dirs(dirs: list[Path], subdir: str, pattern: str) -> Path | 
     return None
 
 
+def _index_bse_announcements(data: StagedSessionData, master: Path | None) -> None:
+    codes = {str(a.get("SCRIP_CD") or "").strip() for a in data.bse_announcements} - {""}
+    if not codes:
+        return
+    by_code = data.bse_announcement_listings
+
+    def add(bse: SecurityIdentifier) -> None:
+        if bse.ticker in by_code:
+            prior = by_code[bse.ticker]
+            if prior is not None and prior.isin != bse.isin:
+                by_code[bse.ticker] = None  # conflicting official identifiers
+            return
+        nse = [
+            r.security for r in data.universe.get_listings_for_isin(bse.isin)
+            if r.security.exchange == "NSE"
+        ]
+        by_code[bse.ticker] = nse[0] if len(nse) == 1 else bse
+
+    for listings in data.universe._by_isin.values():
+        for record in listings:
+            sec = record.security
+            if sec.exchange == "BSE" and sec.ticker in codes:
+                add(sec)
+
+    if master is None:
+        return
+    # Apply the existing equity/group filters without adding untraded rows to the price universe.
+    reference = UniverseRegistry()
+    with master.open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        required = {"SCRIP_CD", "ISIN_NUMBER", "Status", "Segment", "GROUP"}
+        if not required.issubset(reader.fieldnames or ()):
+            logger.warning("Skipping BSE security master with missing identity columns: %s", master)
+            return
+        for row in reader:
+            code = (row.get("SCRIP_CD") or "").strip()
+            if code not in codes or row["Status"] != "Active" or row["Segment"] != "Equity":
+                continue
+            isin = (row.get("ISIN_NUMBER") or "").strip().upper()
+            rec = reference.register_listing(
+                issuer_name=row.get("Issuer_Name") or row.get("Scrip_Name") or code,
+                exchange="BSE",
+                ticker=code,
+                series=row["GROUP"] or "",
+                isin=isin,
+                has_nse_listing=data.universe.get_exchange_record(isin, "NSE") is not None,
+                has_bse_listing=True,
+            )
+            if rec is not None:
+                add(rec.security)
+    data.loaded_sources.append(str(master.relative_to(data.staging_dir.parent.parent)))
+
+
 def load_staged_session_data(
     *,
     staging_root: Path,
@@ -391,4 +445,6 @@ def load_staged_session_data(
                 data.bse_announcements.extend(loaded)
                 data.loaded_sources.append(af.name)
 
+    master = _first_match_in_dirs(eod_search_dirs, "bse_data/security_master", "security_master.csv")
+    _index_bse_announcements(data, master)
     return data

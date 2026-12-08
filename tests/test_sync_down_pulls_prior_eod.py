@@ -217,6 +217,28 @@ def test_sync_down_pulls_prior_eod_files_for_morning(tmp_path: Path, monkeypatch
     assert "NIFTY 50" in loaded.indices
 
 
+def test_sync_down_pulls_only_the_nested_bse_security_master(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc = _NestedMockDriveService()
+    client = GoogleDriveClient(svc, "root_id")
+    bse = client.ensure_path(["staging", "ingest-eod", "2026-12-07", "bse_data"])
+    master = svc.add_folder(bse, "security_master")
+    data = b"SCRIP_CD,ISIN_NUMBER\n500325,INE002A01018\n"
+    target = svc.add_file(master, "security_master.csv", data)
+    svc.add_file(master, "security_master_part001.json", b"[]")
+    svc.add_file(bse, "security_master.csv", b"wrong folder")
+    monkeypatch.setattr(client, "download_bytes", lambda file_id: svc.get_media(file_id).execute())
+    sync = GoogleDriveStateSync(
+        client, ledger_dir=tmp_path / "ledger", frozen_dir=tmp_path / "frozen", staging_dir=tmp_path / "staging",
+    )
+
+    assert sync.sync_down(eod_lookback=1, dry_run=True)["staging_eod_files"] == 1
+    assert svc.downloaded_ids == []
+    assert sync.sync_down(eod_lookback=1)["staging_eod_files"] == 1
+    assert svc.downloaded_ids == [target]
+    local = sync.staging_dir / "ingest-eod/2026-12-07/bse_data/security_master/security_master.csv"
+    assert local.read_bytes() == data
+
+
 def test_sync_down_skips_eod_pull_when_lookback_is_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SYNC_EOD_LOOKBACK", raising=False)
     svc = _seed_drive_with_6_eod_sessions()

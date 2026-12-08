@@ -60,15 +60,8 @@ def _norm_company_name(name: str) -> str:
     return " ".join(tokens)
 
 
-def _build_bse_symbol_resolvers(
-    staged: StagedSessionData,
-) -> tuple[dict[str, str], dict[str, str | None]]:
-    """
-    Build deterministic resolvers from UniverseRegistry:
-      1. Exact ISIN cross-listing map: BSE scrip code -> NSE symbol.
-      2. Unambiguous normalized company name -> NSE symbol (returns None on collisions).
-    """
-    bse_scrip_to_nse: dict[str, str] = {}
+def _build_name_to_nse(staged: StagedSessionData) -> dict[str, str | None]:
+    """Retain the existing name fallback for announcements with no official code match."""
     name_to_nse: dict[str, str | None] = {}
 
     by_isin = getattr(staged.universe, "_by_isin", {})
@@ -82,10 +75,6 @@ def _build_bse_symbol_resolvers(
         if nse_sec is not None:
             nse_sym = str(getattr(nse_sec, "ticker", "") or "").strip().upper()
             if nse_sym:
-                for b in bse_secs:
-                    code = str(getattr(b, "ticker", "") or "").strip()
-                    if code:
-                        bse_scrip_to_nse[code] = nse_sym
                 for sec in [nse_sec, *bse_secs]:
                     norm = _norm_company_name(str(getattr(sec, "issuer_name", "") or ""))
                     if not norm:
@@ -95,7 +84,7 @@ def _build_bse_symbol_resolvers(
                     elif name_to_nse[norm] != nse_sym:
                         name_to_nse[norm] = None  # ambiguous: never guess
 
-    return bse_scrip_to_nse, name_to_nse
+    return name_to_nse
 
 
 def _load_price_band_changes(staging_dir: Path) -> dict[str, Any]:
@@ -498,7 +487,7 @@ def export_sop_v3_processed_artifacts(
     seen_ann_keys: set[tuple[str, str, str]] = set()
     raw_ann_count = len(staged_data.bse_announcements) if staged_data else 0
     if staged_data is not None:
-        bse_scrip_to_nse, name_to_nse = _build_bse_symbol_resolvers(staged_data)
+        name_to_nse = _build_name_to_nse(staged_data)
         for ann in staged_data.bse_announcements:
             scrip = str(ann.get("SCRIP_CD") or "").strip()
             comp_name = str(ann.get("SLONGNAME") or "").strip()
@@ -510,21 +499,32 @@ def export_sop_v3_processed_artifacts(
                 continue
             seen_ann_keys.add(dedup_key)
 
-            sym = bse_scrip_to_nse.get(scrip) or (name_to_nse.get(_norm_company_name(comp_name)) or "")
+            sec = staged_data.bse_announcement_listings.get(scrip)
+            sym = sec.ticker if sec and sec.exchange == "NSE" else ""
+            if scrip not in staged_data.bse_announcement_listings:
+                sym = name_to_nse.get(_norm_company_name(comp_name)) or ""
+            access = None
             if sym:
                 active_symbols.add(sym)
+                access = (staged_data.access_by_symbol_series.get((sym, sec.series))
+                          if sec else _lookup_access(staged_data, sym))
             ann_items.append(
                 {
                     "news_id": news_id,
                     "scrip_code": scrip,
                     "symbol": sym,
-                    "company_name": comp_name,
+                    "symbol_match": ("ISIN" if sec else "company_name") if sym else "",
+                    "exchange": sec.exchange if sec else "",
+                    "ticker": sec.ticker if sec else "",
+                    "series": sec.series if sec else "",
+                    "isin": sec.isin if sec else "",
+                    "company_name": comp_name or (sec.issuer_name if sec else ""),
                     "news_dt": news_dt,
                     "category": str(ann.get("CATEGORYNAME") or "").strip(),
                     "subject": subj,
                     "attachment": str(ann.get("ATTACHMENTNAME") or "").strip(),
                     "sector": staged_data.symbol_sector_map.get(sym, "Unmapped") if sym else "Unmapped",
-                    "access_label": _access_label_str(_lookup_access(staged_data, sym)) if sym else "Unknown",
+                    "access_label": _access_label_str(access),
                 }
             )
     ann_items.sort(key=lambda x: x["news_dt"], reverse=True)

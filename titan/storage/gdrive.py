@@ -390,6 +390,7 @@ class GoogleDriveStateSync:
                 for f in self._call_with_retry(self.client.list_folders, date_folder_id)
             }
             files_cache: dict[str, list[dict[str, Any]]] = {}
+            files_to_pull: list[tuple[str, dict[str, Any]]] = []
             missing_patterns: list[str] = []
             session_hits: list[str] = []
 
@@ -407,7 +408,16 @@ class GoogleDriveStateSync:
                 if not matches:
                     missing_patterns.append(f"{subdir}/{pattern}")
                     continue
-                hit = matches[-1]
+                files_to_pull.append((subdir, matches[-1]))
+
+            if "bse_data" in subfolders:
+                master_dir = self._find_child_folder_id(subfolders["bse_data"], "security_master")
+                if master_dir is not None:
+                    master = self._call_with_retry(self.client.find_file, master_dir, "security_master.csv")
+                    if master is not None:
+                        files_to_pull.append(("bse_data/security_master", master))
+
+            for subdir, hit in files_to_pull:
                 fname = str(hit["name"])
                 session_hits.append(fname)
                 if not dry_run:
@@ -417,7 +427,7 @@ class GoogleDriveStateSync:
                     local_dest.write_bytes(raw)
                 pulled += 1
 
-            if len(missing_patterns) == len(self.EOD_SYNC_PATTERNS):
+            if not session_hits:
                 logger.warning(
                     "staging/ingest-eod/%s/ missing all %d EOD files — proceeding without it",
                     session_name,
