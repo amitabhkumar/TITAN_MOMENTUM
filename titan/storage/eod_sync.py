@@ -1,0 +1,263 @@
+"""Publish immutable EOD acquisitions and restore a cutoff-specific, bounded local history."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from collections import defaultdict
+from datetime import date, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from titan.storage.eod_history import (
+    EOD_WINDOW_SESSIONS, build_eod_bundle, bundle_paths, parse_bundle_name, restore_eod_bundle, session_window,
+)
+
+if TYPE_CHECKING:
+    from titan.storage.gdrive import GoogleDriveClient
+
+EXCHANGES = ("NSE", "BSE")
+MAX_PACKAGE_READS = len(EXCHANGES) * EOD_WINDOW_SESSIONS
+
+
+def _files_by_name(items: list[dict]) -> dict[str, str]:
+    """Legacy Drive permits duplicate names. A mutable path must resolve unambiguously."""
+    result = {}
+    duplicate = set()
+    for item in items:
+        name = item["name"]
+        if name in result:
+            duplicate.add(name)
+        result[name] = item["id"]
+    return {name: fid for name, fid in result.items() if name not in duplicate}
+
+
+class _LegacyStaging:
+    """Lazy metadata lookup restricted to the retained, exchange-specific source paths."""
+
+    def __init__(self, client: GoogleDriveClient):
+        self.client = client
+        self.folders = {}
+        self.files = {}
+
+    def child(self, parent: str | None, name: str) -> str | None:
+        if parent is None:
+            return None
+        if parent not in self.folders:
+            self.folders[parent] = {}
+            self.folders[parent] = _files_by_name(self.client.list_folders(parent))
+        return self.folders[parent].get(name)
+
+    def package(self, day: date, exchange: str) -> tuple[str, bytes] | None:
+        staging = self.child(self.client.root_folder_id, "staging")
+        day_id = self.child(self.child(staging, "ingest-eod"), day.isoformat())
+        if day_id is None:
+            return None
+        required = bundle_paths(day, exchange)
+        optional = (f"reference_data/ca_feed_{day:%d%m%Y}.csv",) if exchange == "NSE" else ()
+        selected = {}
+        for relative in required + optional:
+            path = Path(relative)
+            parent = self.child(day_id, path.parent.name) if path.parent.name else day_id
+            if parent is not None and parent not in self.files:
+                self.files[parent] = {}
+                self.files[parent] = _files_by_name(self.client.list_files(parent))
+            fid = self.files.get(parent, {}).get(path.name)
+            if fid is None:
+                if relative in required:
+                    return None
+            else:
+                selected[relative] = fid
+
+        with tempfile.TemporaryDirectory(prefix="titan-eod-seed-") as tmp:
+            directory = Path(tmp) / day.isoformat()
+            for relative, fid in selected.items():
+                target = directory / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(self.client.download_bytes(fid))
+            return build_eod_bundle(directory, exchange)
+
+
+def publish_eod_session(client: GoogleDriveClient, directory: Path) -> dict:
+    """Save each validated exchange independently, including later original-source revisions."""
+    if not directory.is_dir():
+        return {}
+    try:
+        day = date.fromisoformat(directory.name)
+    except ValueError:
+        return {}
+    if session_window(day, 1) != [day]:
+        return {}
+    stored = {}
+    failures = []
+    folder = None
+    for exchange in EXCHANGES:
+        bundle = build_eod_bundle(directory, exchange)
+        if bundle is None:
+            continue
+        name, raw = bundle
+        from googleapiclient.errors import HttpError
+
+        if folder is None:
+            try:
+                folder = client.ensure_folder("eod_history")
+                existing = {item["name"] for item in client.list_files(folder)}
+            except (OSError, HttpError) as exc:
+                raise OSError(f"Could not open EOD archive for {day}: {exc}") from exc
+        if name not in existing:
+            try:
+                client.upsert_bytes(folder, name, raw, mimetype="application/zip")
+            except (OSError, HttpError) as exc:
+                failures.append(f"{exchange}: {exc}")
+                continue
+        stored[exchange] = name
+    if failures:
+        # The other exchange was attempted; the caller must retain staging after an archive write failure.
+        raise OSError(f"Could not archive EOD acquisition for {day}: {'; '.join(failures)}")
+    return stored
+
+
+def _restore_group(client, archive, versions, legacy, directory, exchange, cutoff, destination, max_reads):
+    """Select by original availability, reserving transfer capacity for other exchange sessions."""
+    from googleapiclient.errors import HttpError
+
+    day = date.fromisoformat(directory.name)
+    warnings = []
+    prepared = {}
+    reads = seeded = 0
+
+    def add(bundle):
+        nonlocal seeded
+        if bundle is None:
+            return
+        name, raw = bundle
+        prepared[name] = raw
+        if name not in versions:
+            key = parse_bundle_name(name)
+            assert key is not None
+            versions[name] = (key.available_at, None)
+            try:
+                fid, _ = client.upsert_bytes(archive, name, raw, mimetype="application/zip")
+            except (HttpError, OSError) as exc:
+                warnings.append(f"Could not persist verified input: {exc}")
+            else:
+                versions[name] = (key.available_at, fid)
+                seeded += 1
+
+    if directory.is_dir():
+        add(build_eod_bundle(directory, exchange))
+    attempted = set()
+    # The first pass uses already indexed or local bytes. Only a gap opens legacy staging.
+    for legacy_pass in (False, True):
+        if legacy_pass:
+            try:
+                add(legacy.package(day, exchange))
+            except (HttpError, OSError) as exc:
+                warnings.append(f"Legacy acquisition unavailable: {exc}")
+
+        by_time = defaultdict(list)
+        for name, (at, _) in versions.items():
+            if at <= cutoff:
+                by_time[at].append(name)
+        times = sorted(by_time, reverse=True)
+        for at in (times if legacy_pass else times[:1]):
+            names = by_time[at]
+            if len(names) != 1:
+                warnings.append("Conflicting archive revisions at the same acquisition time")
+                return False, reads, seeded, warnings, at.isoformat()
+            name = names[0]
+            source = (name, name in prepared)
+            if source in attempted:
+                continue
+            attempted.add(source)
+            try:
+                if name in prepared:
+                    raw = prepared[name]
+                else:
+                    if reads >= max_reads:
+                        warnings.append("Archive package read budget reached")
+                        continue
+                    reads += 1
+                    raw = client.download_bytes(versions[name][1])
+                restore_eod_bundle(name, raw, destination)
+            except (HttpError, OSError, ValueError) as exc:
+                warnings.append(f"Could not restore acquisition {at.isoformat()}: {exc}")
+            else:
+                return True, reads, seeded, warnings, None
+    return False, reads, seeded, warnings or ["No verified acquisition available at cutoff"], None
+
+
+def hydrate_eod_history(
+    client: GoogleDriveClient, *, staging_dir: Path, signal_session: date, cutoff: datetime,
+) -> dict:
+    """Restore a verified window with a shared limit of 120 archive object reads per run."""
+    if cutoff.utcoffset() is None:
+        raise ValueError("Historical EOD cutoff must include its timezone")
+    days = session_window(signal_session)
+    shadow = staging_dir.parent / "eod_history"
+    # Cloud Run may reuse its local disk. A later run's shadow must never supply a backdated run.
+    for exchange in EXCHANGES:
+        cache = shadow / exchange
+        if cache.exists():
+            shutil.rmtree(cache)
+
+    from googleapiclient.errors import HttpError
+
+    by_pair = defaultdict(dict)
+    archive_error = ""
+    try:
+        archive = client.ensure_folder("eod_history")
+        for item in client.list_files(archive):
+            key = parse_bundle_name(item["name"])
+            if key is not None and key.session in days:
+                by_pair[key.session, key.exchange][item["name"]] = (key.available_at, item["id"])
+    except (HttpError, OSError) as exc:
+        archive_error = f"Could not list immutable EOD archive: {exc}"
+
+    legacy = _LegacyStaging(client)
+    restored = dict.fromkeys(EXCHANGES, 0)
+    missing = {}
+    recovery = {}
+    conflicts = {}
+    full_dates = []
+    partial_dates = []
+    remote_reads = seeded = 0
+    indexed = {pair for pair, versions in by_pair.items() if any(at <= cutoff for at, _ in versions.values())}
+    for day in days:
+        day_gaps = {}
+        local = staging_dir / "ingest-eod" / day.isoformat()
+        for exchange in EXCHANGES:
+            if archive_error:
+                day_gaps[exchange] = "Archive index unavailable"
+                continue
+            pair = (day, exchange)
+            indexed.discard(pair)
+            ok, reads, added, issues, conflict_time = _restore_group(
+                client, archive, by_pair[pair], legacy, local, exchange, cutoff,
+                shadow / exchange / day.isoformat(), MAX_PACKAGE_READS - remote_reads - len(indexed),
+            )
+            remote_reads += reads
+            seeded += added
+            if not ok:
+                day_gaps[exchange] = "; ".join(issues)
+                if conflict_time is not None:
+                    conflicts.setdefault(day.isoformat(), {})[exchange] = conflict_time
+            else:
+                restored[exchange] += 1
+                if issues:
+                    recovery.setdefault(day.isoformat(), {})[exchange] = issues
+        if day_gaps:
+            missing[day.isoformat()] = day_gaps
+            if len(day_gaps) == 1:
+                partial_dates.append(day.isoformat())
+        else:
+            full_dates.append(day.isoformat())
+
+    return {
+        "signal_session": days[0].isoformat() if days else None, "cutoff": cutoff.isoformat(),
+        "requested_sessions": EOD_WINDOW_SESSIONS, "confirmed_calendar_sessions": len(days),
+        "verified_dates": full_dates, "partial_dates": partial_dates,
+        "restored_by_exchange": restored, "archive_packages_read": remote_reads,
+        "packages_seeded": seeded, "missing": missing, "recovery": recovery,
+        "conflicts": conflicts, "archive_error": archive_error,
+    }

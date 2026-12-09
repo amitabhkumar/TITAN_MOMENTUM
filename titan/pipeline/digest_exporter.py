@@ -13,7 +13,8 @@ from titan.outcomes.failures import FailureLedger, summarize_failures_by_categor
 from titan.outcomes.recall import MissedMoverRecallReport
 from titan.outcomes.reconcile import OutcomeLedger, OutcomeRecord, summarize_cohort_performance
 from titan.pipeline.staged_loader import StagedSessionData
-from titan.schemas.sop_v3_models import SOP_VERSION_LOCK, TitanRunReport
+from titan.schemas.sop_v3_models import RunMode, SOP_VERSION_LOCK, TitanRunReport
+from titan.storage.frozen_history import FrozenHistory
 
 IST = ZoneInfo("Asia/Kolkata")
 DIGEST_FILENAME = "sop_v3_latest_session_digest.json"
@@ -356,6 +357,24 @@ def _collect_rolling_recall_history(staging_dir: Path, limit: int = 20) -> list[
     return history
 
 
+def _matching_eod_restore(staging_dir: Path, report: TitanRunReport) -> dict | None:
+    modes = {RunMode.MORNING_SCAN: "morning", RunMode.EVENING_DISCOVERY: "evening"}
+    mode = modes.get(report.mode)
+    if not mode or report.momentum_scan is None:
+        return None
+    try:
+        restore = json.loads((staging_dir.parent / "eod_history" / ".restore.json").read_text(encoding="utf-8"))
+        if not isinstance(restore, dict) or not isinstance(restore.get("window"), dict):
+            return None
+        cutoff = datetime.fromisoformat(restore["cutoff"])
+        if (restore.get("job_session_date") == report.calendar_gate.session_date and restore.get("mode") == mode
+                and cutoff.tzinfo is not None and cutoff <= report.momentum_scan.cutoff):
+            return {k: restore[k] for k in ("job_session_date", "mode", "cutoff", "scope", "window")}
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
 def export_sop_v3_processed_artifacts(
     *,
     processed_dir: Path,
@@ -365,6 +384,8 @@ def export_sop_v3_processed_artifacts(
     outcome_ledger: OutcomeLedger,
     failure_ledger: FailureLedger,
     recall_report: MissedMoverRecallReport | None = None,
+    recall_unavailable_reason: str = "",
+    frozen_history: FrozenHistory | None = None,
 ) -> tuple[Path, Path]:
     """
     Build and atomically write the two compact ChatGPT-ready SOP V3.0 JSONs:
@@ -646,6 +667,13 @@ def export_sop_v3_processed_artifacts(
     if report.momentum_scan is not None:
         # Includes verified RVOL even below a past volume peak; full per-listing bars stay in staging.
         digest_payload["momentum_scan"] = report.momentum_scan.model_dump(mode="json")
+    if frozen_history is not None:
+        digest_payload["frozen_history_coverage"] = frozen_history.model_dump(
+            include={"target_date", "unindexed", "unknown_json", "unknown_pdf", "missing_target"}
+        )
+        restored = _matching_eod_restore(staging_dir, report)
+        if restored is not None:
+            digest_payload["eod_history_restore"] = restored
     digest_path = processed_dir / DIGEST_FILENAME
     _atomic_write_json(digest_path, digest_payload)
 
@@ -661,6 +689,11 @@ def export_sop_v3_processed_artifacts(
     if recall_report is not None:
         latest_recall_block: dict[str, Any] | None = recall_report.model_dump()
         recall_status = "AVAILABLE"
+    elif recall_unavailable_reason:
+        previous = prior_recall_doc.get("latest_postmarket_recall")
+        prior_date = str(previous.get("session_date") or "") if isinstance(previous, dict) else ""
+        latest_recall_block = previous if prior_date and prior_date <= session_date else None
+        recall_status = "WITHHELD_INCOMPLETE_FROZEN_COHORT"
     elif prior_recall_doc.get("latest_postmarket_recall"):
         latest_recall_block = prior_recall_doc["latest_postmarket_recall"]
         recall_status = "CARRIED_FORWARD_FROM_PRIOR_POSTMARKET"
@@ -705,6 +738,8 @@ def export_sop_v3_processed_artifacts(
         "failure_category_counts": failure_counts,
         "rolling_sessions_history": rolling_history,
     }
+    if recall_unavailable_reason:
+        recall_payload["current_session_recall_unavailable_reason"] = recall_unavailable_reason
     _atomic_write_json(recall_path, recall_payload)
 
     return digest_path, recall_path

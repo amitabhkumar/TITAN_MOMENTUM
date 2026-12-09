@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import mimetypes
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -23,6 +24,10 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+
+from titan.storage.eod_history import EOD_WINDOW_SESSIONS, session_window
+from titan.storage.eod_sync import hydrate_eod_history, publish_eod_session
+from titan.storage.frozen_history import sync_frozen_history
 
 
 logger = logging.getLogger("titan.storage.gdrive")
@@ -142,7 +147,7 @@ class GoogleDriveClient:
                 self.service.files()
                 .list(
                     q=q,
-                    fields="nextPageToken, files(id, name, webViewLink, modifiedTime)",
+                    fields="nextPageToken, files(id, name, webViewLink, modifiedTime, md5Checksum, version, description)",
                     pageSize=200,
                     pageToken=page_token,
                 )
@@ -194,7 +199,7 @@ class GoogleDriveClient:
         )
         res = (
             self.service.files()
-            .list(q=q, fields="files(id, name, webViewLink)", pageSize=5)
+            .list(q=q, fields="files(id, name, webViewLink, modifiedTime, md5Checksum, version)", pageSize=5)
             .execute()
         )
         files = res.get("files", [])
@@ -213,14 +218,17 @@ class GoogleDriveClient:
         data: bytes,
         *,
         mimetype: str = "application/octet-stream",
+        description: str | None = None,
     ) -> tuple[str, str]:
         media = self._make_media_upload(data, mimetype)
         existing = self.find_file(folder_id, filename)
+        metadata = {"description": description} if description is not None else {}
         if existing:
             updated = (
                 self.service.files()
                 .update(
                     fileId=existing["id"],
+                    **({"body": metadata} if metadata else {}),
                     media_body=media,
                     fields="id, webViewLink",
                 )
@@ -233,7 +241,7 @@ class GoogleDriveClient:
         created = (
             self.service.files()
             .create(
-                body={"name": filename, "parents": [folder_id]},
+                body={"name": filename, "parents": [folder_id], **metadata},
                 media_body=media,
                 fields="id, webViewLink",
             )
@@ -317,6 +325,8 @@ class GoogleDriveStateSync:
         self.frozen_dir = frozen_dir
         self.staging_dir = staging_dir
         self._downloaded_eod_hashes: dict[Path, bytes] = {}
+        self._job: str | None = None
+        self._session_date: str | None = None
 
     DEFAULT_EOD_LOOKBACK = 0
     RETRY_MAX_ATTEMPTS = 3
@@ -359,7 +369,7 @@ class GoogleDriveStateSync:
                 return str(folder["id"])
         return None
 
-    def _sync_down_prior_eod(self, *, lookback: int, dry_run: bool = False) -> int:
+    def _sync_down_prior_eod(self, *, lookback: int, dry_run: bool = False, through: date | None = None) -> int:
         if lookback <= 0 or not hasattr(self.client, "list_folders"):
             return 0
         root_id = getattr(self.client, "root_folder_id", None)
@@ -382,6 +392,7 @@ class GoogleDriveStateSync:
                 (str(f.get("name", "")), str(f["id"]))
                 for f in self._call_with_retry(self.client.list_folders, eod_root_id)
                 if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(f.get("name", "")))
+                and (through is None or f["name"] <= through.isoformat())
             ],
             key=lambda x: x[0],
         )[-lookback:]
@@ -464,7 +475,20 @@ class GoogleDriveStateSync:
         *,
         eod_lookback: int | None = None,
         dry_run: bool = False,
+        job: str | None = None,
+        session_date: str | None = None,
+        cutoff: datetime | None = None,
+        is_trading_day: bool = True,
     ) -> dict[str, int]:
+        self._job = job
+        self._session_date = session_date
+        clock = cutoff or datetime.now(ZoneInfo("Asia/Kolkata"))
+        if clock.tzinfo is None:
+            raise ValueError("Drive sync cutoff must include its timezone")
+        target = date.fromisoformat(session_date) if session_date else clock.astimezone(ZoneInfo("Asia/Kolkata")).date()
+        morning = job in {"run-morning", "pipeline-morning", "ingest-morning"}
+        through = target - timedelta(days=1) if morning else target
+        legacy_through = through if job or session_date else None
         effective_lookback = (
             eod_lookback
             if eod_lookback is not None
@@ -472,7 +496,7 @@ class GoogleDriveStateSync:
         )
         if dry_run:
             print(f"Would sync from staging/ingest-eod/ (lookback={effective_lookback}):")
-            eod_pulled = self._sync_down_prior_eod(lookback=effective_lookback, dry_run=True)
+            eod_pulled = self._sync_down_prior_eod(lookback=effective_lookback, dry_run=True, through=legacy_through)
             print(f"Total: {eod_pulled} file(s)")
             return {
                 "ledgers_pulled": 0,
@@ -495,13 +519,9 @@ class GoogleDriveStateSync:
                 (self.ledger_dir / name).write_bytes(raw)
                 ledgers_pulled += 1
 
-        frozen_pulled = 0
-        for item in self.client.list_files(frozen_folder_id):
-            name = str(item.get("name", ""))
-            if name.startswith("TITAN_V3.0_") and name.endswith(".json") and not name.endswith(".freeze_receipt.json"):
-                raw = self.client.download_bytes(str(item["id"]))
-                (self.frozen_dir / name).write_bytes(raw)
-                frozen_pulled += 1
+        frozen_pulled = sync_frozen_history(
+            self.client, frozen_folder_id=frozen_folder_id, frozen_dir=self.frozen_dir, as_of_date=target,
+        )
 
         processed_dir = self.staging_dir.parent / "processed"
         processed_dir.mkdir(parents=True, exist_ok=True)
@@ -515,10 +535,23 @@ class GoogleDriveStateSync:
                 processed_pulled += 1
 
         eod_pulled = (
-            self._sync_down_prior_eod(lookback=effective_lookback, dry_run=False)
+            self._sync_down_prior_eod(lookback=effective_lookback, dry_run=False, through=legacy_through)
             if effective_lookback > 0
             else 0
         )
+        if is_trading_day and job in {"run-evening", "pipeline-evening", "run-morning", "pipeline-morning"}:
+            window = hydrate_eod_history(self.client, staging_dir=self.staging_dir, signal_session=through, cutoff=clock)
+            receipt = {
+                "job_session_date": target.isoformat(), "mode": "morning" if morning else "evening",
+                "cutoff": clock.isoformat(), "scope": "EOD archive restored before this run's ingest or formal pipeline",
+                "window": window,
+            }
+            shadow = self.staging_dir.parent / "eod_history"
+            shadow.mkdir(parents=True, exist_ok=True)
+            pending = shadow / ".restore.tmp"
+            pending.write_text(json.dumps(receipt), encoding="utf-8")
+            pending.replace(shadow / ".restore.json")
+            logger.info("EOD history restore | %s", window)
 
         logger.info(
             "Drive sync_down complete | ledgers=%d | prior_frozen=%d | processed=%d | staging_eod_files=%d",
@@ -569,6 +602,7 @@ class GoogleDriveStateSync:
 
         ref_dt = reference_date or datetime.now(ZoneInfo("Asia/Kolkata")).date()
         cutoff_dt = ref_dt - timedelta(days=retention_days)
+        protected_eod = set(session_window(ref_dt))
         pruned = 0
 
         staging_root_id = self.client.ensure_folder("staging")
@@ -581,7 +615,12 @@ class GoogleDriveStateSync:
                         folder_dt = date.fromisoformat(folder_name)
                     except ValueError:
                         continue
-                    if folder_dt < cutoff_dt:
+                    # Keep 60 normal EOD sessions even when holidays span more than 30 calendar days.
+                    # If the calendar cannot establish the window, defer EOD pruning.
+                    keep_eod = job_folder["name"] == "ingest-eod" and (
+                        len(protected_eod) < EOD_WINDOW_SESSIONS or folder_dt in protected_eod
+                    )
+                    if folder_dt < cutoff_dt and not keep_eod:
                         self.client.trash_item(str(date_folder["id"]))
                         pruned += 1
         return pruned
@@ -592,6 +631,17 @@ class GoogleDriveStateSync:
         retention_days: int | None = None,
         reference_date: date | None = None,
     ) -> dict[str, int]:
+        eod_root = self.staging_dir / "ingest-eod"
+        archive_failures: dict[str, str] = {}
+        if eod_root.is_dir() and self._job in (None, "run-evening", "ingest-eod"):
+            sessions = [eod_root / self._session_date] if self._session_date else sorted(eod_root.iterdir())
+            for directory in sessions:
+                if directory.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", directory.name):
+                    try:
+                        publish_eod_session(self.client, directory)
+                    except OSError as exc:
+                        archive_failures[directory.name] = str(exc)
+                        logger.error("Preserving remote staging for %s: %s", directory.name, exc)
         ledger_folder_id = self.client.ensure_folder("ledger")
         ledgers_pushed = 0
         if self.ledger_dir.exists():
@@ -611,11 +661,14 @@ class GoogleDriveStateSync:
             for p in sorted(self.staging_dir.rglob("*")):
                 if not p.is_file() or p.name.startswith(".") or p.name.endswith(".tmp"):
                     continue
+                parts = p.relative_to(self.staging_dir).parts
+                if len(parts) >= 3 and parts[0] == "ingest-eod" and parts[1] in archive_failures:
+                    continue
                 raw = p.read_bytes()
                 previous = self._downloaded_eod_hashes.get(p)
                 if previous is not None and hashlib.sha256(raw).digest() == previous:
                     continue  # This run consumed the archived input without producing a revision.
-                rel_parts = p.relative_to(self.staging_dir).parts[:-1]
+                rel_parts = parts[:-1]
                 cache_key = ("staging", *rel_parts)
                 target_folder = folder_cache.get(cache_key)
                 if target_folder is None:
@@ -646,6 +699,8 @@ class GoogleDriveStateSync:
                 )
                 processed_files_pushed += 1
 
+        if archive_failures:
+            raise OSError(f"EOD archive publication failed; pruning skipped: {archive_failures}")
         days = self.DEFAULT_STAGING_RETENTION_DAYS if retention_days is None else retention_days
         staging_folders_pruned = self._prune_old_staging_folders(
             retention_days=days,
@@ -677,6 +732,8 @@ def _cli_main() -> int:
     p_down = sub.add_parser("sync-down")
     p_down.add_argument("--dry-run", action="store_true")
     p_down.add_argument("--lookback", type=int, default=5)
+    p_archive = sub.add_parser("archive-eod", help="Import original dated staging directories into EOD history")
+    p_archive.add_argument("sessions", nargs="+", type=Path, metavar="YYYY-MM-DD")
     args = parser.parse_args()
 
     cfg = GDriveConfig.from_env()
@@ -684,7 +741,16 @@ def _cli_main() -> int:
         print("ERROR: Drive env config not set (TITAN_GDRIVE_*).")
         return 2
     svc = build_drive_service(cfg)
-    sync = GoogleDriveStateSync(GoogleDriveClient(svc, cfg.root_folder_id))
+    client = GoogleDriveClient(svc, cfg.root_folder_id)
+    if args.cmd == "archive-eod":
+        complete = True
+        for directory in args.sessions:
+            saved = publish_eod_session(client, directory)
+            print(json.dumps({"directory": str(directory), "verified_exchanges": sorted(saved)}))
+            if len(saved) != 2:
+                complete = False
+        return 0 if complete else 1
+    sync = GoogleDriveStateSync(client)
     sync.sync_down(eod_lookback=args.lookback, dry_run=args.dry_run)
     return 0
 

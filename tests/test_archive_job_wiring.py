@@ -1,0 +1,137 @@
+from datetime import datetime
+from unittest.mock import MagicMock
+
+import pytest
+
+from titan import cli
+
+
+@pytest.fixture
+def dispatch_with_drive(tmp_path, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat("2026-12-09T07:25:00+05:30").astimezone(tz)
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    monkeypatch.setattr(cli.GDriveConfig, "from_env", lambda: MagicMock())
+    for name in ("build_drive_service", "GoogleDriveClient", "GoogleDriveArtifactStorage", "GoogleDrivePdfStorage"):
+        monkeypatch.setattr(cli, name, MagicMock())
+    sync = MagicMock()
+    monkeypatch.setattr(cli, "GoogleDriveStateSync", lambda *a, **kw: sync)
+    ingest = MagicMock(return_value=0)
+    pipeline = MagicMock(return_value=0)
+    manual = MagicMock(return_value=0)
+    monkeypatch.setattr(cli, "_run_ingest_job", ingest)
+    monkeypatch.setattr(cli, "_run_formal_pipeline_job", pipeline)
+    monkeypatch.setattr(cli, "_run_manual_command", manual)
+
+    def run(job, day):
+        assert cli.dispatch(job, day, None, False, staging_dir=tmp_path / "staging") == 0
+        sync.sync_up.assert_called_once_with()
+        return sync.sync_down.call_args.kwargs, ingest, pipeline, manual
+
+    return run
+
+
+@pytest.mark.parametrize("job,day,session,cutoff,trading", [
+    ("run-evening", "2026-12-08", "2026-12-08", "2026-12-08T22:00:00+05:30", True),
+    ("pipeline-evening", "2026-12-08", "2026-12-08", "2026-12-08T22:00:00+05:30", True),
+    ("run-morning", None, "2026-12-09", "2026-12-09T07:25:00+05:30", True),
+    ("pipeline-morning", "2026-12-05", "2026-12-05", "2026-12-05T08:30:00+05:30", False),
+    ("run-postmarket", "2026-12-08", "2026-12-08", "2026-12-08T16:30:00+05:30", True),
+    ("pipeline-weekly", "2026-12-05", "2026-12-05", "2026-12-05T08:00:00+05:30", False),
+    ("ingest-eod", None, "2026-12-09", "2026-12-09T07:25:00+05:30", True),
+])
+def test_cli_sync_uses_job_and_bounded_ist_cutoff(dispatch_with_drive, job, day, session, cutoff, trading):
+    args, ingest, pipeline, _ = dispatch_with_drive(job, day)
+    assert args == {"job": job, "session_date": session, "cutoff": datetime.fromisoformat(cutoff),
+                    "is_trading_day": trading}
+    if job in cli.SEQUENTIAL_JOBS:
+        ingest_job, pipeline_job = cli.SEQUENTIAL_JOBS[job]
+        assert ingest.call_args.args[:2] == (ingest_job, session)
+        assert pipeline.call_args.args[:2] == (pipeline_job, session)
+    elif job.startswith("ingest-"):
+        assert ingest.call_args.args[:2] == (job, session)
+        pipeline.assert_not_called()
+    else:
+        assert pipeline.call_args.args[:2] == (job, session)
+        ingest.assert_not_called()
+
+
+def test_bounded_weekly_distinguishes_unknown_delivery_and_confirmed_carry_forward(tmp_path, monkeypatch):
+    import json
+    from titan.storage.frozen_history import FrozenHistory
+
+    frozen = cli.LocalFilesystemStorage(tmp_path / "frozen")
+    frozen.client = object()  # Exercise the compact Drive path with real local freeze + PDF output.
+    linked = "TITAN_V3.0_2026-12-04_MORNING_SCAN_RUN1"
+    saved = "TITAN_V3.0_2026-12-04_MORNING_SCAN_RUN2"
+    unknown = "TITAN_V3.0_2026-12-04_MORNING_SCAN_RUN3"
+    legacy = "TITAN_V3.0_2026-12-04_EVENING_DISCOVERY_RUN4"
+    missing = cli.FreezeRecord(artifact_basename=unknown, json_state="Unverified", durably_frozen=False)
+    delivered = cli.FreezeRecord(artifact_basename=linked, json_state="Verified", durably_frozen=True,
+                                 pdf_state="Linked", pdf_link="https://drive.google.com/linked")
+    waiting = cli.FreezeRecord(artifact_basename=saved, json_state="Verified", durably_frozen=True, pdf_state="Saved")
+    index = FrozenHistory(target_date="2026-12-05", freeze_records=[missing, delivered, waiting],
+                          unindexed=[legacy], unknown_json=[unknown, legacy], unknown_pdf=[unknown, legacy])
+    (frozen.base_dir / ".frozen_history.json").write_text(index.model_dump_json())
+    delivery = MagicMock(wraps=cli.deliver_and_verify_pdf)
+    monkeypatch.setattr(cli, "deliver_and_verify_pdf", delivery)
+    monkeypatch.setattr(cli, "save_final_frozen_summary", lambda *args: True)
+    weekly = cli.WeeklyReviewLedger(tmp_path / "weekly.jsonl")
+    assert cli._run_formal_pipeline_job(
+        "pipeline-weekly", index.target_date, frozen_storage=frozen, pdf_storage=cli.LocalPdfStorage(tmp_path / "pdf"),
+        watermark_ledger=cli.WatermarkLedger(tmp_path / "watermarks.jsonl"), weekly_ledger=weekly,
+        outcome_ledger=cli.OutcomeLedger(tmp_path / "outcomes.jsonl"), failure_ledger=cli.FailureLedger(tmp_path / "failures.jsonl"),
+        staging_dir=tmp_path / "staging",
+    ) == 0
+    assert delivery.call_args.kwargs["carry_forward_ids"] == [saved]
+    review = json.loads((tmp_path / "weekly.jsonl").read_text())
+    for scope in ("weekly_summary", "cumulative_summary"):
+        assert review[scope]["unfrozen_artifacts_count"] == 0
+        assert review[scope]["undelivered_pdfs_count"] == 1
+        assert review[scope]["unindexed_freezes_count"] == 1
+        assert review[scope]["unknown_json_count"] == review[scope]["unknown_pdf_count"] == 2
+    digest = json.loads((tmp_path / "processed/sop_v3_latest_session_digest.json").read_text())
+    assert digest["run_metadata"]["completeness"] == "PRELIMINARY"
+    assert digest["frozen_history_coverage"]["unknown_pdf"] == [unknown, legacy]
+    assert "eod_history_restore" not in digest
+
+
+def test_incomplete_target_cohort_withholds_recall_and_labels_archive_restore(tmp_path, monkeypatch):
+    import json
+    from tests.test_cli_pipeline_e2e import _seed_staged_eod
+    from titan.storage.frozen_history import FrozenHistory
+
+    day = "2026-12-04"
+    staging = tmp_path / "staging"
+    _seed_staged_eod(staging, day)
+    frozen = cli.LocalFilesystemStorage(tmp_path / "frozen")
+    frozen.client = object()
+    missing = "TITAN_V3.0_2026-12-04_MORNING_SCAN_RUNA"
+    (frozen.base_dir / ".frozen_history.json").write_text(FrozenHistory(target_date=day, missing_target=[missing]).model_dump_json())
+    meta = {"job_session_date": day, "mode": "evening", "cutoff": day + "T20:00:00+05:30",
+            "scope": "EOD archive restored before this run’s ingest or formal pipeline", "window": {"sessions": 2}}
+    (tmp_path / "eod_history").mkdir()
+    (tmp_path / "eod_history/.restore.json").write_text(json.dumps(meta))
+    monkeypatch.setattr(cli, "save_final_frozen_summary", lambda *args: True)
+    assert cli._run_formal_pipeline_job(
+        "pipeline-evening", day, frozen_storage=frozen, pdf_storage=cli.LocalPdfStorage(tmp_path / "pdf"),
+        watermark_ledger=cli.WatermarkLedger(tmp_path / "watermarks.jsonl"), weekly_ledger=cli.WeeklyReviewLedger(tmp_path / "weekly.jsonl"),
+        outcome_ledger=cli.OutcomeLedger(tmp_path / "outcomes.jsonl"), failure_ledger=cli.FailureLedger(tmp_path / "failures.jsonl"),
+        staging_dir=staging,
+    ) == 0
+    recall = json.loads((tmp_path / "processed/sop_v3_recall_summary.json").read_text())
+    digest = json.loads((tmp_path / "processed/sop_v3_latest_session_digest.json").read_text())
+    assert digest["eod_history_restore"] == meta
+    assert digest["frozen_history_coverage"]["missing_target"] == [missing]
+    assert recall["recall_status"] == "WITHHELD_INCOMPLETE_FROZEN_COHORT"
+    assert recall["latest_postmarket_recall"] is None
+    assert not (staging / "pipeline-postmarket" / day / "recall_report.json").exists()
+    from titan.pipeline.digest_exporter import _matching_eod_restore
+    [report_path] = [p for p in frozen.base_dir.glob("TITAN*.json") if not p.name.endswith(".freeze_receipt.json")]
+    report = cli.TitanRunReport.model_validate_json(report_path.read_bytes())
+    for invalid in ({"job_session_date": "2026-12-03"}, {"mode": "morning"}, {"cutoff": day + "T22:01:00+05:30"}):
+        (tmp_path / "eod_history/.restore.json").write_text(json.dumps(meta | invalid))
+        assert _matching_eod_restore(staging, report) is None

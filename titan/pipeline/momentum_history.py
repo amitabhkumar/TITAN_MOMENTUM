@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from zipfile import BadZipFile
 
 from titan.common.calendar_gate import IST, _load_calendar_year_metadata, load_exchange_calendar, previous_trading_day
 from titan.features.market_metrics import DailyOhlcvBar, _adjusted_bar, validate_ohlcv_bar
@@ -41,6 +42,49 @@ class MomentumHistory:
     sources: list[str] = field(default_factory=list)
 
 
+@dataclass
+class _Evidence:
+    sources: list[str] = field(default_factory=list)
+    hashes: dict[str, str] = field(default_factory=dict)
+    gaps: list[str] = field(default_factory=list)
+    received: datetime | None = None
+
+
+_READ_ERRORS = (OSError, LookupError, TypeError, ValueError, OverflowError, csv.Error, AttributeError, BadZipFile)
+
+
+def _verified_copy(raw_dir: Path, archived_dir: Path | None, result: MomentumHistory, read, conflict_at=None):
+    """Select one complete source as of cutoff. No files are borrowed between copies."""
+    folders = [raw_dir]
+    if archived_dir is not None and archived_dir.is_dir():
+        folders = [folder for folder in (raw_dir, archived_dir) if folder.is_dir()]
+    valid = []
+    failures = []
+    for folder in folders:
+        evidence = _Evidence()
+        try:
+            value = read(folder, evidence)
+        except _READ_ERRORS as exc:
+            reason = f"missing {Path(exc.filename).name}" if isinstance(exc, FileNotFoundError) else str(exc)
+            failures.append(f"{folder.parent.name}/{folder.name}: {reason}")
+            continue
+        valid.append((evidence, value))
+    if not valid:
+        raise ValueError(", ".join(failures))
+    valid.sort(key=lambda candidate: candidate[0].received, reverse=True)
+    evidence, value = valid[0]
+    if conflict_at is not None and evidence.received <= conflict_at:
+        raise ValueError(f"conflicting archive revisions at {conflict_at.isoformat()}")
+    if len(valid) == 2 and evidence.received == valid[1][0].received:
+        other, other_value = valid[1]
+        if evidence.hashes != other.hashes or value != other_value:
+            raise ValueError("conflicting verified copies at the same acquisition time")
+    result.sources.extend(evidence.sources)
+    result.gaps.extend(evidence.gaps)
+    result.gaps.extend(failures)
+    return value
+
+
 def _json(path: Path) -> dict:
     value = json.loads(path.read_bytes())
     if not isinstance(value, dict):
@@ -48,7 +92,7 @@ def _json(path: Path) -> dict:
     return value
 
 
-def _source(path: Path, cutoff: datetime, root: Path, result: MomentumHistory, feed: str) -> bytes:
+def _source(path: Path, cutoff: datetime, root: Path, result: _Evidence, feed: str) -> bytes:
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     if path.parent.name == "reference_data":
@@ -65,19 +109,29 @@ def _source(path: Path, cutoff: datetime, root: Path, result: MomentumHistory, f
     else:
         summary = _json(path.parent / "manifest.json")
         received = datetime.fromisoformat(summary["finished_at"])
+        day = date.fromisoformat(path.parent.parent.name)
+        if (received.tzinfo is None or received < datetime.combine(day, time(15, 30), IST)
+                or summary.get("report_date", str(day)) != str(day)):
+            raise ValueError(f"{feed} has invalid EOD receipt date/time")
         if feed == "bse":
             record = summary
             if record.get("status") != "VALIDATED_DOWNLOAD":
                 raise ValueError("BSE acquisition failed")
         else:
-            record = next((r for r in summary["datasets"] if r.get("file") == path.name), {})
+            matches = [r for r in summary["datasets"] if isinstance(r, dict) and r.get("file") == path.name]
+            if len(matches) != 1:
+                raise ValueError("missing or conflicting NSE acquisition receipts")
+            record = matches[0]
             if record.get("status") != "VALIDATED_DATED_CSV":
                 raise ValueError("NSE acquisition failed")
     if record.get("sha256") != digest or (record.get("file") or record.get("filename")) != path.name:
         raise ValueError(f"{feed} receipt differs from staged file")
     if received.tzinfo is None or received > cutoff:
         raise ValueError(f"{feed} unavailable at cutoff")
-    result.sources.append(f"{path.relative_to(root)} sha256={digest}")
+    result.hashes[feed] = digest
+    result.received = max(result.received, received) if result.received is not None else received
+    source_path = path.relative_to(root) if path.is_relative_to(root) else path.relative_to(root.parent)
+    result.sources.append(f"{source_path} sha256={digest}")
     return raw
 
 
@@ -90,14 +144,15 @@ def _normal_day(day: date, holidays: dict, specials: set) -> bool:
 
 
 def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
-           result: MomentumHistory, reference: Path, nse_isins: set[str]):
+           result: _Evidence, nse_isins: set[str]):
     """Return unambiguous, validated bars keyed by listing; preserve ISIN and series across history."""
     rows = {}
     ambiguous = set()
     known_isins = defaultdict(set)
+    nse_isins = set(nse_isins)
     bse_unknown = 0
     if exchange == "NSE":
-        master = _source(reference / "EQUITY_L.csv", cutoff, root, result, "equity_l")
+        master = _source(folder / "reference_data" / "EQUITY_L.csv", cutoff, root, result, "equity_l")
         registry = populate_universe_from_equity_l(master)
         symbols = defaultdict(list)
         for isin, listings in registry._by_isin.items():
@@ -157,47 +212,59 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
         result.gaps.append(f"{day} {exchange}: {len(ambiguous)} conflicting listing rows")
     if bse_unknown:
         result.gaps.append(f"{day} BSE: {bse_unknown} rows missing instrument type or group")
-    return rows
+    return rows, nse_isins
 
 
-def _ca(staged: StagedSessionData, cutoff: datetime, root: Path, result: MomentumHistory):
+def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _Evidence):
     """Verified NSE receipt covers splits/bonuses/rights in the collector's actual query window."""
-    reference = staged.staging_dir / "reference_data"
-    path = reference / f"ca_feed_{date.fromisoformat(staged.session_date):%d%m%Y}.csv"
+    reference = folder / "reference_data"
+    path = reference / f"ca_feed_{date.fromisoformat(folder.name):%d%m%Y}.csv"
     events = defaultdict(list)
-    try:
-        raw = _source(path, cutoff, root, result, "ca_feed")
-        rec = _json(reference / "fetch_reference_data_summary.json")["fetches"]["ca_feed"]
-        source = urlparse(rec["source_url"])
-        if source.hostname != "www.nseindia.com" or source.path != "/api/corporates-corporateActions":
-            raise ValueError("unverified corporate-action source")
-        query = parse_qs(source.query)
-        start, end = [datetime.strptime(query[k][0], "%d-%m-%Y").date() for k in ("from_date", "to_date")]
-        reader = _csv(raw)
-        needed = {"symbol", "isin", "ca_type", "ex_date", "price_factor", "needs_manual_review"}
-        if not needed.issubset(reader.fieldnames or []):
-            raise ValueError("corporate-action columns missing")
-        for row in reader:
-            ex = date.fromisoformat(row["ex_date"])
-            if ex > date.fromisoformat(result.signal_session):
-                continue
-            factor = None
-            if (row["ca_type"] in {"split", "bonus"} and row["needs_manual_review"].lower() == "false"
-                    and not re.search(r"scheme|preference|\b(?:ncrps|ocrps|crps)\b|debenture|warrant",
-                                      row.get("purpose", ""), re.I)):
-                val = float(row["price_factor"] or 0)
-                if math.isfinite(val) and val > 0:
-                    factor = val
-            key = row["isin"].strip().upper() or row["symbol"].strip().upper()
-            events[key].append((ex, factor))
-        result.gaps.append(
-            "Adjustment evidence is limited to the dated NSE equity corporate-action feed; "
-            "BSE-only issuers and capital actions outside that feed lack full adjustment coverage."
-        )
-        return start, end, events
-    except (OSError, LookupError, TypeError, ValueError):
-        result.gaps.append("NSE corporate-action coverage unavailable at cutoff; raw comparisons unverified")
-        return None, None, events
+    raw = _source(path, cutoff, root, result, "ca_feed")
+    rec = _json(reference / "fetch_reference_data_summary.json")["fetches"]["ca_feed"]
+    source = urlparse(rec["source_url"])
+    if source.hostname != "www.nseindia.com" or source.path != "/api/corporates-corporateActions":
+        raise ValueError("unverified corporate-action source")
+    query = parse_qs(source.query)
+    start, end = [datetime.strptime(query[k][0], "%d-%m-%Y").date() for k in ("from_date", "to_date")]
+    reader = _csv(raw)
+    needed = {"symbol", "isin", "ca_type", "ex_date", "price_factor", "needs_manual_review"}
+    if not needed.issubset(reader.fieldnames or []):
+        raise ValueError("corporate-action columns missing")
+    for row in reader:
+        ex = date.fromisoformat(row["ex_date"])
+        if ex > signal_day:
+            continue
+        factor = None
+        if (row["ca_type"] in {"split", "bonus"} and row["needs_manual_review"].lower() == "false"
+                and not re.search(r"scheme|preference|\b(?:ncrps|ocrps|crps)\b|debenture|warrant",
+                                  row.get("purpose", ""), re.I)):
+            val = float(row["price_factor"] or 0)
+            if math.isfinite(val) and val > 0:
+                factor = val
+        key = row["isin"].strip().upper() or row["symbol"].strip().upper()
+        events[key].append((ex, factor))
+    result.gaps.append(
+        "Adjustment evidence is limited to the dated NSE equity corporate-action feed; "
+        "BSE-only issuers and capital actions outside that feed lack full adjustment coverage."
+    )
+    return start, end, events
+
+
+def _restore_conflicts(archive: Path, staged: StagedSessionData, cutoff: datetime) -> dict:
+    path = archive / ".restore.json"
+    if not path.is_file():
+        return {}
+    receipt = _json(path)
+    mode = "morning" if staged.staging_dir.parent.name == "ingest-morning" else "evening"
+    if (receipt.get("job_session_date") != staged.session_date or receipt.get("mode") != mode
+            or datetime.fromisoformat(receipt["cutoff"]) > cutoff):
+        return {}
+    return {
+        (day, exchange): datetime.fromisoformat(timestamp)
+        for day, issues in receipt["window"].get("conflicts", {}).items()
+        for exchange, timestamp in issues.items()
+    }
 
 
 def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> MomentumHistory:
@@ -217,7 +284,22 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
 
     root = staged.staging_dir.parent.parent
     eod = root / "ingest-eod"
-    start, end, actions = _ca(staged, cutoff, root, result)
+    archive = root.parent / "eod_history"
+    result.gaps.extend(staged.price_load_errors)
+    try:
+        conflicts = _restore_conflicts(archive, staged, cutoff)
+    except _READ_ERRORS as exc:
+        result.gaps.append(f"Invalid EOD restore receipt: {exc}")
+        return result
+    try:
+        start, end, actions = _verified_copy(
+            staged.staging_dir, None if morning else archive / "NSE" / str(day), result,
+            lambda folder, evidence: _ca(folder, signal_day, cutoff, root, evidence),
+            conflict_at=None if morning else conflicts.get((str(day), "NSE")),
+        )
+    except _READ_ERRORS as exc:
+        result.gaps.append(f"NSE corporate-action coverage unavailable at cutoff; raw comparisons unverified ({exc})")
+        start, end, actions = None, None, defaultdict(list)
     open_exchanges = {"NSE", "BSE"}
     active = {}
     newer_close = {}
@@ -226,18 +308,20 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
     next_day = signal_day
     for offset in range(51):
         day = next_day
-        reference = eod / day.isoformat() / "reference_data"
         nse_isins = set()
         daily = {}
         for exchange in ("NSE", "BSE"):
             if exchange not in open_exchanges:
                 continue
             try:
-                daily.update(_daily(eod / day.isoformat(), day, exchange, cutoff, root,
-                                    result, reference, nse_isins))
-            except (OSError, LookupError, TypeError, ValueError, OverflowError) as exc:
-                reason = f"missing {Path(exc.filename).name}" if isinstance(exc, FileNotFoundError) else str(exc)
-                result.gaps.append(f"{day} {exchange}: {reason}")
+                rows, nse_isins = _verified_copy(
+                    eod / str(day), archive / exchange / str(day), result,
+                    lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence, nse_isins),
+                    conflict_at=conflicts.get((str(day), exchange)),
+                )
+                daily.update(rows)
+            except _READ_ERRORS as exc:
+                result.gaps.append(f"{day} {exchange}: {exc}")
                 open_exchanges.remove(exchange)
         if offset == 0:
             by_isin = defaultdict(list)

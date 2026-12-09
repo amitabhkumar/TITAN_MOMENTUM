@@ -503,10 +503,13 @@ def extract_carry_forward_deliveries(prior_reports: list[TitanRunReport]) -> lis
     SOP-15: Collect unresolved PDF record IDs from prior runs that failed delivery
     so they are explicitly carried into the next actual TITAN run.
     """
+    return carry_forward_freeze_records([report.freeze_record for report in prior_reports])
+
+
+def carry_forward_freeze_records(records: list[FreezeRecord]) -> list[str]:
     unresolved: list[str] = []
     seen: set[str] = set()
-    for rep in prior_reports:
-        fr: FreezeRecord = rep.freeze_record
+    for fr in records:
         if fr.pdf_state != PdfDeliveryState.LINKED:
             rec_id = fr.carry_forward_record_id or fr.artifact_basename
             if rec_id and rec_id not in seen:

@@ -42,8 +42,10 @@ from titan.render.pdf_delivery import (
     LocalPdfStorage,
     PdfStorageBackend,
     deliver_and_verify_pdf,
+    carry_forward_freeze_records,
     extract_carry_forward_deliveries,
 )
+from titan.storage.frozen_history import load_frozen_history, save_final_frozen_summary
 from titan.storage.gdrive import (
     GDriveConfig,
     GoogleDriveArtifactStorage,
@@ -55,6 +57,7 @@ from titan.storage.gdrive import (
 from titan.schemas.sop_v3_models import (
     FreezeRecord,
     JsonFreezeState,
+    ReportCompleteness,
     RouteStatus,
     RunMode,
     SOP_VERSION_LOCK,
@@ -284,6 +287,18 @@ def _run_formal_pipeline_job(
     now_ist = datetime.now(IST)
     run_id = f"RUN{now_ist.strftime('%H%M%S')}"
     session_date = gate.session_date
+    drive_client = getattr(frozen_storage, "client", None)
+    history = load_frozen_history(frozen_storage.base_dir) if drive_client is not None else None
+    if drive_client is not None and (history is None or history.target_date != session_date):
+        raise ValueError(f"Missing bounded frozen-history snapshot for {session_date}")
+    history_notes: list[str] = []
+    recall_unavailable_reason = ""
+    missing_morning_parent = False
+    if history is not None and (history.unknown_json or history.unknown_pdf or history.unindexed):
+        history_notes.append(
+            f"Prior frozen history: {len(history.unindexed)} unindexed reports, "
+            f"{len(history.unknown_json)} unknown JSON freeze states and {len(history.unknown_pdf)} unknown PDF states."
+        )
 
     cov_builder = NineRouteCoverageBuilder(default_window=gate.cutoff_time_ist)
     if not gate.is_trading_day and mode != RunMode.WEEKLY_REVIEW:
@@ -397,14 +412,16 @@ def _run_formal_pipeline_job(
             )
             recall_source = eod_staged if eod_staged.loaded_sources else staged_data
         market_entries = recall_source.build_market_mover_entries() if recall_source else []
-        if market_entries:
-            prior_reports_today = [
-                r for r in _load_prior_frozen_reports(frozen_storage.base_dir)
+        if history is not None and history.missing_target:
+            recall_unavailable_reason = (
+                f"Recall withheld for {session_date}: {len(history.missing_target)} same-session frozen "
+                "reports lack decision evidence at cutoff."
+            )
+            history_notes.append(recall_unavailable_reason)
+        elif market_entries:
+            assessed_today = history.target_decisions if history is not None else [
+                d for r in _load_prior_frozen_reports(frozen_storage.base_dir)
                 if r.calendar_gate.session_date == session_date
-            ]
-            assessed_today = [
-                d
-                for r in prior_reports_today
                 for d in (r.headline_decisions + r.flagged_decisions)
             ]
             recall_rep = evaluate_missed_mover_recall(
@@ -428,12 +445,19 @@ def _run_formal_pipeline_job(
     if mode == RunMode.MORNING_SCAN and gate.is_trading_day:
         prev_day = previous_trading_day(session_date)
         logger.info("SOP-13 Morning Continuity | session=%s | expected_parent_evening=%s", session_date, prev_day)
-        parent_res = resolve_parent_evening_run(
-            expected_parent_date=prev_day,
-            archive_dir=frozen_storage.base_dir,
-        )
+        if history is None:
+            parent_res = resolve_parent_evening_run(expected_parent_date=prev_day, archive_dir=frozen_storage.base_dir)
+        else:
+            parents = []
+            if history.parent_filename:
+                parent_file = frozen_storage.base_dir / history.parent_filename
+                parents.append(TitanRunReport.model_validate_json(parent_file.read_bytes()))
+            parent_res = resolve_parent_evening_run(expected_parent_date=prev_day, candidate_reports=parents)
         if not parent_res.found:
             logger.warning("%s", parent_res.continuity_warning)
+            if history is not None:
+                missing_morning_parent = True
+                history_notes.append(parent_res.continuity_warning)
         pre_open = PreOpenObservation(
             cutoff_time_ist=gate.cutoff_time_ist,
             pre_open_observed=False,
@@ -456,8 +480,9 @@ def _run_formal_pipeline_job(
         ]
         all_dates = sorted({o.signal_date for o in latest_outcomes})
         all_failures = failure_ledger.load_all_records()
-        prior_reports = _load_prior_frozen_reports(frozen_storage.base_dir)
-        all_freeze_recs = [r.freeze_record for r in prior_reports]
+        all_freeze_recs = history.freeze_records if history is not None else [
+            r.freeze_record for r in _load_prior_frozen_reports(frozen_storage.base_dir)
+        ]
 
         weekly_report = generate_weekly_strategy_review(
             review_run_id=run_id,
@@ -470,6 +495,9 @@ def _run_formal_pipeline_job(
             all_recall_reports=[],
             all_failures=all_failures,
             all_freeze_records=all_freeze_recs,
+            unknown_json=frozenset(history.unknown_json) if history is not None else frozenset(),
+            unknown_pdf=frozenset(history.unknown_pdf) if history is not None else frozenset(),
+            unindexed=frozenset(history.unindexed) if history is not None else frozenset(),
         )
         weekly_ledger.append_report(weekly_report)
         logger.info(
@@ -483,6 +511,10 @@ def _run_formal_pipeline_job(
     basename = build_artifact_basename(session_date=session_date, mode=mode, run_id=run_id)
     latest_watermarks = list(watermark_ledger.load_latest_by_source().values())
     completed_gate = mark_completed(gate)
+    if history_notes:
+        completed_gate.notes += " " + " ".join(history_notes)
+        if mode == RunMode.WEEKLY_REVIEW or recall_unavailable_reason or missing_morning_parent:
+            completeness = ReportCompleteness.PRELIMINARY
 
     report = TitanRunReport(
         run_id=run_id,
@@ -527,16 +559,15 @@ def _run_formal_pipeline_job(
     )
 
     # SOP-15: Carry forward any prior undelivered PDFs and deliver mandatory readable PDF
-    prior_reports = _load_prior_frozen_reports(frozen_storage.base_dir)
-    carry_forward_ids = [
-        cid
-        for cid in extract_carry_forward_deliveries(prior_reports)
-        if cid != basename
-    ]
+    if history is not None:
+        unknown = set(history.unknown_pdf)
+        carry_forward = carry_forward_freeze_records([r for r in history.freeze_records if r.artifact_basename not in unknown])
+    else:
+        carry_forward = extract_carry_forward_deliveries(_load_prior_frozen_reports(frozen_storage.base_dir))
     _final_report, pdf_res = deliver_and_verify_pdf(
         frozen_report,
         storage=pdf_storage,
-        carry_forward_ids=carry_forward_ids,
+        carry_forward_ids=[cid for cid in carry_forward if cid != basename],
     )
     logger.info(
         "SOP-15 PDF Delivery | state=%s | %s",
@@ -553,6 +584,8 @@ def _run_formal_pipeline_job(
         outcome_ledger=outcome_ledger,
         failure_ledger=failure_ledger,
         recall_report=recall_rep,
+        recall_unavailable_reason=recall_unavailable_reason,
+        frozen_history=history,
     )
     logger.info(
         "SOP V3 Processed Digest Exported | digest=%s (%d B) | recall=%s (%d B)",
@@ -562,6 +595,10 @@ def _run_formal_pipeline_job(
         recall_summary_path.stat().st_size,
     )
 
+    if drive_client is not None and freeze_res.durably_frozen:
+        if not save_final_frozen_summary(drive_client, frozen_storage.base_dir, _final_report):
+            logger.error("Could not verify frozen source for compact summary: %s", basename)
+            return 1
     if not freeze_res.durably_frozen or pdf_res.pdf_state.value != "Linked":
         return 1
     return 0
@@ -673,6 +710,8 @@ def dispatch(
         logger.info("Dry-run verified for job='%s' (%s).", job, VALID_JOBS[job])
         return 0
 
+    # An unattended ingest and its following pipeline must share the same IST session.
+    target_date = target_date or start_ist.date().isoformat()
     drive_sync: GoogleDriveStateSync | None = None
     gdrive_cfg = GDriveConfig.from_env()
     if gdrive_cfg is not None:
@@ -687,7 +726,12 @@ def dispatch(
             frozen_dir=DEFAULT_FROZEN_DIR,
             staging_dir=staging_dir,
         )
-        drive_sync.sync_down()
+        pipeline_job = SEQUENTIAL_JOBS[job][1] if job in SEQUENTIAL_JOBS else job
+        gate = evaluate_calendar_gate(JOB_TO_MODE[pipeline_job], target_date)
+        drive_sync.sync_down(
+            job=job, session_date=gate.session_date, is_trading_day=gate.is_trading_day,
+            cutoff=min(start_ist, datetime.fromisoformat(gate.cutoff_time_ist)),
+        )
         frozen_storage: ArtifactStorageBackend = GoogleDriveArtifactStorage(
             drive_client, local_cache_dir=DEFAULT_FROZEN_DIR
         )

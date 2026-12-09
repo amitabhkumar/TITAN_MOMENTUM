@@ -17,6 +17,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile
 
 from titan.features.universe import UniverseRegistry
 from titan.ingest.bse_bhavcopy import (
@@ -59,6 +60,8 @@ class StagedSessionData:
     bse_announcement_listings: dict[str, SecurityIdentifier | None] = field(default_factory=dict)
     # Exact exchange listing and signal session, including series changes and cross-listings.
     momentum_by_listing: dict[tuple[str, str, str, str, str], MomentumEvidence] = field(default_factory=dict)
+
+    price_load_errors: list[str] = field(default_factory=list)
 
     def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
         """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
@@ -238,6 +241,20 @@ def _first_match_in_dirs(dirs: list[Path], subdir: str, pattern: str) -> Path | 
     return None
 
 
+def _read_equity_prices(path: Path, parser, data: StagedSessionData):
+    try:
+        rows = parser(path.read_bytes())
+    except (OSError, UnicodeError, ValueError, KeyError, AttributeError, csv.Error, BadZipFile) as exc:
+        if data.staging_dir.parent.name not in {"ingest-eod", "ingest-morning"}:
+            raise
+        issue = f"Could not read staged equity data {path.name}: {exc}"
+        data.price_load_errors.append(issue)
+        logger.warning("%s", issue)
+        return []
+    data.loaded_sources.append(path.name)
+    return rows
+
+
 def _index_bse_announcements(data: StagedSessionData, master: Path | None) -> None:
     codes = {str(a.get("SCRIP_CD") or "").strip() for a in data.bse_announcements} - {""}
     if not codes:
@@ -340,9 +357,8 @@ def load_staged_session_data(
     bse_bhav_file = _first_match_in_dirs(eod_search_dirs, "bse_bhavcopy", "BhavCopy_BSE_CM_*.csv")
     bse_isins: set[str] = set()
     if bse_bhav_file:
-        data.bse_equity_rows = parse_bse_udiff_bhavcopy(bse_bhav_file.read_bytes())
+        data.bse_equity_rows = _read_equity_prices(bse_bhav_file, parse_bse_udiff_bhavcopy, data)
         bse_isins = {r.isin for r in data.bse_equity_rows if r.isin}
-        data.loaded_sources.append(bse_bhav_file.name)
 
     # 3. EQUITY_L -> UniverseRegistry (NSE)
     eq_l_file = ref_dir / "EQUITY_L.csv"
@@ -358,8 +374,7 @@ def load_staged_session_data(
     # 4. NSE Market Data (sec_bhavdata_full + ind_close_all)
     bhav_file = _first_match_in_dirs(eod_search_dirs, "nse_market_data", "sec_bhavdata_full_*.csv")
     if bhav_file:
-        data.nse_equity_rows = parse_equity_delivery_csv(bhav_file.read_bytes())
-        data.loaded_sources.append(bhav_file.name)
+        data.nse_equity_rows = _read_equity_prices(bhav_file, parse_equity_delivery_csv, data)
 
     idx_file = _first_match_in_dirs(eod_search_dirs, "nse_market_data", "ind_close_all_*.csv")
     if idx_file:

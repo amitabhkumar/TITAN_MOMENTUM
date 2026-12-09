@@ -217,6 +217,9 @@ class WindowPerformanceSummary(BaseModel):
     weighting_questions_count: int
     unfrozen_artifacts_count: int
     undelivered_pdfs_count: int
+    unknown_json_count: int = 0
+    unknown_pdf_count: int = 0
+    unindexed_freezes_count: int = 0
 
 
 class GovernanceFloorStatus(BaseModel):
@@ -278,6 +281,9 @@ def _aggregate_window(
     recall_reports: list[MissedMoverRecallReport],
     failures: list[FailureInvestigationRecord],
     freeze_records: list[FreezeRecord],
+    unknown_json: frozenset[str] = frozenset(),
+    unknown_pdf: frozenset[str] = frozenset(),
+    unindexed: frozenset[str] = frozenset(),
 ) -> WindowPerformanceSummary:
     pre_open_obs = [
         o for o in observations if o.outcome.cohort == CohortType.PRE_OPEN_ISSUED
@@ -355,10 +361,11 @@ def _aggregate_window(
     unfrozen_cnt = sum(
         1
         for fr in freeze_records
-        if fr.json_state != JsonFreezeState.VERIFIED or not fr.durably_frozen
+        if fr.artifact_basename not in unknown_json and
+        (fr.json_state != JsonFreezeState.VERIFIED or not fr.durably_frozen)
     )
     undelivered_cnt = sum(
-        1 for fr in freeze_records if fr.pdf_state != PdfDeliveryState.LINKED
+        1 for fr in freeze_records if fr.artifact_basename not in unknown_pdf and fr.pdf_state != PdfDeliveryState.LINKED
     )
 
     return WindowPerformanceSummary(
@@ -388,6 +395,8 @@ def _aggregate_window(
         weighting_questions_count=weighting_cnt,
         unfrozen_artifacts_count=unfrozen_cnt,
         undelivered_pdfs_count=undelivered_cnt,
+        unknown_json_count=len(unknown_json), unknown_pdf_count=len(unknown_pdf),
+        unindexed_freezes_count=len(unindexed),
     )
 
 
@@ -449,6 +458,9 @@ def generate_weekly_strategy_review(
     all_recall_reports: list[MissedMoverRecallReport],
     all_failures: list[FailureInvestigationRecord],
     all_freeze_records: list[FreezeRecord],
+    unknown_json: frozenset[str] = frozenset(),
+    unknown_pdf: frozenset[str] = frozenset(),
+    unindexed: frozenset[str] = frozenset(),
 ) -> WeeklyStrategyReviewReport:
     """
     SOP-19: Generate Saturday 08:00 IST Weekly & Cumulative Strategy Review covering
@@ -476,6 +488,9 @@ def generate_weekly_strategy_review(
         recall_reports=week_rec,
         failures=week_fail,
         freeze_records=week_frz,
+        unknown_json=frozenset(k for k in unknown_json if _in_week(k[11:21])),
+        unknown_pdf=frozenset(k for k in unknown_pdf if _in_week(k[11:21])),
+        unindexed=frozenset(k for k in unindexed if _in_week(k[11:21])),
     )
     cum_sum = _aggregate_window(
         window_label="Cumulative",
@@ -485,6 +500,7 @@ def generate_weekly_strategy_review(
         recall_reports=all_recall_reports,
         failures=all_failures,
         freeze_records=all_freeze_records,
+        unknown_json=unknown_json, unknown_pdf=unknown_pdf, unindexed=unindexed,
     )
     gov = evaluate_governance_floors(cum_sum)
 
@@ -548,6 +564,8 @@ def generate_weekly_strategy_review(
             answer_summary=(
                 f"Cumulative unfrozen JSON artifacts={cum_sum.unfrozen_artifacts_count}; "
                 f"undelivered/unlinked PDFs={cum_sum.undelivered_pdfs_count}."
+                + (f" Unverified historical states: JSON={len(unknown_json)}, PDF={len(unknown_pdf)}, "
+                   f"unindexed reports={len(unindexed)}." if unknown_json or unknown_pdf or unindexed else "")
             ),
         ),
         WeeklyQuestionAnswer(
