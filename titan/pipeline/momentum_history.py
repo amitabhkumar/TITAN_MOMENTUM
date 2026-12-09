@@ -23,6 +23,7 @@ from titan.ingest.nse_market_data import parse_equity_delivery_csv
 from titan.ingest.reference_data import populate_universe_from_equity_l
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.sop_v3_models import SecurityIdentifier
+from titan.storage.nse_historical_identity import identity_master, udiff_name
 
 
 @dataclass
@@ -152,15 +153,24 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
     nse_isins = set(nse_isins)
     bse_unknown = 0
     if exchange == "NSE":
-        master = _source(folder / "reference_data" / "EQUITY_L.csv", cutoff, root, result, "equity_l")
+        path = folder / "nse_market_data" / f"sec_bhavdata_full_{day:%d%m%Y}.csv"
+        prices = _source(path, cutoff, root, result, "nse")
+        proof = path.parent / udiff_name(day)
+        if proof.is_file() and not (folder / "reference_data" / "EQUITY_L.csv").is_file():
+            manifest = _json(path.parent / "manifest.json")
+            receipt = manifest["historical_identity"]
+            master = identity_master(day, proof.read_bytes(), prices, receipt, datetime.fromisoformat(manifest["finished_at"]))
+            result.hashes["historical_identity"] = receipt["sha256"]
+            result.sources.append(f"{proof.name} sha256={receipt['sha256']}")
+        else:
+            master = _source(folder / "reference_data" / "EQUITY_L.csv", cutoff, root, result, "equity_l")
         registry = populate_universe_from_equity_l(master)
         symbols = defaultdict(list)
         for isin, listings in registry._by_isin.items():
             nse_isins.add(isin)
             for rec in listings:
                 symbols[rec.security.ticker, rec.security.series].append(rec.security)
-        path = folder / "nse_market_data" / f"sec_bhavdata_full_{day:%d%m%Y}.csv"
-        data = parse_equity_delivery_csv(_source(path, cutoff, root, result, "nse"))
+        data = parse_equity_delivery_csv(prices)
     else:
         path = folder / "bse_bhavcopy" / f"BhavCopy_BSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv"
         raw = csv_bytes(_source(path, cutoff, root, result, "bse"))

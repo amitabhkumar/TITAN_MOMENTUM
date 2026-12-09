@@ -600,13 +600,8 @@ def announcement_ui_response(
         write_blob(dest, label + "_after_dom.json", json.dumps(snapshot_page(page), ensure_ascii=False).encode())
 
 
-def announcement_pages(
-    page: Any, target: str, dest: Path, responses: list[dict[str, Any]], result: dict[str, Any]
-) -> None:
-    start = result.get("requested_from_date", target)
+def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any]) -> list[dict[str, Any]]:
     result["requests"] = []
-    result["retry_policy"] = "NONE; genuine UI Submit/Next clicks only; no synthetic pagination requests"
-    result["pagination_control"] = "Observed current BSE UI #idnext Next; advances each page including 6/11/16/21"
 
     def fetch(n: int, label: str) -> dict[str, Any]:
         backward = label.startswith("ann_recheck")
@@ -620,7 +615,7 @@ def announcement_pages(
             else "first_announcements_response"
         )
         with timed(result, stage, page=n, label=label):
-            return announcement_ui_response(page, target, start, dest, result, n, label, backward=backward)
+            return announcement_ui_response(page, target, target, dest, result, n, f"{target}_{label}", backward=backward)
 
     obj = fetch(1, "ann_page_001")
     expected = result["expected_rows"]
@@ -636,7 +631,7 @@ def announcement_pages(
             duplicate_records=0,
             exports=[],
         )
-        return
+        return []
     rows = require_rows(obj["Table"], ["NEWSID", "SCRIP_CD", "NEWS_DT"])
     pages = (expected + len(rows) - 1) // len(rows)
     unique: dict[str, dict[str, Any]] = {}
@@ -655,7 +650,7 @@ def announcement_pages(
             else:
                 unique[ident] = row
         result.update(captured_unique_rows=len(unique), duplicate_records=duplicate_count)
-        write_blob(dest, "announcements_partial_checkpoint.json", json.dumps(list(unique.values()), ensure_ascii=False).encode())
+        write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(list(unique.values()), ensure_ascii=False).encode())
 
     add(rows)
     for n in range(2, pages + 1):
@@ -668,24 +663,60 @@ def announcement_pages(
         check = fetch(1, "ann_page_001_recheck")
     stable = [x["NEWSID"] for x in check["Table"]] == [x["NEWSID"] for x in rows]
     allrows = list(unique.values())
-    dates_ok = all(start <= str(x["NEWS_DT"])[:10] <= target for x in allrows)
+    dates_ok = all(str(x["NEWS_DT"])[:10] == target for x in allrows)
     result.update(pagination_stable=stable, unique_ids=True, record_dates_match=dates_ok)
     if len(allrows) != expected:
         raise ValueError("Unique announcement count mismatch: %s != %s" % (len(allrows), expected))
     if not stable or not dates_ok:
         raise ValueError("Announcement stability/date verification failed")
+    result["status"] = "VALIDATED_DATED_RECORDS"
+    return allrows
+
+
+def announcement_pages(
+    page: Any, target: str, dest: Path, responses: list[dict[str, Any]], result: dict[str, Any]
+) -> None:
+    # BSE requires a category/security for multi-day submissions. An unfiltered
+    # single-day submission includes all categories, including on holidays.
+    first = date.fromisoformat(result.get("requested_from_date", target))
+    last = date.fromisoformat(target)
+    if first > last:
+        raise ValueError("Inverted BSE announcements window")
+    result.update(exports=[], daily_reconciliation=[], retry_policy="One UI collection per calendar day")
+    allrows = []
+    seen = set()
+    for offset in range((last - first).days + 1):
+        day = first + timedelta(days=offset)
+        daily = {"date": day.isoformat()}
+        result["daily_reconciliation"].append(daily)
+        for control in ("from", "to"):
+            field = page.locator(f"#corporates-ann-{control}-date")
+            field.fill(day.strftime("%d/%m/%Y"))
+            field.press("Tab")
+        rows = announcement_day(page, day.isoformat(), dest, daily)
+        for row in rows:
+            news_id = str(row["NEWSID"])
+            if news_id in seen:
+                raise ValueError(f"NEWSID repeated across BSE dates: {news_id}")
+            seen.add(news_id)
+        allrows.extend(rows)
+    days = result["daily_reconciliation"]
+    result["requests"] = [request for day in days for request in day["requests"]]
     result["exports"] = [
         export_rows(
             dest,
             "announcements",
             allrows,
             ["NEWSID", "SCRIP_CD", "NEWS_DT"],
-            result["requests"][0]["url"],
-            "All category announcements for inclusive date window; attachments not assessed",
+            days[0]["requests"][0]["url"],
+            "All categories, with separate verified daily responses for the inclusive window",
         )
-    ]
+    ] if allrows else []
     result.update(
         status="VALIDATED_DATED_RECORDS",
+        expected_rows=sum(d["expected_rows"] for d in days),
+        captured_unique_rows=len(seen), duplicate_records=sum(d["duplicate_records"] for d in days),
+        pagination_stable=True, record_dates_match=True, unique_ids=True,
         coverage="All unique rows reconciled to stable official ROWCNT; publication times retained; material attachments remain research work",
     )
 
@@ -774,6 +805,38 @@ def inspect_download(body: bytes, name: str) -> dict[str, Any]:
     if name.lower().endswith((".xls", ".xlsx")):
         return {"format": "spreadsheet", "semantic_validation": "PENDING"}
     raise ValueError("Unsupported or invalid file format")
+
+
+def download_asm_lists(page: Any, dest: Path, target: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    files, errors = [], []
+    for term in ("Short", "Long"):
+        name = f"List_of_{term}_Term_ASM_Securities_{date.fromisoformat(target):%d%m%Y}.CSV"
+        url = f"{ROOT}/downloads1/{name}"
+        try:
+            link = page.get_by_role("link", name=f"List of {term} Term ASM Securities", exact=True)
+            if not link.is_visible():
+                page.get_by_role("button", name=f"{term} Term ASM Framework", exact=True).click()
+            link.wait_for(state="visible")
+            if urljoin(page.url, link.get_attribute("href") or "") != url:
+                raise ValueError("Published ASM link does not match the requested list and session")
+            with page.expect_download(timeout=30000) as event:
+                link.click()
+            download = event.value
+            if download.url != url or download.failure():
+                raise ValueError("BSE ASM browser download failed or returned an unexpected source")
+            path = download.path()
+            if path is None or path.stat().st_size > MAX_BYTES:
+                raise ValueError("Missing or oversized ASM file")
+            body = path.read_bytes()
+            check = inspect_download(body, name)
+            meta = write_blob(dest, name, body)
+            if fingerprint((dest / name).read_bytes())["sha256"] != meta["sha256"]:
+                raise ValueError("ASM readback hash mismatch")
+            files.append(dict(source_url=url, retrieved_at=now(), method="browser_download", validation=check, **meta))
+        except Exception as exc:
+            errors.append({"url": url, "error": str(exc).splitlines()[0]})
+            break
+    return files, errors
 
 
 def download_files(context: Any, dest: Path, urls: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -887,11 +950,6 @@ def adapt(
 ) -> None:
     result["exports"] = []
     if key == "announcements":
-        for control, day in (("from", result.get("requested_from_date", target)), ("to", target)):
-            field = page.locator(f"#corporates-ann-{control}-date")
-            field.fill(date.fromisoformat(day).strftime("%d/%m/%Y"))
-            field.press("Tab")
-        result["date_controls_filled"] = ["corporates-ann-from-date", "corporates-ann-to-date"]
         announcement_pages(page, target, dest, responses, result)
         return
     if key == "pledges":
@@ -1107,18 +1165,22 @@ def adapt(
             coverage="Both high and low arrays, all returned groups; may include non-ordinary instruments",
         )
     elif key in ["asm", "gsm", "var_margin", "regulatory_files", "delivery"]:
-        objects = [
-            safe_json_bytes((dest / r["file"]).read_bytes())
-            for r in relevant
-            if r.get("file", "").endswith(".json")
-        ]
-        urls = file_candidates(snap, objects, key)
-        if key == "delivery":
-            urls = [u for u in urls if urlparse(u).hostname == "www.bseindia.com"]
-        if key in ["asm", "gsm"]:
-            urls = [u for u in urls if "/downloads1/" in u.lower() and "list_of_" in u.lower() and u.lower().endswith(".csv")]
+        if key == "asm":
+            files, errors = download_asm_lists(page, dest, target)
+            urls = [item["source_url"] for item in files] + [item["url"] for item in errors]
+        else:
+            objects = [
+                safe_json_bytes((dest / r["file"]).read_bytes())
+                for r in relevant
+                if r.get("file", "").endswith(".json")
+            ]
+            urls = file_candidates(snap, objects, key)
+            if key == "delivery":
+                urls = [u for u in urls if urlparse(u).hostname == "www.bseindia.com"]
+            if key == "gsm":
+                urls = [u for u in urls if "/downloads1/" in u.lower() and "list_of_" in u.lower() and u.lower().endswith(".csv")]
+            files, errors = download_files(context, dest, urls)
         result["download_candidates"] = urls
-        files, errors = download_files(context, dest, urls)
         result.update(downloads=files, download_errors=errors)
         result.update(
             status="DOWNLOADED_UNVALIDATED" if files else "NO_DOWNLOAD_FOUND",

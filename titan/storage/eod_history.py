@@ -18,12 +18,13 @@ from pathlib import Path
 from titan.common.calendar_gate import IST, _load_calendar_year_metadata, load_exchange_calendar
 from titan.ingest.bse_bhavcopy import validate as validate_bse
 from titan.ingest.nse_market_data import market_attempt_name, validate as validate_nse
+from titan.storage.nse_historical_identity import identity_master, udiff_name
 
 logger = logging.getLogger(__name__)
 EOD_WINDOW_SESSIONS = 60
 MAX_MEMBER = 50_000_000  # Same ceiling as the BSE source collector.
 MAX_BUNDLE = 80_000_000
-_NAME = re.compile(r"eod-v1_(\d{4}-\d{2}-\d{2})_(NSE|BSE)_(\d{8}T\d{12}Z)_([a-f0-9]{64})\.zip")
+_NAME = re.compile(r"eod-v([12])_(\d{4}-\d{2}-\d{2})_(NSE|BSE)_(\d{8}T\d{12}Z)_([a-f0-9]{64})\.zip")
 
 
 @dataclass(frozen=True)
@@ -38,7 +39,9 @@ def parse_bundle_name(name: str) -> BundleKey | None:
     match = _NAME.fullmatch(name)
     if not match:
         return None
-    session, exchange, stamp, digest = match.groups()
+    version, session, exchange, stamp, digest = match.groups()
+    if version == "2" and exchange != "NSE":
+        return None
     try:
         at = datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
         return BundleKey(date.fromisoformat(session), exchange, at, digest)
@@ -129,6 +132,11 @@ def _verified_time(day: date, exchange: str, members: dict[str, bytes]) -> datet
     price_info = validate_nse(prices, "equity_delivery", day)
     if any(k in matches[0] and matches[0][k] != price_info[k] for k in ("rows", "bytes", "source_date")):
         raise ValueError("Conflicting NSE equity-delivery receipt")
+    identity_path = "nse_market_data/" + udiff_name(day)
+    if identity_path in members:
+        receipt = price_manifest["historical_identity"]
+        identity_master(day, members[identity_path], prices, receipt, price_time)
+        return price_time
     master_name, ref_name, ingest_name = required[2:]
     reference = _receipt(members[ref_name])
     ingest = _receipt(members[ingest_name])
@@ -183,6 +191,10 @@ def verified_eod_members(directory: Path, exchange: str) -> tuple[datetime, dict
     """Verify the dated prices and required identity receipts, including preserved acquisitions."""
     day = date.fromisoformat(directory.name)
     required = bundle_paths(day, exchange)
+    identity_path = "nse_market_data/" + udiff_name(day)
+    if (exchange == "NSE" and not (directory / required[2]).is_file()
+            and (directory / identity_path).is_file()):
+        required = (*required[:2], identity_path)
     members = {p: _read_member(directory / p) for p in required}
     if exchange == "NSE":
         market = directory / "nse_market_data"
@@ -203,7 +215,8 @@ def build_eod_bundle(directory: Path, exchange: str) -> tuple[str, bytes] | None
     try:
         available, members = verified_eod_members(directory, exchange)
         ca = _ca_path(day)
-        if exchange == "NSE" and (directory / ca).is_file():
+        recovered = "nse_market_data/" + udiff_name(day) in members
+        if exchange == "NSE" and not recovered and (directory / ca).is_file():
             try:
                 optional = _read_member(directory / ca)
                 _check_ca(_receipt(members["reference_data/fetch_reference_data_summary.json"]), ca, optional)
@@ -222,7 +235,8 @@ def build_eod_bundle(directory: Path, exchange: str) -> tuple[str, bytes] | None
         if len(raw) > MAX_BUNDLE:
             raise ValueError("Oversized compressed EOD bundle")
         digest = hashlib.sha256(raw).hexdigest()
-        return f"eod-v1_{day}_{exchange}_{available:%Y%m%dT%H%M%S%fZ}_{digest}.zip", raw
+        version = 2 if recovered else 1
+        return f"eod-v{version}_{day}_{exchange}_{available:%Y%m%dT%H%M%S%fZ}_{digest}.zip", raw
     except (OSError, LookupError, TypeError, ValueError, csv.Error, zipfile.BadZipFile) as exc:
         logger.warning("EOD archive gap for %s %s: %s", day, exchange, exc)
         return None
@@ -237,6 +251,9 @@ def restore_eod_bundle(name: str, raw: bytes, directory: Path) -> None:
         raise ValueError("Invalid archive identity, size, destination date or digest")
     required = set(bundle_paths(key.session, key.exchange))
     allowed = required | ({_ca_path(key.session)} if key.exchange == "NSE" else set())
+    if name.startswith("eod-v2_"):
+        required = set(bundle_paths(key.session, "NSE")[:2]) | {"nse_market_data/" + udiff_name(key.session)}
+        allowed = required
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             infos = archive.infolist()
