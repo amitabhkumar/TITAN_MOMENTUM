@@ -8,6 +8,8 @@ from datetime import date, datetime, time, timedelta
 
 import pytest
 
+from tests.pdf_storage import DriveLinkPdfStorage
+
 from titan import cli
 from titan.common.calendar_gate import previous_trading_day
 from titan.ingest import nse_market_data
@@ -89,6 +91,7 @@ def seed_session(staging, day, *, morning=False):
 @pytest.fixture
 def local_cli(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "LocalPdfStorage", DriveLinkPdfStorage)
     monkeypatch.delenv("GDRIVE_ROOT_FOLDER_ID", raising=False)
     staging = tmp_path / "staging"
 

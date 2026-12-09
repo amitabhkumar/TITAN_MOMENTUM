@@ -10,7 +10,7 @@ from titan.ledger.watermarks import WatermarkLedger
 from titan.outcomes.failures import FailureLedger
 from titan.outcomes.reconcile import OutcomeLedger
 from titan.pipeline.weekly import WeeklyReviewLedger
-from titan.render.pdf_delivery import LocalPdfStorage
+from tests.pdf_storage import DriveLinkPdfStorage
 
 
 def _seed_staged_eod(staging_root: Path, session_date: str) -> None:
@@ -42,7 +42,7 @@ def test_pipeline_postmarket_and_manual_audit_use_staged_eod_files(tmp_path: Pat
 
     wl = WatermarkLedger(tmp_path / "watermarks.jsonl")
     frozen = LocalFilesystemStorage(tmp_path / "frozen")
-    pdfs = LocalPdfStorage(tmp_path / "pdf")
+    pdfs = DriveLinkPdfStorage(tmp_path / "pdf")
     outcomes = OutcomeLedger(tmp_path / "outcomes.jsonl")
     failures = FailureLedger(tmp_path / "failures.jsonl")
     weekly = WeeklyReviewLedger(tmp_path / "weekly.jsonl")

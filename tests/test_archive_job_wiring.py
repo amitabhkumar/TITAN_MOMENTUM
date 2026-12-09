@@ -3,6 +3,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.pdf_storage import DriveLinkPdfStorage
+
 from titan import cli
 
 
@@ -59,7 +61,8 @@ def test_cli_sync_uses_job_and_bounded_ist_cutoff(dispatch_with_drive, job, day,
         ingest.assert_not_called()
 
 
-def test_bounded_weekly_distinguishes_unknown_delivery_and_confirmed_carry_forward(tmp_path, monkeypatch):
+@pytest.mark.parametrize("delivery_mode", ["shared", "local", "failed"])
+def test_bounded_weekly_distinguishes_unknown_delivery_and_confirmed_carry_forward(tmp_path, monkeypatch, delivery_mode):
     import json
     from titan.storage.frozen_history import FrozenHistory
 
@@ -72,7 +75,9 @@ def test_bounded_weekly_distinguishes_unknown_delivery_and_confirmed_carry_forwa
     missing = cli.FreezeRecord(artifact_basename=unknown, json_state="Unverified", durably_frozen=False)
     delivered = cli.FreezeRecord(artifact_basename=linked, json_state="Verified", durably_frozen=True,
                                  pdf_state="Linked", pdf_link="https://drive.google.com/linked")
-    waiting = cli.FreezeRecord(artifact_basename=saved, json_state="Verified", durably_frozen=True, pdf_state="Saved")
+    saved_url = "https://drive.google.com/file/d/original-id/view"
+    waiting = cli.FreezeRecord(artifact_basename=saved, json_state="Verified", durably_frozen=True, pdf_state="Saved",
+                               pdf_file_id="original-id", pdf_link=saved_url, json_sha256="a" * 64)
     index = FrozenHistory(target_date="2026-12-05", freeze_records=[missing, delivered, waiting],
                           unindexed=[legacy], unknown_json=[unknown, legacy], unknown_pdf=[unknown, legacy])
     (frozen.base_dir / ".frozen_history.json").write_text(index.model_dump_json())
@@ -80,23 +85,43 @@ def test_bounded_weekly_distinguishes_unknown_delivery_and_confirmed_carry_forwa
     monkeypatch.setattr(cli, "deliver_and_verify_pdf", delivery)
     monkeypatch.setattr(cli, "save_final_frozen_summary", lambda *args: True)
     weekly = cli.WeeklyReviewLedger(tmp_path / "weekly.jsonl")
-    assert cli._run_formal_pipeline_job(
-        "pipeline-weekly", index.target_date, frozen_storage=frozen, pdf_storage=cli.LocalPdfStorage(tmp_path / "pdf"),
+    pdfs = cli.LocalPdfStorage(tmp_path / "pdf") if delivery_mode == "local" else DriveLinkPdfStorage(tmp_path / "pdf")
+    if delivery_mode == "failed":
+        from titan.render import pdf_delivery
+        monkeypatch.setattr(pdf_delivery, "render_titan_report_pdf_bytes", MagicMock(side_effect=ValueError("fixture render failed")))
+    rc = cli._run_formal_pipeline_job(
+        "pipeline-weekly", index.target_date, frozen_storage=frozen, pdf_storage=pdfs,
         watermark_ledger=cli.WatermarkLedger(tmp_path / "watermarks.jsonl"), weekly_ledger=weekly,
         outcome_ledger=cli.OutcomeLedger(tmp_path / "outcomes.jsonl"), failure_ledger=cli.FailureLedger(tmp_path / "failures.jsonl"),
         staging_dir=tmp_path / "staging",
-    ) == 0
-    assert delivery.call_args.kwargs["carry_forward_ids"] == [saved]
+    )
+    assert rc == (0 if delivery_mode == "shared" else 1)
+    assert delivery.call_args.kwargs["carry_forward_ids"] == [linked, saved]
     review = json.loads((tmp_path / "weekly.jsonl").read_text())
     for scope in ("weekly_summary", "cumulative_summary"):
         assert review[scope]["unfrozen_artifacts_count"] == 0
         assert review[scope]["undelivered_pdfs_count"] == 1
         assert review[scope]["unindexed_freezes_count"] == 1
-        assert review[scope]["unknown_json_count"] == review[scope]["unknown_pdf_count"] == 2
+        assert review[scope]["unknown_json_count"] == 2 and review[scope]["unknown_pdf_count"] == 3
     digest = json.loads((tmp_path / "processed/sop_v3_latest_session_digest.json").read_text())
     assert digest["run_metadata"]["completeness"] == "PRELIMINARY"
-    assert digest["frozen_history_coverage"]["unknown_pdf"] == [unknown, legacy]
+    assert digest["frozen_history_coverage"]["unknown_pdf"] == [unknown, legacy, linked]
+    assert digest["frozen_history_coverage"]["unverified_link_claims"] == [linked]
     assert "eod_history_restore" not in digest
+    handoff = digest["pdf_delivery"]
+    assert handoff["durably_frozen"] and handoff["json_state"] == "Verified"
+    claimed, prior = handoff["carry_forward"]
+    assert claimed["pdf_state"] == "Pending" and not claimed["pdf_link"]
+    assert "PDF DELIVERY UNCONFIRMED" in handoff["candidate_response_footer"]
+    assert prior["artifact_basename"] == prior["carry_forward_record_id"] == saved
+    assert prior["ready_for_response"] and prior["reason"] and prior["pdf_file_id"] == "original-id"
+    assert prior["pdf_link"] == saved_url and f"[{saved}.pdf]({saved_url})" in handoff["candidate_response_footer"]
+    assert handoff["pdf_state"] == ("Failed" if delivery_mode == "failed" else "Saved")
+    if delivery_mode == "shared":
+        assert handoff["ready_for_response"] and handoff["pdf_link"] in handoff["candidate_response_footer"]
+    else:
+        assert not handoff["pdf_link"] and not handoff["ready_for_response"]
+        assert f'PDF NOT DELIVERED. {handoff["reason"]}' in handoff["candidate_response_footer"]
 
 
 def test_incomplete_target_cohort_withholds_recall_and_labels_archive_restore(tmp_path, monkeypatch):
@@ -117,7 +142,7 @@ def test_incomplete_target_cohort_withholds_recall_and_labels_archive_restore(tm
     (tmp_path / "eod_history/.restore.json").write_text(json.dumps(meta))
     monkeypatch.setattr(cli, "save_final_frozen_summary", lambda *args: True)
     assert cli._run_formal_pipeline_job(
-        "pipeline-evening", day, frozen_storage=frozen, pdf_storage=cli.LocalPdfStorage(tmp_path / "pdf"),
+        "pipeline-evening", day, frozen_storage=frozen, pdf_storage=DriveLinkPdfStorage(tmp_path / "pdf"),
         watermark_ledger=cli.WatermarkLedger(tmp_path / "watermarks.jsonl"), weekly_ledger=cli.WeeklyReviewLedger(tmp_path / "weekly.jsonl"),
         outcome_ledger=cli.OutcomeLedger(tmp_path / "outcomes.jsonl"), failure_ledger=cli.FailureLedger(tmp_path / "failures.jsonl"),
         staging_dir=staging,

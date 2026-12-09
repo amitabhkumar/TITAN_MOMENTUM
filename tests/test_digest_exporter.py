@@ -16,7 +16,7 @@ from titan.pipeline.digest_exporter import (
     export_sop_v3_processed_artifacts,
 )
 from titan.pipeline.weekly import WeeklyReviewLedger
-from titan.render.pdf_delivery import LocalPdfStorage
+from tests.pdf_storage import DriveLinkPdfStorage
 from titan.schemas.sop_v3_models import TitanRunReport
 
 
@@ -153,7 +153,7 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
         "2026-12-07",
         watermark_ledger=WatermarkLedger(ledger_dir / "watermarks.jsonl"),
         frozen_storage=LocalFilesystemStorage(frozen_dir),
-        pdf_storage=LocalPdfStorage(pdf_dir),
+        pdf_storage=DriveLinkPdfStorage(pdf_dir),
         outcome_ledger=OutcomeLedger(ledger_dir / "outcomes.jsonl"),
         failure_ledger=FailureLedger(ledger_dir / "failures.jsonl"),
         weekly_ledger=WeeklyReviewLedger(ledger_dir / "weekly.jsonl"),
@@ -273,7 +273,7 @@ def test_evening_pipeline_runs_sop17_recall_and_populates_market_movers(tmp_path
         "2026-12-04",
         watermark_ledger=WatermarkLedger(tmp_path / "watermarks.jsonl"),
         frozen_storage=LocalFilesystemStorage(tmp_path / "frozen"),
-        pdf_storage=LocalPdfStorage(tmp_path / "pdf"),
+        pdf_storage=DriveLinkPdfStorage(tmp_path / "pdf"),
         outcome_ledger=OutcomeLedger(tmp_path / "outcomes.jsonl"),
         failure_ledger=FailureLedger(tmp_path / "failures.jsonl"),
         weekly_ledger=WeeklyReviewLedger(tmp_path / "weekly.jsonl"),

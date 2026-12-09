@@ -4,6 +4,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.pdf_storage import DriveLinkPdfStorage
+
 from titan import cli
 from titan.pipeline.filing_reviews import REVIEW_FILENAME, eligible_review, load_bse_filing_reviews
 from titan.storage.gdrive import GoogleDriveStateSync
@@ -110,7 +112,7 @@ def test_formal_morning_freezes_only_cutoff_eligible_original_review(tmp_path, m
         "pipeline-morning", "2026-12-08", staging_dir=staging,
         watermark_ledger=cli.WatermarkLedger(tmp_path / "watermarks.jsonl"),
         frozen_storage=cli.LocalFilesystemStorage(tmp_path / "frozen"),
-        pdf_storage=cli.LocalPdfStorage(tmp_path / "pdf"),
+        pdf_storage=DriveLinkPdfStorage(tmp_path / "pdf"),
         outcome_ledger=cli.OutcomeLedger(tmp_path / "outcomes.jsonl"),
         failure_ledger=cli.FailureLedger(tmp_path / "failures.jsonl"),
         weekly_ledger=cli.WeeklyReviewLedger(tmp_path / "weekly.jsonl"),

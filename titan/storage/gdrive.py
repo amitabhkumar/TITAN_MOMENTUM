@@ -191,7 +191,9 @@ class GoogleDriveClient:
             fields="id, trashed",
         ).execute()
 
-    def find_file(self, folder_id: str, filename: str) -> dict[str, Any] | None:
+    def find_file(
+        self, folder_id: str, filename: str, *, require_unique: bool = False
+    ) -> dict[str, Any] | None:
         q = (
             f"name = '{self._escape_query(filename)}' "
             f"and '{self._escape_query(folder_id)}' in parents "
@@ -199,10 +201,12 @@ class GoogleDriveClient:
         )
         res = (
             self.service.files()
-            .list(q=q, fields="files(id, name, webViewLink, modifiedTime, md5Checksum, version)", pageSize=5)
+            .list(q=q, fields="nextPageToken, files(id, name, webViewLink, modifiedTime, md5Checksum, version)", pageSize=5)
             .execute()
         )
         files = res.get("files", [])
+        if require_unique and (len(files) > 1 or res.get("nextPageToken")):
+            raise ValueError(f"Cannot verify a unique Drive file named {filename}")
         return files[0] if files else None
 
     @staticmethod
@@ -220,7 +224,6 @@ class GoogleDriveClient:
         mimetype: str = "application/octet-stream",
         description: str | None = None,
     ) -> tuple[str, str]:
-        media = self._make_media_upload(data, mimetype)
         existing = self.find_file(folder_id, filename)
         metadata = {"description": description} if description is not None else {}
         if existing:
@@ -229,7 +232,7 @@ class GoogleDriveClient:
                 .update(
                     fileId=existing["id"],
                     **({"body": metadata} if metadata else {}),
-                    media_body=media,
+                    media_body=self._make_media_upload(data, mimetype),
                     fields="id, webViewLink",
                 )
                 .execute()
@@ -238,17 +241,24 @@ class GoogleDriveClient:
             link = str(updated.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view")
             return file_id, link
 
+        file_id, link = self.create_bytes(folder_id, filename, data, mimetype=mimetype, description=description)
+        return file_id, link or f"https://drive.google.com/file/d/{file_id}/view"
+
+    def create_bytes(
+        self, folder_id: str, filename: str, data: bytes, *, mimetype: str, description: str | None = None,
+    ) -> tuple[str, str]:
+        metadata = {"description": description} if description is not None else {}
         created = (
             self.service.files()
             .create(
                 body={"name": filename, "parents": [folder_id], **metadata},
-                media_body=media,
+                media_body=self._make_media_upload(data, mimetype),
                 fields="id, webViewLink",
             )
             .execute()
         )
         file_id = str(created["id"])
-        link = str(created.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view")
+        link = str(created.get("webViewLink") or "")
         return file_id, link
 
     def download_bytes(self, file_id: str) -> bytes:
@@ -296,17 +306,23 @@ class GoogleDrivePdfStorage:
         self.folder_id = client.ensure_folder("pdf")
 
     def write_pdf_bytes(self, filename: str, data: bytes) -> tuple[str, str]:
-        file_id, link = self.client.upsert_bytes(
-            self.folder_id,
-            filename,
-            data,
-            mimetype="application/pdf",
-        )
+        existing = self.find_pdf(filename)
+        if existing is not None:
+            from titan.render.pdf_delivery import ExistingPdf
+
+            return ExistingPdf(*existing)
+        file_id, link = self.client.create_bytes(self.folder_id, filename, data, mimetype="application/pdf")
         (self.base_dir / filename).write_bytes(data)
         return file_id, link
 
     def read_pdf_bytes(self, file_id: str) -> bytes:
         return self.client.download_bytes(file_id)
+
+    def find_pdf(self, filename: str) -> tuple[str, str] | None:
+        item = self.client.find_file(self.folder_id, filename, require_unique=True)
+        if not item:
+            return None
+        return str(item["id"]), str(item.get("webViewLink") or "")
 
 
 class GoogleDriveStateSync:
@@ -519,8 +535,14 @@ class GoogleDriveStateSync:
                 (self.ledger_dir / name).write_bytes(raw)
                 ledgers_pulled += 1
 
+        formal_modes = ("morning", "postmarket", "evening", "weekly")
+        mode = (job or "").split("-", 1)[-1]
+        recovery_slot = None
+        if job and job.startswith(("run-", "pipeline-")) and mode in formal_modes:
+            recovery_slot = target.toordinal() + formal_modes.index(mode)
         frozen_pulled = sync_frozen_history(
             self.client, frozen_folder_id=frozen_folder_id, frozen_dir=self.frozen_dir, as_of_date=target,
+            pdf_recovery_slot=recovery_slot,
         )
 
         processed_dir = self.staging_dir.parent / "processed"

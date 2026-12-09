@@ -663,27 +663,17 @@ def test_ref_c_08_freeze_readback_and_mandatory_pdf_delivery(tmp_path: Path) -> 
     assert freeze_res.durably_frozen is True
     assert freeze_res.json_state == JsonFreezeState.VERIFIED
 
-    # Mandatory PDF generated even on non-trading holiday with 0 selections
-    linked_rep, pdf_res = deliver_and_verify_pdf(
+    # A holiday report also requires a PDF. A local file cannot deliver it to chat.
+    saved_rep, result = deliver_and_verify_pdf(
         frozen_rep, storage=LocalPdfStorage(tmp_path / "pdf")
     )
-    assert pdf_res.pdf_state == PdfDeliveryState.LINKED
-    assert linked_rep.freeze_record.pdf_link.startswith("file://")
-
-    # Failed PDF delivery sets PDF NOT DELIVERED and carries record ID into next run
-    class BrokenLinkPdfStore(LocalPdfStorage):
-        def write_pdf_bytes(self, filename: str, data: bytes) -> tuple[str, str]:
-            fid, _ = super().write_pdf_bytes(filename, data)
-            return fid, ""
-
-    failed_rep, fail_res = deliver_and_verify_pdf(
-        frozen_rep, storage=BrokenLinkPdfStore(tmp_path / "pdf_fail")
-    )
-    assert fail_res.pdf_state == PdfDeliveryState.FAILED
-    assert "PDF NOT DELIVERED" in fail_res.status_banner
-    assert extract_carry_forward_deliveries([failed_rep]) == [
-        "TITAN_V3.0_2026-12-06_EVENING_DISCOVERY_HOL01"
-    ]
+    assert result.pdf_state == PdfDeliveryState.SAVED
+    assert Path(result.pdf_file_id).is_file()
+    assert result.pdf_link == ""
+    assert "PDF NOT DELIVERED" in result.final_response_footer
+    assert saved_rep.freeze_record.json_state == JsonFreezeState.VERIFIED
+    assert saved_rep.freeze_record.durably_frozen
+    assert extract_carry_forward_deliveries([saved_rep]) == [rep.freeze_record.artifact_basename]
 
 
 # ==============================================================================

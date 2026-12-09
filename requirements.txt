@@ -10,4 +10,5 @@ google-auth==2.36.0
 google-auth-oauthlib==1.2.1
 reportlab==4.2.5
 pypdf==5.1.0
+markdown-it-py[linkify]==3.0.0
 pytest==8.3.3

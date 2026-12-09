@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.pdf_storage import DriveLinkPdfStorage
+
 import titan.cli as cli_mod
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.pipeline.weekly import PreCutoffBaselineCandidate, build_same_cutoff_rvol20_baseline
@@ -56,7 +58,7 @@ def test_evening_pipeline_writes_next_session_baseline_only_with_measured_rvol(
         "2026-12-07",
         watermark_ledger=cli_mod.WatermarkLedger(tmp_path / "ledger" / "watermarks.jsonl"),
         frozen_storage=cli_mod.LocalFilesystemStorage(tmp_path / "frozen"),
-        pdf_storage=cli_mod.LocalPdfStorage(tmp_path / "pdf"),
+        pdf_storage=DriveLinkPdfStorage(tmp_path / "pdf"),
         outcome_ledger=cli_mod.OutcomeLedger(tmp_path / "ledger" / "outcomes.jsonl"),
         failure_ledger=cli_mod.FailureLedger(tmp_path / "ledger" / "failures.jsonl"),
         weekly_ledger=cli_mod.WeeklyReviewLedger(tmp_path / "ledger" / "weekly_reviews.jsonl"),

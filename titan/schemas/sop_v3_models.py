@@ -397,8 +397,10 @@ class FreezeRecord(BaseModel):
     verified_at_ist: str = ""
     pdf_state: PdfDeliveryState = PdfDeliveryState.PENDING
     pdf_file_id: str = ""
+    pdf_md5: str = ""
     pdf_link: str = ""
     pdf_failure_reason: str = ""
+    pdf_recovered_at_ist: str = ""
     carry_forward_record_id: str = ""
 
     @model_validator(mode="after")

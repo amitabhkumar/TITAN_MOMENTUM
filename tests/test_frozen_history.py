@@ -83,7 +83,9 @@ def test_final_record_bound_to_source_revision_and_stale_parent_cache(tmp_path):
     raw = (tmp_path / name).read_bytes()
     final = report.model_copy(update={"freeze_record": report.freeze_record.model_copy(update={
         "json_state": JsonFreezeState.VERIFIED, "durably_frozen": True, "json_file_id": "frozen/" + name,
-        "json_sha256": hashlib.sha256(raw).hexdigest(), "pdf_state": PdfDeliveryState.LINKED,
+        # The renderer can demonstrate Saved. A posted-response receipt alone advances it to Linked.
+        "json_sha256": hashlib.sha256(raw).hexdigest(), "pdf_state": PdfDeliveryState.SAVED,
+        "carry_forward_record_id": report.freeze_record.artifact_basename,
         "pdf_link": "https://example.test/pdf",
     })})
     assert save_final_frozen_summary(drive, tmp_path, final)

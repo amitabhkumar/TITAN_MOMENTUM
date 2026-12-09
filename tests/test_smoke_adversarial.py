@@ -12,7 +12,7 @@ from titan.outcomes.reconcile import OutcomeLedger
 from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.staged_loader import load_staged_session_data
 from titan.pipeline.weekly import WeeklyReviewLedger
-from titan.render.pdf_delivery import LocalPdfStorage
+from tests.pdf_storage import DriveLinkPdfStorage
 from titan.schemas.sop_v3_models import AccessLabel, DecisionBucket, TitanRunReport
 
 
@@ -131,7 +131,7 @@ def test_smoke_weekend_and_holiday_fail_closed_in_pipeline_evening(tmp_path: Pat
             non_trading_date,
             watermark_ledger=WatermarkLedger(sub / "watermarks.jsonl"),
             frozen_storage=LocalFilesystemStorage(sub / "frozen"),
-            pdf_storage=LocalPdfStorage(sub / "pdf"),
+            pdf_storage=DriveLinkPdfStorage(sub / "pdf"),
             outcome_ledger=OutcomeLedger(sub / "outcomes.jsonl"),
             failure_ledger=FailureLedger(sub / "failures.jsonl"),
             weekly_ledger=WeeklyReviewLedger(sub / "weekly.jsonl"),

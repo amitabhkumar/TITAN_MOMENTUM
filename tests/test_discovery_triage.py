@@ -12,7 +12,7 @@ from titan.outcomes.reconcile import OutcomeLedger
 from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.staged_loader import load_staged_session_data
 from titan.pipeline.weekly import WeeklyReviewLedger
-from titan.render.pdf_delivery import LocalPdfStorage
+from tests.pdf_storage import DriveLinkPdfStorage
 from titan.schemas.sop_v3_models import Direction, TitanRunReport
 
 
@@ -82,7 +82,7 @@ def test_discovery_triage_dedup_routine_and_pipeline_evening_freeze(tmp_path: Pa
         "2026-12-04",
         watermark_ledger=WatermarkLedger(tmp_path / "watermarks.jsonl"),
         frozen_storage=LocalFilesystemStorage(tmp_path / "frozen"),
-        pdf_storage=LocalPdfStorage(tmp_path / "pdf"),
+        pdf_storage=DriveLinkPdfStorage(tmp_path / "pdf"),
         outcome_ledger=OutcomeLedger(tmp_path / "outcomes.jsonl"),
         failure_ledger=FailureLedger(tmp_path / "failures.jsonl"),
         weekly_ledger=WeeklyReviewLedger(tmp_path / "weekly.jsonl"),

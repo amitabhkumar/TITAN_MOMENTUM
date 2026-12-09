@@ -1,16 +1,18 @@
 """Bounded restoration of full reports, with a revision-bound archive inventory."""
 from __future__ import annotations
 
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, ValidationError
 
 from titan.common.calendar_gate import previous_trading_day
 from titan.schemas.sop_v3_models import (
@@ -34,15 +36,37 @@ _INDEX = "frozen_index"
 _CARDS = TypeAdapter(list[AssessedDecision])
 
 
+class PublishedResponse(BaseModel):
+    """Read back by the publisher adapter from the selected, posted assistant response."""
+    response_id: str = Field(min_length=1, max_length=256)
+    published_at: AwareDatetime
+    visible_urls: list[str]
+    evidence_source: Literal["chatgpt_export"]
+    evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class PdfPublicationReceipt(BaseModel):
+    response_id: str = Field(min_length=1, max_length=256)
+    published_at: AwareDatetime
+    evidence_source: Literal["chatgpt_export"]
+    evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pdf_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pdf_link: str
+
+
 class FrozenHistory(BaseModel):
     target_date: str
     parent_filename: str | None = None
+    recovery_basename: str | None = None
+    pdf_recovery: dict[str, str] = Field(default_factory=dict)
     freeze_records: list[FreezeRecord] = Field(default_factory=list)
     target_decisions: list[AssessedDecision] = Field(default_factory=list)
     missing_target: list[str] = Field(default_factory=list)
     unindexed: list[str] = Field(default_factory=list)
     unknown_pdf: list[str] = Field(default_factory=list)
+    unverified_link_claims: list[str] = Field(default_factory=list)
     unknown_json: list[str] = Field(default_factory=list)
+    publications: dict[str, PdfPublicationReceipt] = Field(default_factory=dict)
 
 
 class _Header(BaseModel):
@@ -52,6 +76,8 @@ class _Header(BaseModel):
     final: bool = False
     record: FreezeRecord | None = None
     decision_count: int | None = Field(default=None, ge=0)
+    unverified_link_claim: bool = False
+    publication: PdfPublicationReceipt | None = None
 
 
 def _atomic_write(path: Path, raw: bytes) -> None:
@@ -63,9 +89,32 @@ def _atomic_write(path: Path, raw: bytes) -> None:
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def unverified_legacy_link(record: FreezeRecord) -> FreezeRecord:
+    """Operational view for a historic Link claim without evidence of posting."""
+    if record.pdf_state != PdfDeliveryState.LINKED:
+        return record
+    return record.model_copy(update={
+        "pdf_state": PdfDeliveryState.PENDING,
+        "pdf_failure_reason": "Historical link claim has no verified posted-response receipt.",
+        "carry_forward_record_id": record.carry_forward_record_id or record.artifact_basename,
+    })
+
+
 def load_frozen_history(frozen_dir: Path) -> FrozenHistory | None:
     path = frozen_dir / _LOCAL
-    return FrozenHistory.model_validate_json(path.read_bytes()) if path.exists() else None
+    if not path.exists():
+        return None
+    history = FrozenHistory.model_validate_json(path.read_bytes())
+    # A warm local cache can predate publication receipts.
+    for i, record in enumerate(history.freeze_records):
+        stem = record.artifact_basename
+        if record.pdf_state == PdfDeliveryState.LINKED and stem not in history.publications:
+            history.freeze_records[i] = unverified_legacy_link(record)
+            if stem not in history.unknown_pdf:
+                history.unknown_pdf.append(stem)
+            if stem not in history.unverified_link_claims:
+                history.unverified_link_claims.append(stem)
+    return history
 
 
 def _revision(item: dict) -> str:
@@ -78,14 +127,19 @@ def _revision(item: dict) -> str:
 def _index_key(header: _Header) -> str:
     key = json.dumps([header.source_id, header.revision, header.basename], separators=(",", ":")).encode()
     suffix = f"final-{header.record.pdf_state.value}" if header.final and header.record else "legacy"
+    if header.publication:
+        suffix = "published-" + hashlib.sha256(header.publication.response_id.encode()).hexdigest()
     return f"v1-{hashlib.sha256(key).hexdigest()}-{suffix}.json"
 
 
-def _status_order(header: _Header) -> tuple[bool, int]:
+def _status_order(header: _Header) -> tuple[bool, int, bool, float, str]:
     # Replays can race or fail after an earlier success. A late, less complete
     # write must never replace stronger evidence for the same source bytes.
     states = [PdfDeliveryState.PENDING, PdfDeliveryState.FAILED, PdfDeliveryState.SAVED, PdfDeliveryState.LINKED]
-    return header.final, states.index(header.record.pdf_state) if header.record else -1
+    publication = header.publication
+    return (header.final, states.index(header.record.pdf_state) if header.record else -1,
+            bool(publication), -publication.published_at.timestamp() if publication else 0,
+            publication.response_id if publication else "")
 
 
 def _save(client, folder, header: _Header, cards: list[AssessedDecision]) -> None:
@@ -93,6 +147,158 @@ def _save(client, folder, header: _Header, cards: list[AssessedDecision]) -> Non
     # consumes the small media payload containing up to five headline and five flagged cards.
     client.upsert_bytes(folder, _index_key(header), _CARDS.dump_json(cards),
                         mimetype="application/json", description=header.model_dump_json())
+
+
+def _index_header(item: dict) -> _Header | None:
+    try:
+        header = _Header.model_validate_json(item.get("description") or "")
+    except ValidationError:
+        return None
+    if _index_key(header) != item.get("name") or (header.record and header.record.artifact_basename != header.basename):
+        return None
+    if header.publication:
+        if (not header.final or not header.record or header.record.pdf_state != PdfDeliveryState.LINKED
+                or header.publication.pdf_link != header.record.pdf_link):
+            return None
+    elif header.record and header.record.pdf_state == PdfDeliveryState.LINKED:
+        header.unverified_link_claim = True
+        header.record = unverified_legacy_link(header.record)
+    return header
+
+
+def _unique_named(items: list[dict], name: str) -> dict | None:
+    matches = [item for item in items if item["name"] == name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _refresh_saved_pdf_links(client, headers: dict[str, _Header]) -> None:
+    """Offer a carried link only while the verified bytes still exist under its unique Drive ID."""
+    saved = [h.record for h in headers.values()
+             if h.record and h.record.pdf_state == PdfDeliveryState.SAVED and h.record.pdf_link]
+    if not saved:
+        return
+    files = {}
+    try:
+        for item in client.list_files(client.ensure_folder("pdf")):
+            name = item["name"]
+            files[name] = None if name in files else item
+    except _MEDIA_ERRORS as exc:
+        logger.warning("Cannot check outstanding PDF metadata: %s", exc)
+        files.clear()
+    from titan.render.pdf_delivery import is_delivery_link
+
+    for record in saved:
+        item = files.get(record.artifact_basename + ".pdf")
+        if (item and item["id"] == record.pdf_file_id and record.pdf_md5
+                and item.get("md5Checksum") == record.pdf_md5
+                and is_delivery_link(item.get("webViewLink", ""), record.pdf_file_id)):
+            record.pdf_link = item["webViewLink"]
+        else:
+            record.pdf_link = ""
+            record.pdf_failure_reason = "The saved PDF's current Drive identity, contents or link need verification."
+
+
+def acknowledge_pdf_publication(
+    client: GoogleDriveClient, *, basename: str, frozen_sha256: str, response_id: str,
+    fetch_posted_response: Callable[[str], PublishedResponse | None],
+) -> bool:
+    """Record a verified link posted in a final response from the publisher's original export.
+
+    The adapter establishes response visibility, finality and authorship. An operator-supplied
+    export provides the evidence. Its digest identifies the exact input, without storing chat text.
+    """
+    if not ARTIFACT_NAME_PATTERN.fullmatch(basename) or not re.fullmatch(r"[0-9a-f]{64}", frozen_sha256):
+        return False
+    posted = fetch_posted_response(response_id)
+    if not posted or posted.response_id != response_id or posted.published_at > datetime.now(timezone.utc):
+        return False
+    from titan.render.pdf_delivery import is_delivery_link, verify_persisted_pdf
+
+    folders = client.list_folders(client.root_folder_id)
+    frozen = _unique_named(folders, "frozen")
+    pdf = _unique_named(folders, "pdf")
+    index = _unique_named(folders, _INDEX)
+    if not frozen or not pdf or not index:
+        return False
+    originals = client.list_files(frozen["id"])
+    source = _unique_named(originals, basename + ".json")
+    artifact = _unique_named(client.list_files(pdf["id"]), basename + ".pdf")
+    if not source or not artifact or not source.get("md5Checksum") or not artifact.get("md5Checksum"):
+        return False
+    saved = None
+    previous = None
+    for item in client.list_files(index["id"]):
+        header = _index_header(item)
+        if not header or not header.final or not header.record:
+            continue
+        record = header.record
+        if ((header.basename, header.source_id, header.revision) != (basename, source["id"], _revision(source))
+                or not record.durably_frozen or record.json_state != JsonFreezeState.VERIFIED
+                or record.json_file_id != source["id"] or record.json_sha256 != frozen_sha256
+                or record.pdf_file_id != artifact["id"] or record.pdf_link not in posted.visible_urls):
+            continue
+        if not is_delivery_link(record.pdf_link, record.pdf_file_id):
+            continue
+        if header.publication and header.publication.response_id == response_id:
+            previous = header.publication
+            saved = header
+        if record.pdf_state == PdfDeliveryState.SAVED:
+            saved = header
+    if not saved:
+        # Legacy runs have a freeze receipt but may predate the independent Saved
+        # index. Reconstruct the identity from the receipt and validate both files.
+        original_receipt = _unique_named(originals, basename + ".freeze_receipt.json")
+        link = next((url for url in posted.visible_urls if is_delivery_link(url, artifact["id"])), None)
+        if not original_receipt or not link:
+            return False
+        try:
+            record = FreezeRecord.model_validate_json(client.download_bytes(original_receipt["id"]))
+        except ValueError:
+            return False
+        if (record.artifact_basename != basename or record.json_file_id != source["id"]
+                or record.json_sha256 != frozen_sha256 or not record.durably_frozen
+                or record.json_state != JsonFreezeState.VERIFIED):
+            return False
+        record = record.model_copy(update={
+            "pdf_state": PdfDeliveryState.SAVED, "pdf_file_id": artifact["id"], "pdf_link": link,
+        })
+        saved = _Header(source_id=source["id"], revision=_revision(source), basename=basename, final=True, record=record)
+    record = saved.record
+    assert record is not None
+    try:
+        available_at = [datetime.fromisoformat(ts) for ts in (record.verified_at_ist, artifact["modifiedTime"])]
+        if any(t.utcoffset() is None or t > posted.published_at for t in available_at):
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    if previous:
+        return previous.published_at == posted.published_at and previous.pdf_link == record.pdf_link
+
+    frozen_bytes = client.download_bytes(source["id"])
+    pdf_bytes = client.download_bytes(artifact["id"])
+    if (hashlib.sha256(frozen_bytes).hexdigest() != frozen_sha256
+            or hashlib.md5(pdf_bytes).hexdigest() != artifact["md5Checksum"]):
+        return False
+    try:
+        report = TitanRunReport.model_validate_json(frozen_bytes)
+        if report.freeze_record.artifact_basename != basename:
+            return False
+        if verify_persisted_pdf(pdf_bytes, report.model_copy(update={"freeze_record": record}), legacy=True):
+            return False
+    except ValueError:
+        return False
+    receipt = PdfPublicationReceipt(
+        response_id=response_id, published_at=posted.published_at, evidence_source=posted.evidence_source,
+        evidence_sha256=posted.evidence_sha256, pdf_sha256=hashlib.sha256(pdf_bytes).hexdigest(),
+        pdf_link=record.pdf_link,
+    )
+    linked = record.model_copy(update={"pdf_state": PdfDeliveryState.LINKED, "carry_forward_record_id": "",
+                                       "pdf_failure_reason": ""})
+    cards = report.headline_decisions + report.flagged_decisions
+    header = saved.model_copy(update={"record": linked, "publication": receipt, "unverified_link_claim": False,
+                                      "decision_count": len(cards)})
+    _save(client, index["id"], header, cards)
+    return True
 
 
 def save_final_frozen_summary(client: GoogleDriveClient, frozen_dir: Path, report: TitanRunReport) -> bool:
@@ -110,21 +316,11 @@ def save_final_frozen_summary(client: GoogleDriveClient, frozen_dir: Path, repor
     # SHA verified at freeze time, MD5 ties these same bytes to the live source revision.
     if item.get("md5Checksum") != hashlib.md5(raw).hexdigest():
         return False
-    original = FreezeRecord.model_validate(json.loads(raw)["freeze_record"])
-    if original.pdf_state == PdfDeliveryState.LINKED:
-        record = record.model_copy(update={
-            "pdf_state": original.pdf_state, "pdf_link": original.pdf_link, "pdf_file_id": original.pdf_file_id,
-            "pdf_failure_reason": "", "carry_forward_record_id": "",
-        })
-    elif record.pdf_state == PdfDeliveryState.LINKED:
-        # The renderer verified a link and generated a footer. Chat publication
-        # has no persistent acknowledgement in this revision.
-        record = record.model_copy(update={
-            "pdf_state": PdfDeliveryState.SAVED, "carry_forward_record_id": record.artifact_basename,
-        })
+    unsupported = record.pdf_state == PdfDeliveryState.LINKED
+    record = unverified_legacy_link(record)
     cards = report.headline_decisions + report.flagged_decisions
     header = _Header(source_id=str(item["id"]), revision=_revision(item), basename=record.artifact_basename,
-                     record=record, final=True, decision_count=len(cards))
+                     record=record, final=True, decision_count=len(cards), unverified_link_claim=unsupported)
     _save(client, client.ensure_folder(_INDEX), header, cards)
     return True
 
@@ -137,7 +333,8 @@ def _project(raw: bytes, header: _Header) -> list[AssessedDecision]:
         record = FreezeRecord.model_validate(obj["freeze_record"])
         if record.artifact_basename != header.basename or obj["calendar_gate"]["session_date"] != header.basename[11:21]:
             return []
-        header.record = record
+        header.unverified_link_claim = record.pdf_state == PdfDeliveryState.LINKED
+        header.record = unverified_legacy_link(record)
         cards = _CARDS.validate_python(obj["headline_decisions"] + obj["flagged_decisions"])
     except (ValueError, KeyError, TypeError):
         return []
@@ -146,7 +343,8 @@ def _project(raw: bytes, header: _Header) -> list[AssessedDecision]:
 
 
 def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
-                        frozen_dir: Path, as_of_date: date, limit: int = 12) -> int:
+                        frozen_dir: Path, as_of_date: date, limit: int = 12,
+                        pdf_recovery_slot: int | None = None) -> int:
     """Download at most limit full reports, preserving target-day recall and cumulative inventory."""
     if limit < 0:
         raise ValueError("frozen report download cap must be non-negative")
@@ -156,8 +354,12 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
     # Basenames, not modified timestamps, select the market session on historical reruns.
     by_name = {}
     ambiguous = set()
+    receipted = set()
     for item in client.list_files(frozen_folder_id):
         name = str(item.get("name", ""))
+        if name.endswith(".freeze_receipt.json"):
+            receipted.add(name.removesuffix(".freeze_receipt.json"))
+            continue
         stem = name.removesuffix(".json")
         if name == stem or not ARTIFACT_NAME_PATTERN.fullmatch(stem) or stem[11:21] > target:
             continue
@@ -169,11 +371,8 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
     index_files = {}
     # The entire cumulative history is read with paginated Drive metadata listings.
     for item in client.list_files(index_dir) if index_dir else []:
-        try:
-            header = _Header.model_validate_json(item.get("description") or "")
-        except ValidationError:
-            continue
-        if _index_key(header) != item.get("name") or (header.record and header.record.artifact_basename != header.basename):
+        header = _index_header(item)
+        if not header:
             continue
         identity = (header.source_id, header.revision, header.basename)
         if identity not in index_files or _status_order(header) > _status_order(index_files[identity][0]):
@@ -206,11 +405,29 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
     previous = previous_trading_day(target)
     newest = sorted(by_name, reverse=True)
     parent = next((s for s in newest if s.startswith(f"TITAN_V3.0_{previous}_EVENING_DISCOVERY_")), None)
+    recovery = []
+    if pdf_recovery_slot is not None:
+        from titan.render.pdf_delivery import is_delivery_link
+
+        _refresh_saved_pdf_links(client, headers)
+
+        for stem in sorted(by_name.keys() - ambiguous):
+            record = headers[stem].record
+            if not (stem in receipted or (record and record.durably_frozen)):
+                continue
+            if record and (record.pdf_state == PdfDeliveryState.LINKED or (
+                record.pdf_state == PdfDeliveryState.SAVED and is_delivery_link(record.pdf_link, record.pdf_file_id)
+            )):
+                continue
+            recovery.append(stem)
+        if recovery:
+            # Rotate across formal runs so a damaged original cannot starve the rest.
+            recovery = [recovery[pdf_recovery_slot % len(recovery)]]
     # One bound covers mandatory restores and legacy migration. Already-indexed
     # history never consumes a full-report download, except for the precise parent.
     plan = dict.fromkeys(
         ([parent] if parent else []) + [s for s in newest if s[11:21] == target and s not in indexed]
-        + [s for s in newest if s not in indexed]
+        + recovery + [s for s in newest if s not in indexed]
     )
     attempts = pulled = 0
     for stem in plan:
@@ -249,15 +466,21 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
             cards_by_name[stem] = _project(raw, header)
             if header.revision:
                 _save(client, index_dir, header, cards_by_name[stem])
+        if stem in recovery:
+            result.recovery_basename = stem
 
     for stem in sorted(by_name):
         header = headers[stem]
         record = header.record if stem not in ambiguous else None
         if record:
             result.freeze_records.append(record)
+            if header.publication:
+                result.publications[stem] = header.publication
         else:
             result.unindexed.append(stem)
-        if not record or (not header.final and record.pdf_state == PdfDeliveryState.PENDING):
+        if header.unverified_link_claim:
+            result.unverified_link_claims.append(stem)
+        if not record or header.unverified_link_claim or (not header.final and record.pdf_state == PdfDeliveryState.PENDING):
             result.unknown_pdf.append(stem)
         if not record or (not header.final and record.json_state == JsonFreezeState.UNVERIFIED):
             result.unknown_json.append(stem)

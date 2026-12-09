@@ -13,7 +13,8 @@ from titan.outcomes.failures import FailureLedger, summarize_failures_by_categor
 from titan.outcomes.recall import MissedMoverRecallReport
 from titan.outcomes.reconcile import OutcomeLedger, OutcomeRecord, summarize_cohort_performance
 from titan.pipeline.staged_loader import StagedSessionData
-from titan.schemas.sop_v3_models import RunMode, SOP_VERSION_LOCK, TitanRunReport
+from titan.render.pdf_delivery import is_delivery_link
+from titan.schemas.sop_v3_models import FreezeRecord, PdfDeliveryState, RunMode, SOP_VERSION_LOCK, TitanRunReport
 from titan.storage.frozen_history import FrozenHistory
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -375,6 +376,26 @@ def _matching_eod_restore(staging_dir: Path, report: TitanRunReport) -> dict | N
     return None
 
 
+def _pdf_handoff(record: FreezeRecord) -> dict[str, str | bool]:
+    ready = record.pdf_state in (PdfDeliveryState.SAVED, PdfDeliveryState.LINKED) and is_delivery_link(
+        record.pdf_link, record.pdf_file_id
+    )
+    reason = record.pdf_failure_reason
+    if not reason and not ready:
+        reason = "A verified shareable PDF link is unavailable."
+    elif not reason and record.pdf_state == PdfDeliveryState.SAVED:
+        reason = "Verified PDF awaits a link in a posted response."
+    return {
+        "artifact_basename": record.artifact_basename, "frozen_sha256": record.json_sha256,
+        "json_state": record.json_state.value, "durably_frozen": record.durably_frozen,
+        "pdf_state": record.pdf_state.value, "pdf_file_id": record.pdf_file_id,
+        "pdf_link": record.pdf_link if ready else "", "ready_for_response": ready,
+        "pdf_recovered_at_ist": record.pdf_recovered_at_ist, "reason": reason,
+        "carry_forward_record_id": record.carry_forward_record_id or (
+            "" if record.pdf_state == PdfDeliveryState.LINKED else record.artifact_basename),
+    }
+
+
 def export_sop_v3_processed_artifacts(
     *,
     processed_dir: Path,
@@ -386,6 +407,7 @@ def export_sop_v3_processed_artifacts(
     recall_report: MissedMoverRecallReport | None = None,
     recall_unavailable_reason: str = "",
     frozen_history: FrozenHistory | None = None,
+    outstanding_pdfs: list[FreezeRecord] | None = None,
 ) -> tuple[Path, Path]:
     """
     Build and atomically write the two compact ChatGPT-ready SOP V3.0 JSONs:
@@ -664,13 +686,35 @@ def export_sop_v3_processed_artifacts(
         "failure_investigation_templates": failure_templates,
     }
 
+    current_pdf = _pdf_handoff(report.freeze_record)
+    previous_pdfs = [_pdf_handoff(record) for record in (outstanding_pdfs or [])]
+    footer = []
+    for item in [current_pdf, *previous_pdfs]:
+        name = item["artifact_basename"]
+        original_id = item["carry_forward_record_id"]
+        if original_id and original_id != name:
+            footer.append(f"{name} — Original record ID {original_id}")
+        if item["ready_for_response"]:
+            footer.append(f'[{name}.pdf]({item["pdf_link"]})')
+        elif item["pdf_state"] == PdfDeliveryState.PENDING.value:
+            footer.append(f'{name} — PDF DELIVERY UNCONFIRMED. {item["reason"]}')
+        else:
+            footer.append(f'{name} — PDF NOT DELIVERED. {item["reason"]}')
+    digest_payload["pdf_delivery"] = {**current_pdf, "carry_forward": previous_pdfs,
+                                      "candidate_response_footer": "\n\n".join(footer)}
     if report.momentum_scan is not None:
         # Includes verified RVOL even below a past volume peak; full per-listing bars stay in staging.
         digest_payload["momentum_scan"] = report.momentum_scan.model_dump(mode="json")
     if frozen_history is not None:
         digest_payload["frozen_history_coverage"] = frozen_history.model_dump(
-            include={"target_date", "unindexed", "unknown_json", "unknown_pdf", "missing_target"}
+            include={"target_date", "unindexed", "unknown_json", "unknown_pdf", "unverified_link_claims", "missing_target", "pdf_recovery"}
         )
+        digest_payload["frozen_history_coverage"]["publications_on_session_date"] = {
+            name: {"response_id": receipt.response_id, "published_at": receipt.published_at.isoformat(),
+                   "pdf_link": receipt.pdf_link}
+            for name, receipt in frozen_history.publications.items()
+            if receipt.published_at.astimezone(IST).date().isoformat() == session_date
+        }
         restored = _matching_eod_restore(staging_dir, report)
         if restored is not None:
             digest_payload["eod_history_restore"] = restored

@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from time import time_ns
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -42,10 +44,9 @@ from titan.render.pdf_delivery import (
     LocalPdfStorage,
     PdfStorageBackend,
     deliver_and_verify_pdf,
-    carry_forward_freeze_records,
-    extract_carry_forward_deliveries,
+    is_delivery_link,
 )
-from titan.storage.frozen_history import load_frozen_history, save_final_frozen_summary
+from titan.storage.frozen_history import load_frozen_history, save_final_frozen_summary, unverified_legacy_link
 from titan.storage.gdrive import (
     GDriveConfig,
     GoogleDriveArtifactStorage,
@@ -55,8 +56,10 @@ from titan.storage.gdrive import (
     build_drive_service,
 )
 from titan.schemas.sop_v3_models import (
+    ARTIFACT_NAME_PATTERN,
     FreezeRecord,
     JsonFreezeState,
+    PdfDeliveryState,
     ReportCompleteness,
     RouteStatus,
     RunMode,
@@ -285,12 +288,32 @@ def _run_formal_pipeline_job(
     mode = JOB_TO_MODE[job]
     gate = evaluate_calendar_gate(mode, target_date)
     now_ist = datetime.now(IST)
-    run_id = f"RUN{now_ist.strftime('%H%M%S')}"
+    # Distinct invocations within a second must not overwrite the original freeze or PDF.
+    run_id = f"RUN{now_ist:%H%M%S}-{time_ns()}"
     session_date = gate.session_date
     drive_client = getattr(frozen_storage, "client", None)
     history = load_frozen_history(frozen_storage.base_dir) if drive_client is not None else None
     if drive_client is not None and (history is None or history.target_date != session_date):
         raise ValueError(f"Missing bounded frozen-history snapshot for {session_date}")
+    if history is not None and history.recovery_basename:
+        from titan.render.pdf_recovery import recover_cached_pdfs
+
+        candidate = history.recovery_basename
+        by_name = {r.artifact_basename: r for r in history.freeze_records}
+        recovered, issues = recover_cached_pdfs(
+            drive_client, frozen_storage.base_dir, pdf_storage, [by_name.get(candidate, candidate)],
+        )
+        history.pdf_recovery.update(issues)
+        for record in recovered:
+            name = record.artifact_basename
+            by_name[name] = record
+            if record.pdf_recovered_at_ist and name not in issues:
+                history.pdf_recovery[name] = record.pdf_recovered_at_ist
+            history.unknown_pdf = [item for item in history.unknown_pdf if item != name]
+            history.unverified_link_claims = [item for item in history.unverified_link_claims if item != name]
+            history.unknown_json = [item for item in history.unknown_json if item != name]
+            history.unindexed = [item for item in history.unindexed if item != name]
+        history.freeze_records = list(by_name.values())
     history_notes: list[str] = []
     recall_unavailable_reason = ""
     missing_morning_parent = False
@@ -464,6 +487,17 @@ def _run_formal_pipeline_job(
         )
         logger.info("SOP-13 Pre-Open Gate: %s", pre_open.notes)
 
+    # Read the operational PDF state before freezing this run.
+    if history is None:
+        raw_records = [r.freeze_record for r in _load_prior_frozen_reports(frozen_storage.base_dir)]
+        unverified_claims = {r.artifact_basename for r in raw_records if r.pdf_state == PdfDeliveryState.LINKED}
+        prior_records = [unverified_legacy_link(r) for r in raw_records]
+        unknown_pdf = unverified_claims
+    else:
+        prior_records = history.freeze_records
+        unknown_pdf = set(history.unknown_pdf)
+        unverified_claims = set(history.unverified_link_claims)
+
     # Weekly strategy review ledger generation (SOP-19)
     if mode == RunMode.WEEKLY_REVIEW:
         sat_dt = date.fromisoformat(session_date)
@@ -480,10 +514,6 @@ def _run_formal_pipeline_job(
         ]
         all_dates = sorted({o.signal_date for o in latest_outcomes})
         all_failures = failure_ledger.load_all_records()
-        all_freeze_recs = history.freeze_records if history is not None else [
-            r.freeze_record for r in _load_prior_frozen_reports(frozen_storage.base_dir)
-        ]
-
         weekly_report = generate_weekly_strategy_review(
             review_run_id=run_id,
             review_date_saturday=session_date,
@@ -494,9 +524,9 @@ def _run_formal_pipeline_job(
             all_baselines=[],
             all_recall_reports=[],
             all_failures=all_failures,
-            all_freeze_records=all_freeze_recs,
+            all_freeze_records=prior_records,
             unknown_json=frozenset(history.unknown_json) if history is not None else frozenset(),
-            unknown_pdf=frozenset(history.unknown_pdf) if history is not None else frozenset(),
+            unknown_pdf=frozenset(unknown_pdf),
             unindexed=frozenset(history.unindexed) if history is not None else frozenset(),
         )
         weekly_ledger.append_report(weekly_report)
@@ -559,15 +589,15 @@ def _run_formal_pipeline_job(
     )
 
     # SOP-15: Carry forward any prior undelivered PDFs and deliver mandatory readable PDF
-    if history is not None:
-        unknown = set(history.unknown_pdf)
-        carry_forward = carry_forward_freeze_records([r for r in history.freeze_records if r.artifact_basename not in unknown])
-    else:
-        carry_forward = extract_carry_forward_deliveries(_load_prior_frozen_reports(frozen_storage.base_dir))
+    outstanding = [
+        r for r in prior_records
+        if r.pdf_state != PdfDeliveryState.LINKED and r.artifact_basename != basename
+        and (r.artifact_basename not in unknown_pdf or r.artifact_basename in unverified_claims)
+    ]
     _final_report, pdf_res = deliver_and_verify_pdf(
         frozen_report,
         storage=pdf_storage,
-        carry_forward_ids=[cid for cid in carry_forward if cid != basename],
+        carry_forward_ids=[r.carry_forward_record_id or r.artifact_basename for r in outstanding],
     )
     logger.info(
         "SOP-15 PDF Delivery | state=%s | %s",
@@ -586,6 +616,7 @@ def _run_formal_pipeline_job(
         recall_report=recall_rep,
         recall_unavailable_reason=recall_unavailable_reason,
         frozen_history=history,
+        outstanding_pdfs=outstanding,
     )
     logger.info(
         "SOP V3 Processed Digest Exported | digest=%s (%d B) | recall=%s (%d B)",
@@ -599,7 +630,8 @@ def _run_formal_pipeline_job(
         if not save_final_frozen_summary(drive_client, frozen_storage.base_dir, _final_report):
             logger.error("Could not verify frozen source for compact summary: %s", basename)
             return 1
-    if not freeze_res.durably_frozen or pdf_res.pdf_state.value != "Linked":
+    if (not freeze_res.durably_frozen or pdf_res.pdf_state not in (PdfDeliveryState.SAVED, PdfDeliveryState.LINKED)
+            or not is_delivery_link(pdf_res.pdf_link, pdf_res.pdf_file_id)):
         return 1
     return 0
 
@@ -827,7 +859,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--job",
         required=True,
-        choices=sorted(VALID_JOBS.keys()),
+        choices=sorted([*VALID_JOBS, "acknowledge-pdf"]),
         help="SOP V3.0 job to execute.",
     )
     parser.add_argument(
@@ -841,6 +873,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional ticker symbol (for trace-source).",
     )
+    receipt = parser.add_argument_group("acknowledge-pdf (after the link was posted)")
+    receipt.add_argument("--artifact-basename", help="Original frozen report basename")
+    receipt.add_argument("--frozen-sha256", help="SHA-256 of the verified frozen JSON")
+    receipt.add_argument("--response-id", help="Posted assistant message ID in the conversation export")
+    receipt.add_argument("--transcript", type=Path, help="Official ChatGPT conversations.json export")
     parser.add_argument(
         "--staging-dir",
         type=Path,
@@ -858,6 +895,38 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    receipt = (args.artifact_basename, args.frozen_sha256, args.response_id, args.transcript)
+    if args.job == "acknowledge-pdf":
+        from titan.render.chat_export import read_posted_response
+        from titan.storage.frozen_history import acknowledge_pdf_publication
+
+        if not all(receipt) or not ARTIFACT_NAME_PATTERN.fullmatch(args.artifact_basename) or not re.fullmatch(
+            r"[0-9a-f]{64}", args.frozen_sha256
+        ):
+            parser.error("acknowledge-pdf requires an original --artifact-basename, --frozen-sha256, --response-id and --transcript")
+        try:
+            posted = read_posted_response(args.transcript, args.response_id)
+        except (OSError, ValueError):
+            logger.error("Unable to read the supplied ChatGPT conversation export.")
+            return 1
+        if posted is None or not posted.visible_urls:
+            logger.error("No completed, visible assistant response with a clickable link matched that message ID.")
+            return 1
+        if args.dry_run:
+            return 0
+        cfg = GDriveConfig.from_env()
+        if cfg is None:
+            logger.error("The published PDF receipt requires the configured Drive store.")
+            return 1
+        client = GoogleDriveClient(build_drive_service(cfg), cfg.root_folder_id)
+        ok = acknowledge_pdf_publication(
+            client, basename=args.artifact_basename, frozen_sha256=args.frozen_sha256,
+            response_id=args.response_id, fetch_posted_response=lambda rid: posted if rid == posted.response_id else None,
+        )
+        logger.info("PDF publication receipt %s for %s.", "verified" if ok else "unverified", args.artifact_basename)
+        return 0 if ok else 1
+    if any(receipt):
+        parser.error("Publication receipt arguments apply only to --job acknowledge-pdf")
     return dispatch(
         job=args.job,
         target_date=args.target_date,

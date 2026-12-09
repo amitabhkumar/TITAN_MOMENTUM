@@ -10,7 +10,7 @@ from titan.ledger.watermarks import WatermarkLedger
 from titan.outcomes.failures import FailureLedger
 from titan.outcomes.reconcile import OutcomeLedger
 from titan.pipeline.weekly import WeeklyReviewLedger
-from titan.render.pdf_delivery import LocalPdfStorage
+from tests.pdf_storage import DriveLinkPdfStorage
 from titan.schemas.sop_v3_models import ReportCompleteness, RouteStatus, TitanRunReport
 
 
@@ -34,7 +34,7 @@ def test_cli_ingest_postmarket_handoff_to_preliminary_pipeline(tmp_path: Path) -
 
     # 2. Run paired pipeline-postmarket and confirm SOP-04 locks PRELIMINARY + freezes JSON + links PDF
     frozen = LocalFilesystemStorage(tmp_path / "frozen")
-    pdfs = LocalPdfStorage(tmp_path / "pdf")
+    pdfs = DriveLinkPdfStorage(tmp_path / "pdf")
     rc_pipe = _run_formal_pipeline_job(
         "pipeline-postmarket",
         "2026-12-04",
