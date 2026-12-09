@@ -23,7 +23,7 @@ from urllib.parse import urlencode, urlparse
 from pydantic import BaseModel
 
 from titan.ingest.coverage import NineRouteCoverageBuilder
-from titan.ingest.nse_reports import CALENDAR_SOURCES, IST, select_date
+from titan.ingest.nse_reports import CALENDAR_SOURCES, IST, NseAccessDenied, check_nse_access, select_date
 from titan.ledger.watermarks import WatermarkLedger
 from titan.schemas.sop_v3_models import RouteStatus
 
@@ -191,17 +191,11 @@ def run_nse_deals_ingest(
             finished_ist = dt.datetime.now(IST).isoformat()
             manifest["finished_at"] = finished_ist
             (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-            if watermark_ledger:
-                watermark_ledger.record_attempt(
-                    "NSE_BULK_BLOCK_DEALS",
-                    status=RouteStatus.UNAVAILABLE,
-                    attempted_at_ist=finished_ist,
-                )
             if coverage_builder:
                 coverage_builder.record_route(
                     6,
                     status=RouteStatus.UNAVAILABLE,
-                    source="NSE Bulk/Block Deals (Pending 20:35 IST publication window)",
+                    source="NSE Bulk/Block Deals (Deferred to TITAN collection window)",
                 )
             return manifest
     except Exception as exc:
@@ -265,17 +259,20 @@ def run_nse_deals_ingest(
                 }""",
                 target_url,
             )
+            check_nse_access(target_url, res["status"])
             if res["status"] == 200:
                 return res["status"], res["text"].encode("utf-8"), res["content_type"], "browser_fetch"
             try:
                 resp = get_cffi(referer_url).get(target_url, timeout=60)
+                check_nse_access(target_url, resp.status_code)
                 return resp.status_code, resp.content, resp.headers.get("content-type", ""), "curl_cffi"
             except ImportError:
                 return res["status"], res["text"].encode("utf-8"), res["content_type"], "browser_fetch_no_cffi"
 
         try:
-            page.goto("https://www.nseindia.com/all-reports", wait_until="domcontentloaded", timeout=60000)
-            page.goto(
+            response = page.goto("https://www.nseindia.com/all-reports", wait_until="domcontentloaded", timeout=60000)
+            check_nse_access(page.url, response.status if response else None, page.title())
+            response = page.goto(
                 "https://www.nseindia.com/report-detail/display-bulk-and-block-deals",
                 wait_until="domcontentloaded",
                 timeout=60000,
@@ -295,6 +292,7 @@ def run_nse_deals_ingest(
             manifest["download_control_wait"] = wait
             start_ns = time.perf_counter_ns()
             try:
+                check_nse_access(page.url, response.status if response else None, wait["before"].get("title", ""))
                 page.locator(selector).wait_for(state="attached", timeout=30000)
             finally:
                 wait["elapsed_ms"] = (time.perf_counter_ns() - start_ns) / 1_000_000
@@ -317,6 +315,8 @@ def run_nse_deals_ingest(
                 }
             except Exception as js_err:
                 manifest["route_js_check"] = {"error": str(js_err)}
+                if isinstance(js_err, NseAccessDenied):
+                    raise
 
             for kind in ("bulk_deals", "block_deals"):
                 url = (
@@ -349,9 +349,6 @@ def run_nse_deals_ingest(
                         raise ValueError("HTTP " + str(status))
 
                     name = kind + "_" + day.strftime("%d%m%Y") + ".csv"
-                    (output_dir / name).write_bytes(body)
-                    rec["file"] = name
-
                     checked = validate_deal_csv(body, day)
                     rec["rows"] = checked["row_count"]
                     rec["fields"] = checked["fields"]
@@ -388,13 +385,17 @@ def run_nse_deals_ingest(
                                 source_dates=[],
                                 coverage="CSV header and official table both report zero records for exact requested date",
                             )
-                        manifest["datasets"].append(rec)
-                        continue
-
-                    rec.update(
-                        status="VALIDATED_DATE_CSV",
-                        source_dates=checked["source_dates"],
-                    )
+                    else:
+                        rec.update(status="VALIDATED_DATE_CSV", source_dates=checked["source_dates"])
+                    if rec["status"] in VALID_DATASET_STATUSES:
+                        tmp = output_dir / (name + ".part")
+                        tmp.write_bytes(body)
+                        tmp.replace(output_dir / name)
+                        rec["file"] = name
+                except NseAccessDenied as exc:
+                    rec.update(status="BLOCKED", error=str(exc))
+                    manifest["datasets"].append(rec)
+                    raise
                 except Exception as exc:
                     rec.update(status="BLOCKED", error=str(exc))
                 manifest["datasets"].append(rec)

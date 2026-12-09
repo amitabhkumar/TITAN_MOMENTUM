@@ -63,6 +63,12 @@ SECTOR_INDICES: list[tuple[str, str]] = [
     ("niftypse", "Nifty PSE"),
 ]
 
+# The Index Constituent links published on the two official sector index pages.
+SECTOR_CONSTITUENT_URLS = {
+    "niftyfinancialservices": "https://www.niftyindices.com/IndexConstituent/ind_niftyfinancelist.csv",
+    "niftyprivatebank": "https://www.niftyindices.com/IndexConstituent/ind_nifty_privatebanklist.csv",
+}
+
 UploaderFn = Callable[[str, bytes, str], str]
 
 
@@ -275,7 +281,9 @@ def fetch_symbol_sector_map(
     failed_indices: list[str] = []
 
     for slug, index_name in SECTOR_INDICES:
-        url = f"https://nsearchives.nseindia.com/content/indices/ind_{slug}list.csv"
+        url = SECTOR_CONSTITUENT_URLS.get(
+            slug, f"https://nsearchives.nseindia.com/content/indices/ind_{slug}list.csv",
+        )
         try:
             r = sess.get(url, headers=NSE_HEADERS, timeout=20)
             if r.status_code != 200 or not r.content:
@@ -296,10 +304,13 @@ def fetch_symbol_sector_map(
             if not sym_col:
                 failed_indices.append(f"{index_name} (no SYMBOL col)")
                 continue
-            loaded_indices.append(index_name)
+            has_members = False
             for rec in reader:
                 sym = str(rec.get(sym_col) or "").strip().upper()
-                if not sym or sym == "NAN" or sym in seen_symbols:
+                if not sym or sym == "NAN":
+                    continue
+                has_members = True
+                if sym in seen_symbols:
                     continue
                 seen_symbols.add(sym)
                 rows.append(
@@ -311,6 +322,10 @@ def fetch_symbol_sector_map(
                         "source_url": url,
                     }
                 )
+            if has_members:
+                loaded_indices.append(index_name)
+            else:
+                failed_indices.append(f"{index_name} (no constituent symbols)")
         except Exception as exc:
             failed_indices.append(f"{index_name} ({exc})")
 
@@ -322,11 +337,12 @@ def fetch_symbol_sector_map(
     out_path = output_dir / "symbol_sector_map.csv"
     out_path.write_bytes(raw)
     result: dict[str, Any] = {
-        "status": "ok",
+        "status": "partial" if failed_indices else "ok",
         "file": "symbol_sector_map.csv",
         "path": str(out_path),
         "unique_symbols": len(rows),
         "indices_loaded": len(loaded_indices),
+        "indices_expected": len(SECTOR_INDICES),
         "indices_failed": failed_indices,
         "sha256": _sha256(raw),
     }
@@ -543,18 +559,19 @@ def run_reference_data_ingest(
         for name, fn in tasks:
             try:
                 res = fn()
-                results["fetches"][name] = res
-                ok = res.get("status") == "ok"
             except Exception as exc:
-                results["fetches"][name] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
-                ok = False
+                res = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+            results["fetches"][name] = res
 
             finished_ist = datetime.now(IST).isoformat()
             if watermark_ledger:
+                feed_status = {"ok": RouteStatus.DONE, "partial": RouteStatus.PARTIAL}.get(
+                    res.get("status"), RouteStatus.UNAVAILABLE
+                )
                 watermark_ledger.record_attempt(
                     feed_map[name],
-                    status=RouteStatus.DONE if ok else RouteStatus.UNAVAILABLE,
-                    new_covered_through_ist=finished_ist if ok else None,
+                    status=feed_status,
+                    new_covered_through_ist=finished_ist if feed_status == RouteStatus.DONE else None,
                     overlap_minutes=30,
                     attempted_at_ist=finished_ist,
                 )
@@ -564,8 +581,7 @@ def run_reference_data_ingest(
         sec_info = results["fetches"].get("symbol_sector_map", {})
         eq_info = results["fetches"].get("equity_l", {})
         ca_ok = ca_info.get("status") == "ok"
-        sec_ok = sec_info.get("status") == "ok"
-        sec_rows = int(sec_info.get("rows") or 0)
+        sec_rows = int(sec_info.get("unique_symbols") or 0)
         eq_rows = int(eq_info.get("rows") or 0)
         cov_str = (
             f"{sec_rows}/{eq_rows} ({100.0 * sec_rows / eq_rows:.2f}%)"
@@ -579,12 +595,12 @@ def run_reference_data_ingest(
         )
         coverage_builder.record_route(
             8,
-            status=RouteStatus.PARTIAL if sec_ok else RouteStatus.UNAVAILABLE,
+            status=RouteStatus.PARTIAL if sec_rows else RouteStatus.UNAVAILABLE,
             source=f"NSE Sector Constituents ({sec_info.get('status', 'missing')}, {cov_str}; global/index cues pending)",
         )
 
-    ok_count = sum(1 for v in results["fetches"].values() if v.get("status") == "ok")
-    results["status"] = "COMPLETE" if ok_count == len(tasks) else ("PARTIAL" if ok_count > 0 else "FAILED")
+    statuses = {v["status"] for v in results["fetches"].values()}
+    results["status"] = "COMPLETE" if statuses == {"ok"} else ("PARTIAL" if statuses & {"ok", "partial"} else "FAILED")
     (output_dir / "fetch_reference_data_summary.json").write_text(
         json.dumps(results, indent=2) + "\n", encoding="utf-8"
     )

@@ -147,6 +147,12 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     pdf_dir = tmp_path / "pdf"
     ledger_dir = tmp_path / "ledger"
     _seed_morning_staging(staging_dir, "2026-12-07")
+    announcements = staging_dir / "ingest-morning/2026-12-07/bse_data/announcements/announcements.json"
+    on_time = json.loads(announcements.read_bytes())
+    announcements.write_text(json.dumps(on_time + [dict(on_time[0], NEWSID="LATE", DissemDT="2026-12-07T08:30:01")]))
+    (announcements.parents[2] / "routes_coverage.json").write_text(json.dumps([{
+        "route_id": 5, "status": "Done", "source": "BSE announcements", "window": "07:10 IST", "scope": "BSE filings",
+    }]))
 
     rc = _run_formal_pipeline_job(
         "pipeline-morning",
@@ -195,6 +201,10 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     # BSE announcement resolved 'Infosys Ltd' -> 'INFY' + sector + access_label
     assert ev["bse_announcements"]["total_raw"] == 2
     assert ev["bse_announcements"]["total_unique"] == 1
+    evidence = ev["bse_announcements"]["acquisition"]
+    assert evidence["status"] == "UNVERIFIED_SOURCE" and evidence["excluded_after_cutoff"] == 1
+    event_route = next(r for r in digest["routes_coverage"] if r["route_id"] == 5)
+    assert event_route["status"] == "Partial" and "no acquisition receipt" in event_route["source"]
     ann_row = ev["bse_announcements"]["rows"][0]
     assert ann_row["symbol"] == "INFY"
     assert ann_row["sector"] == "NIFTY IT"

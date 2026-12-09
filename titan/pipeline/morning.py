@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+from datetime import datetime
+import hashlib
 from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from titan.schemas.sop_v3_models import (
+    ARTIFACT_NAME_PATTERN,
     AssessedDecision,
     CohortType,
     EveningActionStatus,
     EveningParentStatus,
     EveningThesisStatus,
+    FreezeRecord,
+    JsonFreezeState,
     MorningAdditionClass,
     PendingItem,
     RunMode,
@@ -29,51 +35,90 @@ class ParentResolutionResult(BaseModel):
     continuity_warning: str = ""
 
 
+def latest_evening_basename(basenames: Iterable[str], earliest: str, latest: str) -> str | None:
+    """Use the latest eligible dated artifact and the existing run-ID tie-break within a day."""
+    return max((
+        stem for stem in basenames
+        if ARTIFACT_NAME_PATTERN.fullmatch(stem) and earliest <= stem[11:21] <= latest
+        and stem[22:].rsplit("_", 1)[0] == RunMode.EVENING_DISCOVERY.value
+    ), default=None)
+
+
+def evening_report_matches(report: TitanRunReport, basename: str) -> bool:
+    return (
+        report.mode == RunMode.EVENING_DISCOVERY
+        and report.freeze_record.artifact_basename == basename
+        and f"TITAN_V3.0_{report.calendar_gate.session_date}_{report.mode.value}_{report.run_id}" == basename
+    )
+
+
+def parent_frozen_by_cutoff(
+    report: TitanRunReport, raw: bytes, record: FreezeRecord, source_id: str, cutoff: datetime,
+) -> bool:
+    """Verify the exact immutable source was issued and read back before the morning lookup."""
+    if not (
+        record.artifact_basename == report.freeze_record.artifact_basename and record.durably_frozen
+        and record.json_state == JsonFreezeState.VERIFIED and source_id and record.json_file_id == source_id
+        and record.json_sha256 == hashlib.sha256(raw).hexdigest()
+    ):
+        return False
+    try:
+        issued = datetime.fromisoformat(report.freeze_record.issued_at_ist)
+        verified = datetime.fromisoformat(record.verified_at_ist)
+        return (cutoff.utcoffset() is not None and issued == datetime.fromisoformat(record.issued_at_ist)
+                and issued <= verified <= cutoff)
+    except (TypeError, ValueError):
+        return False
+
+
 def resolve_parent_evening_run(
     *,
     expected_parent_date: str,
+    earliest_parent_date: str | None = None,
     candidate_reports: list[TitanRunReport] | None = None,
     archive_dir: Path | None = None,
+    archive_filenames: list[str] | None = None,
+    cutoff: datetime | None = None,
+    drive_freeze: FreezeRecord | None = None,
 ) -> ParentResolutionResult:
-    """
-    SOP-13: Resolve the linked parent EVENING_DISCOVERY report before morning reporting.
-    Fail-closed: if missing, returns found=False with an explicit continuity warning.
-    """
-    reports: list[TitanRunReport] = list(candidate_reports or [])
-
-    if archive_dir is not None and archive_dir.exists():
-        pattern = f"TITAN_V3.0_{expected_parent_date}_EVENING_DISCOVERY_*.json"
-        for json_path in sorted(archive_dir.glob(pattern)):
-            if json_path.name.endswith(".freeze_receipt.json"):
-                continue
-            rep = TitanRunReport.model_validate_json(json_path.read_text(encoding="utf-8"))
-            reports.append(rep)
-
-    matching_evening = [
-        r
-        for r in reports
-        if r.mode == RunMode.EVENING_DISCOVERY
-        and r.calendar_gate.session_date == expected_parent_date
-    ]
-
-    if not matching_evening:
+    """Resolve the newest eligible evening without substituting an older report for an unreadable parent."""
+    reports = {r.freeze_record.artifact_basename: r for r in candidate_reports or []}
+    if archive_dir is not None and archive_filenames is None:
+        archive_filenames = [p.name for p in archive_dir.glob("TITAN_V3.0_*_EVENING_DISCOVERY_*.json")]
+    stems = set(reports)
+    stems.update(name[:-5] for name in archive_filenames or [] if name.endswith(".json"))
+    parent = latest_evening_basename(stems, earliest_parent_date or expected_parent_date, expected_parent_date)
+    report = reports.get(parent) if parent else None
+    if parent and archive_dir is not None:
+        path = archive_dir / (parent + ".json")
+        try:
+            raw = path.read_bytes()
+            report = TitanRunReport.model_validate_json(raw)
+            if cutoff is not None:
+                record = drive_freeze or FreezeRecord.model_validate_json(
+                    (archive_dir / (parent + ".freeze_receipt.json")).read_bytes()
+                )
+                source_id = record.json_file_id if drive_freeze is not None else str(path.resolve())
+                if not parent_frozen_by_cutoff(report, raw, record, source_id, cutoff):
+                    report = None
+        except (ValueError, OSError):
+            report = None
+    elif cutoff is not None:
+        report = None  # In-memory reports alone do not establish when their bytes were frozen.
+    if not report or not parent or not evening_report_matches(report, parent):
         return ParentResolutionResult(
             found=False,
-            parent_run_id=None,
             parent_session_date=expected_parent_date,
-            parent_report=None,
-            continuity_warning=(
-                f"SOP-13 Missing Parent Run: No verified EVENING_DISCOVERY report found for {expected_parent_date}."
-            ),
+            continuity_warning=f"SOP-13 Missing Parent Run: cannot resolve evening parent {parent or expected_parent_date}.",
         )
 
-    latest_parent = matching_evening[-1]
+    parent_date = report.calendar_gate.session_date
     return ParentResolutionResult(
-        found=True,
-        parent_run_id=latest_parent.run_id,
-        parent_session_date=latest_parent.calendar_gate.session_date,
-        parent_report=latest_parent,
-        continuity_warning="",
+        found=True, parent_run_id=report.run_id, parent_session_date=parent_date, parent_report=report,
+        continuity_warning=(
+            f"SOP-13 continuity gap: expected evening {expected_parent_date}; last available evening {parent_date}."
+            if parent_date < expected_parent_date else ""
+        ),
     )
 
 

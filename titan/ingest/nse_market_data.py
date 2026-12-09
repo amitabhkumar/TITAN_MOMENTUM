@@ -132,6 +132,14 @@ def validate(body: bytes, kind: str, day: date) -> dict[str, Any]:
     )
 
 
+def market_attempt_name(manifest: dict, raw: bytes) -> str:
+    """Name a receipt by the exact equity bytes, acquisition time and receipt bytes."""
+    equity_sha = next((r["sha256"] for r in manifest["datasets"]
+                       if r.get("dataset") == "equity_delivery" and r.get("status") == "VALIDATED_DATED_CSV"), "none")
+    finished = datetime.fromisoformat(manifest["finished_at"]).astimezone(timezone.utc)
+    return f"attempt-{equity_sha}-{finished:%Y%m%dT%H%M%S%fZ}-{hashlib.sha256(raw).hexdigest()}.json"
+
+
 def parse_equity_delivery_csv(body: bytes) -> list[NseEquityDeliveryRow]:
     """
     Parse validated sec_bhavdata_full CSV bytes into SOP V3.0 DailyOhlcvBar + delivery records.
@@ -236,6 +244,7 @@ def collect(
     opener: Callable[..., Any] | None = None,
     *,
     allow_nonempty: bool = True,
+    selected_kinds: list[str] | None = None,
     watermark_ledger: WatermarkLedger | None = None,
     coverage_builder: NineRouteCoverageBuilder | None = None,
 ) -> dict[str, Any]:
@@ -267,6 +276,10 @@ def collect(
             manifest["status"] = gate
             return manifest
 
+        if selected_kinds is not None:
+            if not selected_kinds or set(selected_kinds) - {kind for kind, _, _ in items}:
+                raise ValueError("Unknown or empty selection of NSE price files")
+            items = [item for item in items if item[0] in selected_kinds]
         pw_results = _fetch_all_playwright(items) if opener is None else None
         for kind, name, url in items:
             rec: dict[str, Any] = dict(
@@ -315,12 +328,14 @@ def collect(
     finally:
         finished_ist = datetime.now(IST).isoformat()
         manifest["finished_at"] = finished_ist
-        (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        raw_receipt = (json.dumps(manifest, indent=2) + "\n").encode()
+        (out_dir / market_attempt_name(manifest, raw_receipt)).write_bytes(raw_receipt)
+        (out_dir / "manifest.json").write_bytes(raw_receipt)
 
         eq_ok = dataset_status_map.get("equity_delivery") == "VALIDATED_DATED_CSV"
         idx_ok = dataset_status_map.get("indices") == "VALIDATED_DATED_CSV"
 
-        if watermark_ledger:
+        if watermark_ledger and manifest.get("status") != "PENDING_PUBLICATION_WINDOW":
             watermark_ledger.record_attempt(
                 "NSE_BHAVCOPY_EOD",
                 status=RouteStatus.DONE if eq_ok else RouteStatus.UNAVAILABLE,

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, ValidationError
 
 from titan.common.calendar_gate import previous_trading_day
+from titan.pipeline.morning import evening_report_matches, latest_evening_basename, parent_frozen_by_cutoff
 from titan.schemas.sop_v3_models import (
     ARTIFACT_NAME_PATTERN, AssessedDecision, FreezeRecord, JsonFreezeState, PdfDeliveryState, TitanRunReport,
 )
@@ -57,6 +58,7 @@ class PdfPublicationReceipt(BaseModel):
 class FrozenHistory(BaseModel):
     target_date: str
     parent_filename: str | None = None
+    parent_freeze: FreezeRecord | None = None
     recovery_basename: str | None = None
     pdf_recovery: dict[str, str] = Field(default_factory=dict)
     freeze_records: list[FreezeRecord] = Field(default_factory=list)
@@ -344,7 +346,7 @@ def _project(raw: bytes, header: _Header) -> list[AssessedDecision]:
 
 def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
                         frozen_dir: Path, as_of_date: date, limit: int = 12,
-                        pdf_recovery_slot: int | None = None) -> int:
+                        pdf_recovery_slot: int | None = None, parent_cutoff: datetime | None = None) -> int:
     """Download at most limit full reports, preserving target-day recall and cumulative inventory."""
     if limit < 0:
         raise ValueError("frozen report download cap must be non-negative")
@@ -355,7 +357,8 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
     by_name = {}
     ambiguous = set()
     receipted = set()
-    for item in client.list_files(frozen_folder_id):
+    frozen_files = client.list_files(frozen_folder_id)
+    for item in frozen_files:
         name = str(item.get("name", ""))
         if name.endswith(".freeze_receipt.json"):
             receipted.add(name.removesuffix(".freeze_receipt.json"))
@@ -402,9 +405,8 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
                     logger.warning("Frozen decisions unavailable for %s: %s", stem, exc)
                     missing_cards.add(stem)
 
-    previous = previous_trading_day(target)
     newest = sorted(by_name, reverse=True)
-    parent = next((s for s in newest if s.startswith(f"TITAN_V3.0_{previous}_EVENING_DISCOVERY_")), None)
+    parent = latest_evening_basename(newest, previous_trading_day(target), (as_of_date - timedelta(days=1)).isoformat())
     recovery = []
     if pdf_recovery_slot is not None:
         from titan.render.pdf_delivery import is_delivery_link
@@ -457,9 +459,20 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
         if stem == parent:
             try:
                 report = TitanRunReport.model_validate_json(raw)
-                if report.mode.value == "EVENING_DISCOVERY" and report.calendar_gate.session_date == previous:
-                    result.parent_filename = path.name
-            except ValueError:
+                if evening_report_matches(report, stem):
+                    if parent_cutoff is None:
+                        result.parent_filename = path.name
+                    else:
+                        record = headers[stem].record
+                        if not record or not record.durably_frozen:
+                            receipt = _unique_named(frozen_files, stem + ".freeze_receipt.json")
+                            record = None
+                            if receipt:
+                                record = FreezeRecord.model_validate_json(client.download_bytes(str(receipt["id"])))
+                        if record and parent_frozen_by_cutoff(report, raw, record, str(item["id"]), parent_cutoff):
+                            result.parent_freeze = record
+                            result.parent_filename = path.name
+            except (ValueError, *_MEDIA_ERRORS):
                 pass
         if stem not in indexed:
             header = headers[stem]

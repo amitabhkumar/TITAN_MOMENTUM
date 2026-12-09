@@ -1,7 +1,10 @@
 """End-to-end tests for Phase 4 staged exchange data -> formal pipelines & manual audit."""
 from __future__ import annotations
 
+import hashlib
 import json
+
+import pytest
 from pathlib import Path
 
 from titan.cli import _run_formal_pipeline_job, _run_manual_command
@@ -36,9 +39,20 @@ def _seed_staged_eod(staging_root: Path, session_date: str) -> None:
     )
 
 
-def test_pipeline_postmarket_and_manual_audit_use_staged_eod_files(tmp_path: Path) -> None:
+@pytest.mark.parametrize("received, due_at_cutoff", [("16:20:00", True), ("20:45:00", False)])
+def test_pipeline_postmarket_and_manual_audit_use_staged_eod_files(tmp_path: Path, received, due_at_cutoff) -> None:
     staging = tmp_path / "staging"
     _seed_staged_eod(staging, "2026-12-04")
+    for source in ("bse_bhavcopy", "nse_market_data"):
+        directory = staging / "ingest-eod" / "2026-12-04" / source
+        [csv] = list(directory.glob("*.csv"))
+        row = {"sha256": hashlib.sha256(csv.read_bytes()).hexdigest(), "file": csv.name}
+        receipt = {"finished_at": f"2026-12-04T{received}+05:30", "report_date": "2026-12-04"}
+        if source == "bse_bhavcopy":
+            receipt.update(row, status="VALIDATED_DOWNLOAD")
+        else:
+            receipt["datasets"] = [dict(row, status="VALIDATED_DATED_CSV", dataset="equity_delivery")]
+        (directory / "manifest.json").write_text(json.dumps(receipt))
 
     wl = WatermarkLedger(tmp_path / "watermarks.jsonl")
     frozen = LocalFilesystemStorage(tmp_path / "frozen")
@@ -61,10 +75,14 @@ def test_pipeline_postmarket_and_manual_audit_use_staged_eod_files(tmp_path: Pat
     assert rc_pm == 0
 
     recall_file = staging / "pipeline-postmarket" / "2026-12-04" / "recall_report.json"
-    assert recall_file.exists()
-    recall_data = json.loads(recall_file.read_text(encoding="utf-8"))
-    assert recall_data["eligible_unique_issuers"] == 2
-    assert recall_data["top20_gainers"][0]["ticker"] == "543210"
+    assert recall_file.exists() == due_at_cutoff
+    if due_at_cutoff:
+        recall_data = json.loads(recall_file.read_text(encoding="utf-8"))
+        assert recall_data["eligible_unique_issuers"] == 2
+        assert recall_data["top20_gainers"][0]["ticker"] == "543210"
+    else:
+        summary = json.loads((tmp_path / "processed" / "sop_v3_recall_summary.json").read_bytes())
+        assert summary["recall_status"] == "AWAITING_VERIFIED_POSTMARKET_CLOSES"
 
     rc_audit = _run_manual_command(
         "audit-missed-mover",

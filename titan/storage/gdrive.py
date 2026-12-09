@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from titan.common.calendar_gate import previous_trading_day
 from titan.storage.eod_history import EOD_WINDOW_SESSIONS, session_window
 from titan.storage.eod_sync import hydrate_eod_history, publish_eod_session
 from titan.storage.frozen_history import sync_frozen_history
@@ -385,7 +386,9 @@ class GoogleDriveStateSync:
                 return str(folder["id"])
         return None
 
-    def _sync_down_prior_eod(self, *, lookback: int, dry_run: bool = False, through: date | None = None) -> int:
+    def _sync_down_prior_eod(
+        self, *, lookback: int, dry_run: bool = False, through: date | None = None, indices_only: bool = False,
+    ) -> int:
         if lookback <= 0 or not hasattr(self.client, "list_folders"):
             return 0
         root_id = getattr(self.client, "root_folder_id", None)
@@ -409,6 +412,7 @@ class GoogleDriveStateSync:
                 for f in self._call_with_retry(self.client.list_folders, eod_root_id)
                 if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(f.get("name", "")))
                 and (through is None or f["name"] <= through.isoformat())
+                and (not indices_only or f["name"] == through.isoformat())
             ],
             key=lambda x: x[0],
         )[-lookback:]
@@ -429,7 +433,11 @@ class GoogleDriveStateSync:
             missing_patterns: list[str] = []
             session_hits: list[str] = []
 
-            for subdir, pattern in self.EOD_SYNC_PATTERNS:
+            patterns = (
+                (("nse_market_data", f"ind_close_all_{through:%d%m%Y}.csv"), ("nse_market_data", "manifest.json"))
+                if indices_only else self.EOD_SYNC_PATTERNS
+            )
+            for subdir, pattern in patterns:
                 subdir_id = subfolders.get(subdir)
                 if subdir_id is None:
                     missing_patterns.append(f"{subdir}/{pattern}")
@@ -440,12 +448,12 @@ class GoogleDriveStateSync:
                     [f for f in files_cache[subdir] if fnmatch.fnmatch(str(f.get("name", "")), pattern)],
                     key=lambda x: str(x.get("name", "")),
                 )
-                if not matches:
+                if not matches or (indices_only and len(matches) != 1):
                     missing_patterns.append(f"{subdir}/{pattern}")
                     continue
                 files_to_pull.append((subdir, matches[-1]))
 
-            if "bse_data" in subfolders:
+            if not indices_only and "bse_data" in subfolders:
                 master_dir = self._find_child_folder_id(subfolders["bse_data"], "security_master")
                 if master_dir is not None:
                     master = self._call_with_retry(self.client.find_file, master_dir, "security_master.csv")
@@ -503,16 +511,25 @@ class GoogleDriveStateSync:
             raise ValueError("Drive sync cutoff must include its timezone")
         target = date.fromisoformat(session_date) if session_date else clock.astimezone(ZoneInfo("Asia/Kolkata")).date()
         morning = job in {"run-morning", "pipeline-morning", "ingest-morning"}
-        through = target - timedelta(days=1) if morning else target
+        price_scan = job in {"run-evening", "pipeline-evening", "run-morning", "pipeline-morning"}
+        closed_scan = price_scan and not is_trading_day
+        through = target - timedelta(days=1) if morning or closed_scan else target
         legacy_through = through if job or session_date else None
         effective_lookback = (
             eod_lookback
             if eod_lookback is not None
             else int(os.getenv("SYNC_EOD_LOOKBACK", str(self.DEFAULT_EOD_LOOKBACK)))
         )
+        legacy_args = {}
+        context_session = None
+        if closed_scan:
+            context_session = date.fromisoformat(previous_trading_day(str(target)))
+            legacy_through = context_session
+            effective_lookback = int(session_window(through, 1) == [context_session])
+            legacy_args["indices_only"] = True
         if dry_run:
             print(f"Would sync from staging/ingest-eod/ (lookback={effective_lookback}):")
-            eod_pulled = self._sync_down_prior_eod(lookback=effective_lookback, dry_run=True, through=legacy_through)
+            eod_pulled = self._sync_down_prior_eod(lookback=effective_lookback, dry_run=True, through=legacy_through, **legacy_args)
             print(f"Total: {eod_pulled} file(s)")
             return {
                 "ledgers_pulled": 0,
@@ -542,7 +559,7 @@ class GoogleDriveStateSync:
             recovery_slot = target.toordinal() + formal_modes.index(mode)
         frozen_pulled = sync_frozen_history(
             self.client, frozen_folder_id=frozen_folder_id, frozen_dir=self.frozen_dir, as_of_date=target,
-            pdf_recovery_slot=recovery_slot,
+            pdf_recovery_slot=recovery_slot, parent_cutoff=clock if morning else None,
         )
 
         processed_dir = self.staging_dir.parent / "processed"
@@ -556,13 +573,26 @@ class GoogleDriveStateSync:
                 (processed_dir / name).write_bytes(raw)
                 processed_pulled += 1
 
-        eod_pulled = (
-            self._sync_down_prior_eod(lookback=effective_lookback, dry_run=False, through=legacy_through)
-            if effective_lookback > 0
-            else 0
-        )
-        if is_trading_day and job in {"run-evening", "pipeline-evening", "run-morning", "pipeline-morning"}:
-            window = hydrate_eod_history(self.client, staging_dir=self.staging_dir, signal_session=through, cutoff=clock)
+        from googleapiclient.errors import HttpError
+
+        index_error = None
+        try:
+            eod_pulled = (
+                self._sync_down_prior_eod(lookback=effective_lookback, dry_run=False, through=legacy_through, **legacy_args)
+                if effective_lookback > 0 else 0
+            )
+        except (OSError, HttpError) as exc:
+            if not closed_scan:
+                raise
+            index_error = str(exc)
+            eod_pulled = 0
+        if price_scan:
+            window = hydrate_eod_history(
+                self.client, staging_dir=self.staging_dir, signal_session=through, cutoff=clock,
+                **({"context_session": context_session} if closed_scan else {}),
+            )
+            if closed_scan and eod_pulled != 2:
+                window["index_gap"] = index_error or "prior-session index file or its acquisition receipt unavailable on Drive"
             receipt = {
                 "job_session_date": target.isoformat(), "mode": "morning" if morning else "evening",
                 "cutoff": clock.isoformat(), "scope": "EOD archive restored before this run's ingest or formal pipeline",

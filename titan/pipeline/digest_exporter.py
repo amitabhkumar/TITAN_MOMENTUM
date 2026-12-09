@@ -4,17 +4,19 @@ import csv
 import io
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from titan.common.calendar_gate import next_trading_day, previous_trading_day
 from titan.outcomes.failures import FailureLedger, summarize_failures_by_category
 from titan.outcomes.recall import MissedMoverRecallReport
 from titan.outcomes.reconcile import OutcomeLedger, OutcomeRecord, summarize_cohort_performance
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.render.pdf_delivery import is_delivery_link
 from titan.schemas.sop_v3_models import FreezeRecord, PdfDeliveryState, RunMode, SOP_VERSION_LOCK, TitanRunReport
+from titan.storage.eod_history import session_window
 from titan.storage.frozen_history import FrozenHistory
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -252,6 +254,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
         by_isin[isin] = {
             "symbol": sym,
             "issuer_name": entry.issuer_name,
+            "price_session_date": entry.signal_bar.session_date,
             "exchange": entry.exchange,
             "series": entry.series,
             "isin": isin,
@@ -406,6 +409,7 @@ def export_sop_v3_processed_artifacts(
     failure_ledger: FailureLedger,
     recall_report: MissedMoverRecallReport | None = None,
     recall_unavailable_reason: str = "",
+    recall_prices_pending: bool = False,
     frozen_history: FrozenHistory | None = None,
     outstanding_pdfs: list[FreezeRecord] | None = None,
 ) -> tuple[Path, Path]:
@@ -416,6 +420,9 @@ def export_sop_v3_processed_artifacts(
     """
     now_ist = datetime.now(IST).isoformat()
     session_date = report.calendar_gate.session_date
+    closed_daily = not report.calendar_gate.is_trading_day and report.mode in (
+        RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY, RunMode.POST_MARKET_REVIEW,
+    )
 
     # --- 1. Sector map honest coverage (Gate 4) ---
     universe_equities = len(getattr(staged_data.universe, "_by_isin", {})) if staged_data else 0
@@ -449,6 +456,7 @@ def export_sop_v3_processed_artifacts(
         market_context = ctx.model_dump() if hasattr(ctx, "model_dump") else dict(ctx)
         market_context["indices_snapshot"] = {
             idx_name: {
+                "price_session_date": row.session_date,
                 "close": round(float(row.close_value), 2) if row.close_value is not None else None,
                 "change_pct": round(float(row.change_pct), 2) if row.change_pct is not None else None,
             }
@@ -663,7 +671,11 @@ def export_sop_v3_processed_artifacts(
         "incoming_evidence": {
             "bulk_deals": {"total_count": len(bulk_rows), "rows": bulk_rows},
             "block_deals": {"total_count": len(block_rows), "rows": block_rows},
-            "corporate_actions": {"total_count": len(ca_rows), "rows": ca_rows},
+            "corporate_actions": (
+                staged_data.closed_bse_corporate_actions
+                if staged_data is not None and staged_data.closed_bse_corporate_actions is not None
+                else {"total_count": len(ca_rows), "rows": ca_rows}
+            ),
             "price_band_changes": band_changes,
             "surveillance_restrictions": surveillance_summary,
             "bse_announcements": {
@@ -685,6 +697,49 @@ def export_sop_v3_processed_artifacts(
         },
         "failure_investigation_templates": failure_templates,
     }
+
+    if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY):
+        announcements = digest_payload["incoming_evidence"]["bse_announcements"]
+        announcements["count_scope"] = "Staged rows admitted to this scan before deduplication."
+        announcements["acquisition"] = (staged_data.bse_announcement_evidence if staged_data else None) or {
+            "status": "UNAVAILABLE", "source_rows": None, "reason": "No staged BSE announcement evidence for this scan.",
+        }
+
+    if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY) and not closed_daily:
+        digest_payload["run_metadata"]["price_session"] = {
+            "expected": previous_trading_day(session_date) if report.mode == RunMode.MORNING_SCAN else session_date,
+            "nse_equity": sorted({r.session_date for r in staged_data.nse_equity_rows}) if staged_data else [],
+            "bse_equity": sorted({r.session_date for r in staged_data.bse_equity_rows}) if staged_data else [],
+            "nse_indices": sorted({r.session_date for r in staged_data.indices.values()}) if staged_data else [],
+            "gaps": list(staged_data.price_load_errors) if staged_data else ["No staged price data"],
+        }
+
+    if staged_data and (staged_data.staging_dir / "ingest_summary.json").is_file():
+        try:
+            summary = json.loads((staged_data.staging_dir / "ingest_summary.json").read_bytes())
+            if summary.get("date_tag") == session_date and summary.get("job") == staged_data.staging_dir.parent.name:
+                if summary.get("deferred_feeds"):
+                    digest_payload["run_metadata"]["deferred_feeds"] = summary["deferred_feeds"]
+        except (OSError, ValueError, AttributeError):
+            digest_payload["run_metadata"]["collection_plan_status"] = "unverified"
+
+    if closed_daily:
+        prior = session_window(date.fromisoformat(session_date) - timedelta(days=1), 1)
+        closure = {
+            "issue_date": session_date,
+            "last_completed_normal_session": prior[0].isoformat() if prior else None,
+            "last_completed_trading_session": previous_trading_day(session_date) if prior else None,
+            "outcome_status": "NO_TRADING_SESSION",
+            "observed_price_session_dates": {
+                "nse_equity": sorted({r.bar.session_date for r in staged_data.nse_equity_rows}) if staged_data else [],
+                "bse_equity": sorted({r.bar.session_date for r in staged_data.bse_equity_rows}) if staged_data else [],
+                "nse_indices": sorted({r.session_date for r in staged_data.indices.values()}) if staged_data else [],
+            },
+            "price_load_errors": list(staged_data.price_load_errors) if staged_data else [],
+        }
+        if report.mode == RunMode.EVENING_DISCOVERY:
+            closure["target_trading_session"] = next_trading_day(session_date)
+        digest_payload["run_metadata"]["market_closure"] = closure
 
     current_pdf = _pdf_handoff(report.freeze_record)
     previous_pdfs = [_pdf_handoff(record) for record in (outstanding_pdfs or [])]
@@ -730,14 +785,20 @@ def export_sop_v3_processed_artifacts(
         except Exception:
             prior_recall_doc = {}
 
+    if closed_daily:
+        recall_report = None
+    pending_postmarket = report.mode == RunMode.POST_MARKET_REVIEW and not closed_daily and recall_report is None
     if recall_report is not None:
         latest_recall_block: dict[str, Any] | None = recall_report.model_dump()
         recall_status = "AVAILABLE"
-    elif recall_unavailable_reason:
+    elif closed_daily or pending_postmarket or recall_unavailable_reason:
         previous = prior_recall_doc.get("latest_postmarket_recall")
         prior_date = str(previous.get("session_date") or "") if isinstance(previous, dict) else ""
-        latest_recall_block = previous if prior_date and prior_date <= session_date else None
-        recall_status = "WITHHELD_INCOMPLETE_FROZEN_COHORT"
+        valid_date = prior_date < session_date if closed_daily or pending_postmarket else prior_date <= session_date
+        latest_recall_block = previous if prior_date and valid_date else None
+        recall_status = "NO_TRADING_SESSION" if closed_daily else "WITHHELD_INCOMPLETE_FROZEN_COHORT"
+        if pending_postmarket and (recall_prices_pending or not recall_unavailable_reason):
+            recall_status = "AWAITING_VERIFIED_POSTMARKET_CLOSES"
     elif prior_recall_doc.get("latest_postmarket_recall"):
         latest_recall_block = prior_recall_doc["latest_postmarket_recall"]
         recall_status = "CARRIED_FORWARD_FROM_PRIOR_POSTMARKET"
@@ -766,9 +827,8 @@ def export_sop_v3_processed_artifacts(
             "missed_movers_count": len(recall_report.missed_top20_gainers)
             + len(recall_report.missed_top20_losers),
         }
-    rolling_history = [
-        merged_history_by_date[d] for d in sorted(merged_history_by_date.keys(), reverse=True)[:20]
-    ]
+    eligible_dates = [d for d in merged_history_by_date if d < session_date or (d == session_date and not (closed_daily or pending_postmarket))]
+    rolling_history = [merged_history_by_date[d] for d in sorted(eligible_dates, reverse=True)[:20]]
 
     recall_payload: dict[str, Any] = {
         "schema_version": RECALL_SCHEMA_VERSION,

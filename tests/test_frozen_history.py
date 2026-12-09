@@ -172,3 +172,100 @@ def test_unavailable_full_report_and_index_cards_preserve_other_cohorts_within_c
     assert state.missing_target == sorted([json.loads(index_failure["description"])["basename"], failure, deferred])
     assert [d.decision_id for d in state.target_decisions] == ["DEC-I2"]
     assert not (cold / (failure + ".json")).exists()
+
+
+def test_latest_intervening_evening_is_the_same_parent_on_drive_and_disk(tmp_path):
+    from titan.pipeline.morning import resolve_parent_evening_run
+
+    drive = Drive()
+    local = tmp_path / "local"
+    local.mkdir()
+    for day, run in (
+        ("2026-12-04", "FRIDAY"), ("2026-12-06", "RUN02"), ("2026-12-06", "RUN01"),
+        ("2026-12-07", "MONDAY-EVENING"), ("2026-12-08", "FUTURE"),
+    ):
+        report = seed(drive, day, run)
+        (local / (report.freeze_record.artifact_basename + ".json")).write_bytes(report.model_dump_json().encode())
+    cold = tmp_path / "cold"
+    assert sync_frozen_history(drive, frozen_folder_id="frozen", frozen_dir=cold, as_of_date=date(2026, 12, 7), limit=1) == 1
+    state = load_frozen_history(cold)
+    assert state.parent_filename == "TITAN_V3.0_2026-12-06_EVENING_DISCOVERY_RUN02.json"
+    for folder, filenames in [(local, None), (cold, [state.parent_filename])]:
+        result = resolve_parent_evening_run(expected_parent_date="2026-12-06", earliest_parent_date="2026-12-04",
+                                            archive_dir=folder, archive_filenames=filenames)
+        assert result.found and result.parent_run_id == "RUN02" and not result.continuity_warning
+
+
+def test_unreadable_latest_closure_cannot_promote_older_cache_to_parent(tmp_path):
+    from titan.pipeline.morning import resolve_parent_evening_run
+
+    drive = Drive()
+    friday = seed(drive, "2026-12-04", "FRIDAY")
+    sunday = seed(drive, "2026-12-06", "SUNDAY")
+    # The filename claims Sunday, while the persisted report identifies itself as Friday.
+    drive.upsert_bytes("frozen", sunday.freeze_record.artifact_basename + ".json", friday.model_dump_json().encode())
+    sync_frozen_history(drive, frozen_folder_id="frozen", frozen_dir=tmp_path, as_of_date=date(2026, 12, 7))
+    assert load_frozen_history(tmp_path).parent_filename is None
+    for authoritative in (None, []):
+        result = resolve_parent_evening_run(expected_parent_date="2026-12-06", earliest_parent_date="2026-12-04",
+                                            archive_dir=tmp_path, archive_filenames=authoritative)
+        assert not result.found and result.continuity_warning
+
+
+def test_previous_trading_evening_discloses_gap_if_no_closure_evening_exists():
+    from titan.pipeline.morning import resolve_parent_evening_run
+
+    friday = seed(Drive(), "2026-12-04", "FRIDAY")
+    result = resolve_parent_evening_run(expected_parent_date="2026-12-06", earliest_parent_date="2026-12-04",
+                                        candidate_reports=[friday])
+    assert result.parent_session_date == "2026-12-04"
+    assert "continuity gap" in result.continuity_warning
+    assert not resolve_parent_evening_run(expected_parent_date="2026-12-07", earliest_parent_date="2026-12-07",
+                                          candidate_reports=[friday]).found
+
+
+def test_morning_cutoff_checks_verified_receipt_time_and_bytes_on_drive_and_disk(tmp_path):
+    from datetime import datetime
+    from titan.pipeline.morning import resolve_parent_evening_run
+
+    cutoff = datetime.fromisoformat("2026-12-07T07:20:00+05:30")
+    for case in ("verified", "late_receipt", "late_issue", "missing", "wrong_bytes", "wrong_file"):
+        drive = Drive()
+        local = tmp_path / case
+        local.mkdir()
+        seed(drive, "2026-12-04", "FRIDAY")
+        report = seed(drive, "2026-12-06", "SUN")
+        stem = report.freeze_record.artifact_basename
+        issued = "2026-12-07T07:21:00+05:30" if case == "late_issue" else "2026-12-06T21:54:00+05:30"
+        verified = "2026-12-07T07:22:00+05:30" if case.startswith("late") else "2026-12-06T21:55:00+05:30"
+        report.freeze_record.issued_at_ist = issued
+        raw = report.model_dump_json().encode()
+        path = local / (stem + ".json")
+        path.write_bytes(raw)
+        drive.upsert_bytes("frozen", path.name, raw)
+        if case != "missing":
+            for source in ("drive", "local"):
+                file_id = "frozen/" + path.name if source == "drive" else str(path.resolve())
+                record = report.freeze_record.model_copy(update={
+                    "json_state": JsonFreezeState.VERIFIED, "durably_frozen": True,
+                    "json_file_id": "different" if case == "wrong_file" else file_id,
+                    "json_sha256": "0" * 64 if case == "wrong_bytes" else hashlib.sha256(raw).hexdigest(),
+                    "verified_at_ist": verified,
+                })
+                name = stem + ".freeze_receipt.json"
+                if source == "drive":
+                    drive.upsert_bytes("frozen", name, record.model_dump_json().encode())
+                else:
+                    (local / name).write_text(record.model_dump_json())
+        cloud_cache = local / "cloud-cache"
+        assert sync_frozen_history(drive, frozen_folder_id="frozen", frozen_dir=cloud_cache,
+                                   as_of_date=cutoff.date(), limit=1, parent_cutoff=cutoff) == 1
+        state = load_frozen_history(cloud_cache)
+        assert bool(state.parent_filename) == (case == "verified")
+        for directory, filenames, receipt in ((local, None, None), (cloud_cache, [state.parent_filename]
+                                              if state.parent_filename else [], state.parent_freeze)):
+            found = resolve_parent_evening_run(
+                expected_parent_date="2026-12-06", earliest_parent_date="2026-12-04",
+                archive_dir=directory, archive_filenames=filenames, drive_freeze=receipt, cutoff=cutoff,
+            )
+            assert found.found == (case == "verified")

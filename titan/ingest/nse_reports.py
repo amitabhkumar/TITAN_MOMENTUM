@@ -212,6 +212,15 @@ REG1_MAPS.update(
 )
 
 
+class NseAccessDenied(PermissionError):
+    """NSE explicitly declined the request."""
+
+
+def check_nse_access(url: str, status: int | None, title: str = "") -> None:
+    if status in (401, 403, 429) or "access denied" in title.casefold():
+        raise NseAccessDenied(f"NSE access denied: {url} (HTTP {status}, title={title!r})")
+
+
 def is_session(d: date) -> bool:
     from titan.common.calendar_gate import _load_calendar_year_metadata
 
@@ -219,6 +228,9 @@ def is_session(d: date) -> bool:
     if d.year not in covered_years:
         raise ValueError("CALENDAR_COVERAGE_MISSING: " + str(d))
     return d.isoformat() in SPECIAL or (d.weekday() < 5 and d.isoformat() not in HOLIDAYS)
+
+
+EOD_COLLECTION_TIME = time(20, 35)  # TITAN collection policy, not an exchange publication timestamp.
 
 
 def select_date(now: datetime, explicit: str | None = None) -> tuple[date, str]:
@@ -243,7 +255,7 @@ def select_date(now: datetime, explicit: str | None = None) -> tuple[date, str]:
             d -= timedelta(days=1)
     return d, (
         "PENDING_PUBLICATION_WINDOW"
-        if d == today and now.time() < time(20, 35)
+        if d == today and now.time() < EOD_COLLECTION_TIME
         else "ELIGIBLE_FOR_SINGLE_ATTEMPT"
     )
 
@@ -540,6 +552,7 @@ def filedate(name: str) -> date:
 def fetch_nse_all_reports(
     *,
     explicit_date: str | None = None,
+    now_ist: datetime | None = None,
     output_dir: Path = Path("data_local/staging/nse_reports"),
     watermark_ledger: WatermarkLedger | None = None,
     coverage_builder: NineRouteCoverageBuilder | None = None,
@@ -558,7 +571,7 @@ def fetch_nse_all_reports(
     )
 
     try:
-        target, publication_status = select_date(now, explicit_date)
+        target, publication_status = select_date(now_ist or now, explicit_date)
         manifest.update(
             requested_date=target.isoformat(),
             report_date=target.isoformat(),
@@ -566,17 +579,13 @@ def fetch_nse_all_reports(
         )
         if publication_status == "PENDING_PUBLICATION_WINDOW":
             manifest["status"] = "PENDING_PUBLICATION_WINDOW"
-            if watermark_ledger:
-                watermark_ledger.record_attempt(
-                    "NSE_REG1_RESTRICTIONS",
-                    status=RouteStatus.UNAVAILABLE,
-                    attempted_at_ist=now.isoformat(),
-                )
+            manifest["finished_at"] = now.isoformat()
+            (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
             if coverage_builder:
                 coverage_builder.record_route(
                     9,
                     status=RouteStatus.UNAVAILABLE,
-                    source="NSE All Reports (Pending 20:35 IST publication window)",
+                    source="NSE All Reports (Deferred to TITAN collection window)",
                 )
             return manifest
 
@@ -592,13 +601,19 @@ def fetch_nse_all_reports(
                 context = browser.new_context(accept_downloads=True)
                 page = context.new_page()
                 page.set_default_timeout(45000)
-                page.goto(PAGE, wait_until="domcontentloaded", timeout=60000)
-                page.locator(".reportCardSegmentDaily").filter(
-                    has_text=re.compile(r"\.csv$")
-                ).first.wait_for()
+                response = page.goto(PAGE, wait_until="domcontentloaded", timeout=60000)
+                manifest["reports_page"] = {
+                    "url": page.url,
+                    "status": response.status if response else None,
+                    "title": page.title(),
+                }
+                check_nse_access(**manifest["reports_page"])
                 body = page.locator("body").inner_text()
                 if re.search(r"access denied|verify you are human|captcha|request blocked", body, re.I):
                     raise RuntimeError("Site access restriction on NSE All Reports")
+                page.locator(".reportCardSegmentDaily").filter(
+                    has_text=re.compile(r"\.csv$")
+                ).first.wait_for()
 
                 inventory = page.locator(".card-body").evaluate_all(
                     """els=>els.map(e=>({

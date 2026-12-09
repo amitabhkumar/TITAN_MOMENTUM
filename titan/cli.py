@@ -175,18 +175,50 @@ def _load_prior_frozen_reports(frozen_dir: Path) -> list[TitanRunReport]:
     return reports
 
 
-def _serialize_route_matrix(cov_builder: NineRouteCoverageBuilder) -> list[dict[str, Any]]:
-    matrix = cov_builder.build_matrix()
-    serialized: list[dict[str, Any]] = []
-    for idx, entry in enumerate(matrix, start=1):
-        dumped = entry.model_dump(mode="json")
-        serialized.append(
-            {
-                "route_id": idx,
-                "status": entry.status.value,
-                "source": dumped.get("source") or dumped.get("source_used") or "",
-            }
+def _serialize_route_matrix(
+    cov_builder: NineRouteCoverageBuilder, summary: dict[str, Any],
+) -> list[dict[str, Any]]:
+    from titan.ingest.coverage import CANONICAL_NINE_ROUTES
+
+    # A dated BSE query and its page-one receipt describe one source, even when
+    # every row reconciles. The end of the ingest job is not the exchange cutoff.
+    steps = summary.get("steps", {})
+    bse = steps.get("bse_data") or steps.get("bse_postmarket_snapshots") or {}
+    manifest = bse.get("manifest", {})
+    filing_window = ""
+    for record in manifest.get("datasets", []):
+        if record.get("dataset") != "announcements" or record.get("status") != "VALIDATED_DATED_RECORDS":
+            continue
+        try:
+            last_day = date.fromisoformat(record["requested_report_date"])
+            first_day = date.fromisoformat(record.get("requested_from_date") or last_day.isoformat())
+            page_one = record["requests"][0]
+            received = datetime.fromisoformat(page_one["retrieved_at"])
+            if first_day > last_day or received.tzinfo is None or page_one["http_status"] != 200:
+                continue
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        filing_window = (
+            f"BSE query dates {first_day} through {last_day}. First page received "
+            f"{received.astimezone(IST).isoformat()}. Coverage through the scan cutoff unverified."
         )
+        if record.get("announcement_window_truncated") or manifest.get("date_plan", {}).get("announcement_window_truncated"):
+            filing_window += " Earlier dates in the planned overlap were outside the supported query window."
+
+    planned_scopes = {spec.route_id: spec.default_scope for spec in CANONICAL_NINE_ROUTES}
+    serialized: list[dict[str, Any]] = []
+    for entry in cov_builder.build_matrix():
+        row = entry.model_dump(mode="json", include={"route_id", "source", "window", "scope", "status"})
+        if entry.window == cov_builder.default_window:
+            row["window"] = "Source coverage window unverified"
+            if entry.scope == planned_scopes[entry.route_id]:
+                row["scope"] = f"Planned scope: {entry.scope}"
+            if entry.status == RouteStatus.DONE:
+                row["status"] = RouteStatus.PARTIAL.value
+            if entry.route_id == 5 and filing_window and entry.status != RouteStatus.UNAVAILABLE:
+                row["window"] = filing_window
+                row["scope"] = "BSE corporate-announcement metadata across all categories"
+        serialized.append(row)
     return serialized
 
 
@@ -202,11 +234,33 @@ def _load_staged_route_coverage(
         return False
     try:
         items = json.loads(cov_file.read_text(encoding="utf-8"))
+        if not isinstance(items, list) or not items:
+            raise ValueError("Missing route records")
+        staged = NineRouteCoverageBuilder(default_window="Source coverage window unverified")
+        seen: set[int] = set()
         for item in items:
             route_id = int(item["route_id"])
+            if route_id in seen:
+                raise ValueError(f"Duplicate route {route_id}")
+            seen.add(route_id)
             status = RouteStatus(item["status"])
-            source = str(item.get("source") or f"Staged {ingest_job}")
-            cov_builder.record_route(route_id, status=status, source=source)
+            source = item["source"]
+            # Older receipts recorded just the route, source and status.
+            window = (item.get("window") or "").strip()
+            scope = (item.get("scope") or "").strip()
+            if status == RouteStatus.DONE and not (window and scope):
+                status = RouteStatus.PARTIAL
+            staged.record_route(
+                route_id, status=status, source=source, window=window,
+                scope=scope or "Source scope unverified",
+            )
+        # Only publish after validating the full receipt, including its last row.
+        for entry in staged.build_matrix():
+            if entry.route_id in seen:
+                cov_builder.record_route(
+                    entry.route_id, status=entry.status, source=entry.source,
+                    window=entry.window, scope=entry.scope,
+                )
         return True
     except Exception as exc:
         logger.warning("Failed to load staged route coverage '%s': %s", cov_file, exc)
@@ -220,10 +274,11 @@ def _run_ingest_job(
     watermark_ledger: WatermarkLedger,
     staging_dir: Path = DEFAULT_STAGING_DIR,
     connectors_override: dict[str, ConnectorFn] | None = None,
+    now_ist: datetime | None = None,
 ) -> int:
     mode = JOB_TO_MODE[job]
-    gate = evaluate_calendar_gate(mode, target_date)
-    now_ist = datetime.now(IST)
+    now_ist = now_ist or datetime.now(IST)
+    gate = evaluate_calendar_gate(mode, target_date or now_ist.date().isoformat())
 
     watermark_ledger.record_attempt(
         "EXCHANGE_CALENDAR",
@@ -232,19 +287,11 @@ def _run_ingest_job(
         overlap_minutes=0,
     )
 
-    if not gate.is_trading_day and job != "ingest-weekly":
-        completed_gate = mark_completed(gate)
-        logger.info(
-            "SOP-02 Non-Trading Session (%s): %s | Market-data watermarks untouched.",
-            completed_gate.session_date,
-            completed_gate.notes,
-        )
-        return 0
-
     cov_builder = NineRouteCoverageBuilder(default_window=gate.cutoff_time_ist)
     summary = run_ingest_job(
         job,
         explicit_date=target_date,
+        is_trading_day=gate.is_trading_day,
         staging_root=staging_dir,
         watermark_ledger=watermark_ledger,
         coverage_builder=cov_builder,
@@ -256,7 +303,7 @@ def _run_ingest_job(
     cov_dir = staging_dir / job / gate.session_date
     cov_dir.mkdir(parents=True, exist_ok=True)
     (cov_dir / "routes_coverage.json").write_text(
-        json.dumps(_serialize_route_matrix(cov_builder), indent=2) + "\n",
+        json.dumps(_serialize_route_matrix(cov_builder, summary), indent=2) + "\n",
         encoding="utf-8",
     )
 
@@ -270,7 +317,7 @@ def _run_ingest_job(
         completed_gate.start_time_ist,
         completed_gate.completion_time_ist,
     )
-    return 0 if summary["status"] in ("COMPLETE", "PRELIMINARY") else 1
+    return 0 if summary["status"] in ("COMPLETE", "PRELIMINARY", "NO_SESSION") else 1
 
 
 def _run_formal_pipeline_job(
@@ -316,6 +363,7 @@ def _run_formal_pipeline_job(
         history.freeze_records = list(by_name.values())
     history_notes: list[str] = []
     recall_unavailable_reason = ""
+    recall_prices_pending = False
     missing_morning_parent = False
     if history is not None and (history.unknown_json or history.unknown_pdf or history.unindexed):
         history_notes.append(
@@ -323,50 +371,36 @@ def _run_formal_pipeline_job(
             f"{len(history.unknown_json)} unknown JSON freeze states and {len(history.unknown_pdf)} unknown PDF states."
         )
 
-    cov_builder = NineRouteCoverageBuilder(default_window=gate.cutoff_time_ist)
-    if not gate.is_trading_day and mode != RunMode.WEEKLY_REVIEW:
-        for route_id in range(1, 10):
-            cov_builder.record_route(
-                route_id,
-                status=RouteStatus.DONE,
-                source=f"Exchange Calendar Gate ({gate.notes})",
-            )
-    elif mode == RunMode.WEEKLY_REVIEW:
-        for route_id in range(1, 10):
-            cov_builder.record_route(
-                route_id,
-                status=RouteStatus.DONE,
-                source="Append-Only V3.0 Outcome, Recall, Failure & Freeze Ledgers",
-            )
-    else:
-        paired_ingest = PIPELINE_TO_INGEST_JOB.get(job)
-        if paired_ingest:
-            loaded = _load_staged_route_coverage(
-                cov_builder,
-                staging_dir=staging_dir,
-                ingest_job=paired_ingest,
-                session_date=session_date,
-            )
-            if loaded:
-                logger.info(
-                    "SOP-04 Loaded staged route coverage from '%s' for %s.",
-                    paired_ingest,
-                    session_date,
-                )
-        # Unrecorded or failed routes remain fail-closed Unavailable -> PRELIMINARY (SOP-04)
-
+    cov_builder = NineRouteCoverageBuilder(default_window="Source coverage window unverified")
+    paired_ingest = PIPELINE_TO_INGEST_JOB.get(job)
+    if paired_ingest:
+        _load_staged_route_coverage(
+            cov_builder, staging_dir=staging_dir, ingest_job=paired_ingest, session_date=session_date,
+        )
     routes_matrix = cov_builder.build_matrix()
     completeness = determine_report_completeness(routes_matrix, pending_items=[])
 
-    # Phase 4: Hydrate staged exchange data for live trading sessions
+    discovery_mode = mode in (RunMode.EVENING_DISCOVERY, RunMode.MORNING_SCAN)
+    closed_discovery = discovery_mode and not gate.is_trading_day
+    observed_cutoff = min(now_ist, datetime.fromisoformat(gate.cutoff_time_ist))
+    if not gate.is_trading_day and mode == RunMode.POST_MARKET_REVIEW:
+        history_notes.append("No trading session. No same-day returns or missed-mover outcomes are due.")
+
     staged_data = None
-    paired_ingest = PIPELINE_TO_INGEST_JOB.get(job)
-    if gate.is_trading_day and paired_ingest:
+    if paired_ingest and (gate.is_trading_day or closed_discovery):
         staged_data = load_staged_session_data(
             staging_root=staging_dir,
             ingest_job=paired_ingest,
             session_date=session_date,
+            closed_session_cutoff=observed_cutoff if closed_discovery else None,
+            disclosure_cutoff=observed_cutoff if discovery_mode else None,
+            **({"price_cutoff": observed_cutoff} if mode == RunMode.POST_MARKET_REVIEW else {}),
         )
+        if closed_discovery:
+            history_notes.append(
+                f"Closed-session discovery targets {next_trading_day(session_date)}. "
+                "Price context requires the last eligible completed session."
+            )
         if staged_data.loaded_sources:
             logger.info(
                 "Phase 4 Staged Data (%s) | sources=%d | unique_issuers=%d | deals=%d | bse_ann=%d",
@@ -382,12 +416,24 @@ def _run_formal_pipeline_job(
         triage = run_discovery_triage(
             staged_data, session_date=session_date, run_id=run_id,
             reviews=load_bse_filing_reviews(staging_dir.parent / "processed"),
-            cutoff=min(now_ist, datetime.fromisoformat(gate.cutoff_time_ist)),
+            cutoff=observed_cutoff,
             observed_at=now_ist,
+            include_momentum=gate.is_trading_day,
         )
         if triage.momentum_scan is not None:
             routes_matrix = momentum_route_coverage(routes_matrix, triage.momentum_scan)
+        filings = staged_data.bse_announcement_evidence
+        filing_status = filings.get("status", "UNAVAILABLE")
+        if filing_status not in {"VERIFIED_EXPORT", "VERIFIED_ZERO"}:
+            event_route = next(r for r in routes_matrix if r.route_id == 5)
+            if closed_discovery and filing_status == "UNAVAILABLE":
+                event_route.status = RouteStatus.UNAVAILABLE
+            elif event_route.status == RouteStatus.DONE:
+                event_route.status = RouteStatus.PARTIAL
+            event_route.source += " | BSE filings: " + filings.get("reason", "No staged announcement evidence.")
         completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
+        if staged_data.price_load_errors:
+            completeness = ReportCompleteness.PRELIMINARY
         logger.info(
             "Phase 5A Discovery Triage | raw=%d | unique=%d | routine=%d | headline=%d | flagged=%d | pending=%d",
             triage.accounting.raw_items,
@@ -399,7 +445,7 @@ def _run_formal_pipeline_job(
         )
 
     # SOP-19: Build same-cutoff RVOL20 baseline for next trading session strictly before its pre-open cutoff
-    if mode == RunMode.EVENING_DISCOVERY and staged_data and staged_data.loaded_sources:
+    if gate.is_trading_day and mode == RunMode.EVENING_DISCOVERY and staged_data and staged_data.loaded_sources:
         next_session = next_trading_day(session_date)
         next_gate = evaluate_calendar_gate(RunMode.MORNING_SCAN, next_session)
         cutoff_dt = datetime.fromisoformat(next_gate.cutoff_time_ist)
@@ -425,15 +471,19 @@ def _run_formal_pipeline_job(
     # SOP-17: Top-20 missed-mover recall once official EOD Bhavcopies are staged (16:02 post-market or 20:45 evening)
     recall_rep = None
     if mode in (RunMode.POST_MARKET_REVIEW, RunMode.EVENING_DISCOVERY) and gate.is_trading_day:
-        if mode == RunMode.EVENING_DISCOVERY and staged_data and staged_data.loaded_sources:
-            recall_source = staged_data
-        else:
+        recall_source = staged_data
+        if mode == RunMode.POST_MARKET_REVIEW:
             eod_staged = load_staged_session_data(
-                staging_root=staging_dir,
-                ingest_job="ingest-eod",
-                session_date=session_date,
+                staging_root=staging_dir, ingest_job="ingest-eod", session_date=session_date,
+                price_cutoff=observed_cutoff,
             )
-            recall_source = eod_staged if eod_staged.loaded_sources else staged_data
+            if eod_staged.nse_equity_rows and eod_staged.bse_equity_rows:
+                recall_source = eod_staged
+            elif not (staged_data and staged_data.nse_equity_rows and staged_data.bse_equity_rows):
+                recall_source = None
+                recall_prices_pending = True
+                recall_unavailable_reason = "Both exchange closes were not verified by the post-market cutoff."
+                history_notes.append(recall_unavailable_reason)
         market_entries = recall_source.build_market_mover_entries() if recall_source else []
         if history is not None and history.missing_target:
             recall_unavailable_reason = (
@@ -466,21 +516,21 @@ def _run_formal_pipeline_job(
 
     # Morning continuity check (SOP-13)
     if mode == RunMode.MORNING_SCAN and gate.is_trading_day:
-        prev_day = previous_trading_day(session_date)
-        logger.info("SOP-13 Morning Continuity | session=%s | expected_parent_evening=%s", session_date, prev_day)
-        if history is None:
-            parent_res = resolve_parent_evening_run(expected_parent_date=prev_day, archive_dir=frozen_storage.base_dir)
-        else:
-            parents = []
-            if history.parent_filename:
-                parent_file = frozen_storage.base_dir / history.parent_filename
-                parents.append(TitanRunReport.model_validate_json(parent_file.read_bytes()))
-            parent_res = resolve_parent_evening_run(expected_parent_date=prev_day, candidate_reports=parents)
-        if not parent_res.found:
+        previous_evening = (date.fromisoformat(session_date) - timedelta(days=1)).isoformat()
+        # A synced manifest is authoritative. Stale files in a warm local cache cannot fill a gap.
+        archive_filenames = None
+        if history is not None:
+            archive_filenames = [history.parent_filename] if history.parent_filename and history.parent_freeze else []
+        parent_res = resolve_parent_evening_run(
+            expected_parent_date=previous_evening, earliest_parent_date=previous_trading_day(session_date),
+            archive_dir=frozen_storage.base_dir, archive_filenames=archive_filenames,
+            cutoff=observed_cutoff, drive_freeze=history.parent_freeze if history is not None else None,
+        )
+        logger.info("SOP-13 Morning Continuity | session=%s | parent=%s", session_date, parent_res.parent_run_id)
+        if parent_res.continuity_warning:
             logger.warning("%s", parent_res.continuity_warning)
-            if history is not None:
-                missing_morning_parent = True
-                history_notes.append(parent_res.continuity_warning)
+            missing_morning_parent = True
+            history_notes.append(parent_res.continuity_warning)
         pre_open = PreOpenObservation(
             cutoff_time_ist=gate.cutoff_time_ist,
             pre_open_observed=False,
@@ -521,17 +571,18 @@ def _run_formal_pipeline_job(
             week_end_date=week_end,
             all_session_dates=all_dates,
             all_observations=observations,
-            all_baselines=[],
-            all_recall_reports=[],
+            all_baselines=None,
+            all_recall_reports=None,
             all_failures=all_failures,
             all_freeze_records=prior_records,
             unknown_json=frozenset(history.unknown_json) if history is not None else frozenset(),
             unknown_pdf=frozenset(unknown_pdf),
             unindexed=frozenset(history.unindexed) if history is not None else frozenset(),
         )
+        history_notes.extend(weekly_report.unavailable_inputs)
         weekly_ledger.append_report(weekly_report)
         logger.info(
-            "SOP-19 Weekly Review Saved | tier=%s | calls=%d | opps=%d | sessions=%d",
+            "SOP-19 Weekly Review Saved | tier=%s | calls=%d | opps=%s | sessions=%d",
             weekly_report.governance_floors.governance_tier,
             weekly_report.governance_floors.cumulative_pre_open_scored,
             weekly_report.governance_floors.cumulative_top20_opportunities,
@@ -615,6 +666,7 @@ def _run_formal_pipeline_job(
         failure_ledger=failure_ledger,
         recall_report=recall_rep,
         recall_unavailable_reason=recall_unavailable_reason,
+        recall_prices_pending=recall_prices_pending,
         frozen_history=history,
         outstanding_pdfs=outstanding,
     )
@@ -742,8 +794,8 @@ def dispatch(
         logger.info("Dry-run verified for job='%s' (%s).", job, VALID_JOBS[job])
         return 0
 
-    # An unattended ingest and its following pipeline must share the same IST session.
-    target_date = target_date or start_ist.date().isoformat()
+    # Keep the report session fixed. Only a caller-supplied --date overrides exchange date selection.
+    session_date = target_date or start_ist.date().isoformat()
     drive_sync: GoogleDriveStateSync | None = None
     gdrive_cfg = GDriveConfig.from_env()
     if gdrive_cfg is not None:
@@ -759,7 +811,7 @@ def dispatch(
             staging_dir=staging_dir,
         )
         pipeline_job = SEQUENTIAL_JOBS[job][1] if job in SEQUENTIAL_JOBS else job
-        gate = evaluate_calendar_gate(JOB_TO_MODE[pipeline_job], target_date)
+        gate = evaluate_calendar_gate(JOB_TO_MODE[pipeline_job], session_date)
         drive_sync.sync_down(
             job=job, session_date=gate.session_date, is_trading_day=gate.is_trading_day,
             cutoff=min(start_ist, datetime.fromisoformat(gate.cutoff_time_ist)),
@@ -791,6 +843,7 @@ def dispatch(
             ingest_rc = _run_ingest_job(
                 ingest_job,
                 target_date,
+                now_ist=start_ist,
                 watermark_ledger=watermark_ledger,
                 staging_dir=staging_dir,
             )
@@ -804,7 +857,7 @@ def dispatch(
                 )
             pipeline_rc = _run_formal_pipeline_job(
                 pipeline_job,
-                target_date,
+                session_date,
                 watermark_ledger=watermark_ledger,
                 frozen_storage=frozen_storage,
                 pdf_storage=pdf_storage,
@@ -819,6 +872,7 @@ def dispatch(
             return _run_ingest_job(
                 job,
                 target_date,
+                now_ist=start_ist,
                 watermark_ledger=watermark_ledger,
                 staging_dir=staging_dir,
             )
@@ -826,7 +880,7 @@ def dispatch(
         if job.startswith("pipeline-"):
             return _run_formal_pipeline_job(
                 job,
-                target_date,
+                session_date,
                 watermark_ledger=watermark_ledger,
                 frozen_storage=frozen_storage,
                 pdf_storage=pdf_storage,
@@ -838,7 +892,7 @@ def dispatch(
 
         return _run_manual_command(
             job,
-            target_date,
+            session_date,
             ticker,
             watermark_ledger=watermark_ledger,
             outcome_ledger=outcome_ledger,

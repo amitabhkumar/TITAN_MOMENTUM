@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 import csv
 import datetime as dt
+import hashlib
 import io
 import json
 from dataclasses import dataclass, field
@@ -19,12 +20,15 @@ from pathlib import Path
 from typing import Any
 from zipfile import BadZipFile
 
+from titan.common.calendar_gate import IST, previous_trading_day
 from titan.features.universe import UniverseRegistry
+from titan.ingest.bse_data import official as official_bse_url
 from titan.ingest.bse_bhavcopy import (
     BseUdiffEquityRow,
     parse_bse_udiff_bhavcopy,
     populate_universe_from_bse_bhavcopy,
 )
+from titan.ingest.prior_close import checked_price_file
 from titan.ingest.nse_access import reconciled_record_to_access_status
 from titan.ingest.nse_deals import NseDealRow, parse_nse_deals_csv
 from titan.ingest.nse_market_data import (
@@ -32,10 +36,12 @@ from titan.ingest.nse_market_data import (
     NseIndexCloseRow,
     parse_equity_delivery_csv,
     parse_indices_close_csv,
+    validate as validate_nse_market_data,
 )
 from titan.ingest.reference_data import populate_universe_from_equity_l
 from titan.outcomes.recall import MarketMoverEntry
 from titan.pipeline.weekly import PreCutoffBaselineCandidate
+from titan.storage.eod_history import bundle_paths, session_window, verified_eod_members
 from titan.schemas.momentum import MomentumEvidence
 from titan.schemas.sop_v3_models import AccessStatus, MarketAndSectorContext, PeerReturnWindow, SecurityIdentifier
 
@@ -62,6 +68,8 @@ class StagedSessionData:
     momentum_by_listing: dict[tuple[str, str, str, str, str], MomentumEvidence] = field(default_factory=dict)
 
     price_load_errors: list[str] = field(default_factory=list)
+    closed_bse_corporate_actions: dict[str, Any] | None = None
+    bse_announcement_evidence: dict[str, Any] = field(default_factory=dict)
 
     def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
         """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
@@ -221,18 +229,6 @@ def _first_match(directory: Path, pattern: str) -> Path | None:
     return matches[-1] if matches else None
 
 
-def _latest_prior_eod_dir(staging_root: Path, session_date: str) -> Path | None:
-    eod_root = staging_root / "ingest-eod"
-    if not eod_root.exists():
-        return None
-    candidates = [
-        d
-        for d in sorted(eod_root.iterdir())
-        if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name) and d.name < session_date
-    ]
-    return candidates[-1] if candidates else None
-
-
 def _first_match_in_dirs(dirs: list[Path], subdir: str, pattern: str) -> Path | None:
     for base in dirs:
         hit = _first_match(base / subdir, pattern)
@@ -241,18 +237,187 @@ def _first_match_in_dirs(dirs: list[Path], subdir: str, pattern: str) -> Path | 
     return None
 
 
-def _read_equity_prices(path: Path, parser, data: StagedSessionData):
-    try:
-        rows = parser(path.read_bytes())
-    except (OSError, UnicodeError, ValueError, KeyError, AttributeError, csv.Error, BadZipFile) as exc:
-        if data.staging_dir.parent.name not in {"ingest-eod", "ingest-morning"}:
-            raise
-        issue = f"Could not read staged equity data {path.name}: {exc}"
+def _read_session_prices(
+    dirs: list[Path], relative_path: str, day: dt.date, parser, label: str, data: StagedSessionData, cutoff: dt.datetime | None = None,
+):
+    """Use the dated file only when its contents also match the expected trading session."""
+    # A current recovery attempt explicitly supersedes leftover files on a warm worker.
+    summary_path = data.staging_dir / "ingest_summary.json"
+    morning = data.staging_dir.parent.name == "ingest-morning"
+    receipt_sha = None
+    if data.staging_dir.parent.name == "ingest-eod" and summary_path.is_file():
+        try:
+            receipt = json.loads(summary_path.read_bytes())
+            feed = {parse_equity_delivery_csv: "NSE_BHAVCOPY_EOD", parse_bse_udiff_bhavcopy: "BSE_BHAVCOPY_EOD",
+                    parse_indices_close_csv: "NSE_INDEX_CLOSES"}[parser]
+            if (receipt.get("date_tag") == data.session_date and receipt.get("job") == "ingest-eod"
+                    and feed in receipt.get("deferred_feeds", {})):
+                data.price_load_errors.append(f"{label} on {day}: deferred to the evening collection")
+                return {} if parser is parse_indices_close_csv else []
+        except (ValueError, AttributeError, OSError, TypeError) as exc:
+            data.price_load_errors.append(f"{label} on {day}: unreadable ingest summary ({exc})")
+            return {} if parser is parse_indices_close_csv else []
+    if morning and summary_path.is_file():
+        try:
+            summary = json.loads(summary_path.read_bytes())
+            if summary.get("date_tag") != data.session_date or summary.get("job") != "ingest-morning":
+                raise ValueError("wrong morning ingest summary")
+            step = summary["steps"].get(Path(relative_path).parent.name)
+            if step is not None:
+                manifest = step["manifest"]
+                if manifest["report_date"] != str(day):
+                    raise ValueError("wrong recovered session")
+                [row] = [r for r in manifest["files"].values() if r["file"] == Path(relative_path).name]
+                if row["status"] not in ("REUSED", "DOWNLOADED"):
+                    raise ValueError(row.get("reason", "acquisition unavailable"))
+                receipt_sha = row["sha256"]
+                dirs = [data.staging_dir]
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            data.price_load_errors.append(f"{label} on {day}: unverified morning acquisition ({exc})")
+            return {} if parser is parse_indices_close_csv else []
+    errors = []
+    for directory in dirs:
+        path = directory / relative_path
+        try:
+            if cutoff is None:
+                raw = path.read_bytes()
+            else:
+                kinds = {parse_indices_close_csv: "indices", parse_bse_udiff_bhavcopy: "bse",
+                         parse_equity_delivery_csv: "equity_delivery"}
+                raw, _ = checked_price_file(path.parent, path.name, kinds[parser], day, cutoff)
+            if receipt_sha is not None and receipt_sha != hashlib.sha256(raw).hexdigest():
+                raise ValueError("morning acquisition checksum mismatch")
+            if parser is parse_indices_close_csv:
+                # Check every row before the index parser collapses duplicate index names.
+                validate_nse_market_data(raw, "indices", day)
+            rows = parser(raw)
+            observations = rows.values() if isinstance(rows, dict) else rows
+            if not rows or any(row.session_date != day.isoformat() for row in observations):
+                raise ValueError(f"empty file or source rows outside expected session {day}")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, csv.Error, BadZipFile) as exc:
+            errors.append(f"{path.name}: {exc}")
+            continue
+        data.loaded_sources.append(path.name)
+        return rows
+    if data.staging_dir.parent.name in {"ingest-eod", "ingest-morning"}:
+        detail = "; ".join(errors) or "dated file missing"
+        issue = f"Could not read staged equity data for {label} on {day}: {detail}"
         data.price_load_errors.append(issue)
         logger.warning("%s", issue)
-        return []
-    data.loaded_sources.append(path.name)
-    return rows
+    return {} if parser is parse_indices_close_csv else []
+
+
+def _announcement_receipt(folder: Path, *, require_summary_step: bool = False) -> dict | None:
+    # A failure before the dataset starts can leave an old dataset manifest on disk.
+    summary_path = folder.parent.parent / "ingest_summary.json"
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_bytes())
+        step = summary.get("steps", {}).get(folder.parent.name)
+        if step is not None or require_summary_step:
+            records = (step or {}).get("manifest", {}).get("datasets", [])
+            return next((r for r in records if r.get("dataset") == "announcements"), {})
+    parent_manifest = folder.parent / "manifest.json"
+    if parent_manifest.is_file():
+        records = json.loads(parent_manifest.read_bytes()).get("datasets", [])
+        return next((r for r in records if r.get("dataset") == "announcements"), {})
+    manifest = folder / "manifest.json"
+    if manifest.is_file():
+        record = json.loads(manifest.read_bytes())
+        if not isinstance(record, dict):
+            raise ValueError("invalid announcement manifest")
+        return record
+    return None
+
+
+def _load_bse_announcements(
+    folder: Path, data: StagedSessionData, *, cutoff: dt.datetime | None = None, allow_legacy: bool = True,
+) -> None:
+    evidence = data.bse_announcement_evidence
+    if cutoff is not None:
+        evidence.update(status="UNAVAILABLE", source_rows=None, reason="No staged BSE announcement export for this scan.")
+    if not folder.is_dir():
+        return
+    canonical = re.compile(r"announcements(?:_part[0-9]{3})?\.json")
+    try:
+        receipt = _announcement_receipt(folder, require_summary_step=cutoff is not None)
+        if cutoff is not None:
+            if cutoff.utcoffset() is None:
+                raise ValueError("timezone missing from the announcement cutoff")
+            if receipt is None and not allow_legacy:
+                raise ValueError("missing announcement receipt for the requested date")
+            if receipt and receipt.get("requested_report_date") != data.session_date:
+                raise ValueError("announcement receipt does not cover the requested date")
+        if receipt is None:  # Older staging directories without receipts.
+            paths = sorted(p for p in folder.iterdir() if canonical.fullmatch(p.name))
+            files = {p.name: None for p in paths}
+            if "announcements.json" in files and len(files) > 1:
+                raise ValueError("ambiguous single and multipart announcement exports")
+        else:
+            if receipt.get("status") != "VALIDATED_DATED_RECORDS":
+                if cutoff is not None:
+                    evidence["reason"] = f"BSE announcement acquisition status: {receipt.get('status') or 'unknown'}"
+                return
+            expected = receipt["expected_rows"]
+            if type(expected) is not int or expected < 0 or expected != receipt.get("captured_unique_rows"):
+                raise ValueError("captured count differs from exchange count")
+            files = {
+                f["file"]: f["sha256"]
+                for export in receipt.get("exports", [])
+                for f in export["files"]
+                if canonical.fullmatch(f["file"])
+            }
+        rows = []
+        for name, checksum in files.items():
+            raw = (folder / name).read_bytes()
+            if receipt is not None and hashlib.sha256(raw).hexdigest() != checksum:
+                raise ValueError(f"receipt checksum mismatch for {name}")
+            part = json.loads(raw)
+            if not isinstance(part, list) or not all(isinstance(row, dict) for row in part):
+                raise ValueError(f"invalid announcement rows in {name}")
+            rows.extend(part)
+        if receipt is not None and len(rows) != expected:
+            raise ValueError("exported row count differs from exchange count")
+    except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+        if cutoff is not None:
+            evidence["reason"] = str(exc)
+        logger.warning("Skipping unverified BSE announcements in %s: %s", folder, exc)
+        return
+    if cutoff is not None:
+        included = []
+        untimed = after_cutoff = 0
+        for row in rows:
+            published = _announcement_public_time(row)
+            if published is None:
+                untimed += 1
+            elif published > cutoff:
+                after_cutoff += 1
+            else:
+                included.append(row)
+        evidence.clear()
+        evidence.update(status="VERIFIED_EXPORT" if rows else "VERIFIED_ZERO", source_rows=len(rows),
+                        excluded_unknown_time=untimed, excluded_after_cutoff=after_cutoff,
+                        public_by_cutoff=len(included), cutoff=cutoff.isoformat())
+        if untimed:
+            evidence.update(status="PARTIAL", reason="Publication time could not be verified for some filings.")
+        if receipt is None:
+            evidence.update(status="UNVERIFIED_SOURCE", source_rows=None,
+                            reason="Legacy staging has no acquisition receipt or confirmed exchange count.")
+        rows = included
+    data.bse_announcements.extend(rows)
+    data.loaded_sources.extend(files)
+
+
+def _announcement_public_time(row: dict) -> dt.datetime | None:
+    value = str(row.get("DissemDT") or row.get("NEWS_DT") or row.get("DT_TM") or "")
+    if not re.search(r"[T ]\d{2}:\d{2}", value):
+        return None
+    try:
+        published = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return published if published.tzinfo else published.replace(tzinfo=IST)
 
 
 def _index_bse_announcements(data: StagedSessionData, master: Path | None) -> None:
@@ -308,26 +473,166 @@ def _index_bse_announcements(data: StagedSessionData, master: Path | None) -> No
     data.loaded_sources.append(str(master.relative_to(data.staging_dir.parent.parent)))
 
 
+def _closed_corporate_actions(data: StagedSessionData, cutoff: dt.datetime) -> dict[str, Any]:
+    # These records are dated by ex-date. Only the receipt establishes when they were known.
+    snapshot = {"source": "BSE corporate actions", "scope": "Ex-dates from scan date through 30 days ahead"}
+    try:
+        run = json.loads((data.staging_dir / "ingest_summary.json").read_bytes())
+        if run["date_tag"] != data.session_date or run.get("is_trading_day") is not False:
+            raise ValueError("no matching closed-session ingest")
+        items = run["steps"]["bse_data"].get("manifest", {}).get("datasets", [])
+        matches = [r for r in items if r.get("dataset") == "corporate_actions"]
+        if len(matches) != 1 or matches[0].get("status") != "VALIDATED_DATED_RECORDS":
+            raise ValueError("no validated corporate-action snapshot")
+        rec = matches[0]
+        if rec.get("requested_report_date") != data.session_date or rec.get("window_dates_match") is not True:
+            raise ValueError("unverified snapshot date or ex-date window")
+        receipt, = rec["requests"]
+        stamp = dt.datetime.fromisoformat(receipt["retrieved_at"])
+        if (stamp.utcoffset() is None or stamp.astimezone(IST).date().isoformat() != data.session_date
+                or stamp > cutoff):
+            raise ValueError("snapshot unavailable by scan cutoff")
+        if (receipt.get("http_status") != 200 or receipt["file"] != "corporate_actions_window.json"
+                or not official_bse_url(receipt["url"])):
+            raise ValueError("missing successful official source receipt")
+        raw = (data.staging_dir / "bse_data/corporate_actions" / receipt["file"]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
+            raise ValueError("snapshot checksum mismatch")
+        payload = json.loads(raw)
+        rows = payload["Table"] if isinstance(payload, dict) else payload
+        if not isinstance(rows, list) or len(rows) != rec["exports"][0]["rows"]:
+            raise ValueError("source row count mismatch")
+        start = dt.date.fromisoformat(data.session_date)
+        end = start + dt.timedelta(days=30)
+        expected_window = {"field": "Ex Date", "from": (start - dt.timedelta(days=370)).isoformat(),
+                           "to": end.isoformat()}
+        if rec.get("requested_action_window") != expected_window:
+            raise ValueError("unexpected source ex-date window")
+        upcoming = []
+        for row in rows:
+            ex_date = dt.datetime.strptime(str(row["exdate"]), "%Y%m%d").date()
+            if start <= ex_date <= end:
+                code, purpose = str(row["scrip_code"] or "").strip(), str(row["Purpose"] or "").strip()
+                if not code or not purpose:
+                    raise ValueError("missing BSE scrip code or action purpose")
+                upcoming.append({"scrip_code": code, "ex_date": ex_date.isoformat(), "purpose": purpose})
+        data.loaded_sources.append(receipt["file"])
+        return {**snapshot, "status": "Available", "observed_at": receipt["retrieved_at"],
+                "source_url": receipt["url"], "source_rows": len(rows), "through_ex_date": end.isoformat(),
+                "total_count": len(upcoming), "rows": upcoming}
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
+        return {**snapshot, "status": "Unavailable", "reason": str(exc), "total_count": None, "rows": []}
+
+
+def _load_closed_session_context(data: StagedSessionData, cutoff: dt.datetime) -> None:
+    """Use one confirmed prior close for context. Disclosures belong to the run-date directory."""
+    if cutoff.utcoffset() is None:
+        raise ValueError("Closed-session context requires a timezone-aware cutoff")
+    _load_bse_announcements(data.staging_dir / "bse_data/announcements", data, cutoff=cutoff, allow_legacy=False)
+    data.closed_bse_corporate_actions = _closed_corporate_actions(data, cutoff)
+    root = data.staging_dir.parent.parent
+    days = session_window(dt.date.fromisoformat(data.session_date) - dt.timedelta(days=1), 1)
+    if not days:
+        data.price_load_errors.append(f"{data.session_date}: previous normal trading session unconfirmed")
+        return
+    day = dt.date.fromisoformat(previous_trading_day(data.session_date))
+    if day != days[0]:
+        data.price_load_errors.append(
+            f"{day}: last trading session was a special session; a verified special-session close is unavailable"
+        )
+        return
+    local = root / "ingest-eod" / str(day)
+    shadow = root.parent / "eod_history"
+    receipt = shadow / ".restore.json"
+    window = None
+    errors = (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error, BadZipFile)
+    if receipt.is_file():
+        try:
+            restored = json.loads(receipt.read_bytes())
+            mode = "morning" if data.staging_dir.parent.name == "ingest-morning" else "evening"
+            if restored["job_session_date"] == data.session_date and restored["mode"] == mode:
+                if (dt.datetime.fromisoformat(restored["cutoff"]) > cutoff
+                        or restored["window"]["signal_session"] != str(day)):
+                    raise ValueError("restore date or cutoff mismatch")
+                window = restored["window"]
+        except errors as exc:
+            data.price_load_errors.append(f"{day}: invalid EOD restore receipt ({exc})")
+            return
+
+    for exchange in ("BSE", "NSE"):
+        try:
+            directory = local
+            if window is not None:
+                issue = window["missing"].get(str(day), {}).get(exchange)
+                if issue:
+                    raise ValueError(issue)
+                directory = shadow / exchange / str(day)
+            available, members = verified_eod_members(directory, exchange)
+            if available > cutoff:
+                raise ValueError("EOD acquisition arrived after cutoff")
+            price = bundle_paths(day, exchange)[0]
+            if exchange == "BSE":
+                data.bse_equity_rows = parse_bse_udiff_bhavcopy(members[price])
+            else:
+                data.nse_equity_rows = parse_equity_delivery_csv(members[price])
+                populate_universe_from_equity_l(
+                    members["reference_data/EQUITY_L.csv"], data.universe,
+                    bse_known_isins={row.isin for row in data.bse_equity_rows},
+                )
+                data.loaded_sources.append(f"{day}/reference_data/EQUITY_L.csv")
+            data.loaded_sources.append(f"{day}/{price}")
+        except errors as exc:
+            data.price_load_errors.append(f"{day} {exchange}: prior close unavailable ({exc})")
+    populate_universe_from_bse_bhavcopy(
+        data.bse_equity_rows, data.universe, nse_known_isins=set(data.universe._by_isin),
+    )
+    _index_bse_announcements(data, None)
+
+    market = local / "nse_market_data"
+    index_name = f"ind_close_all_{day:%d%m%Y}.csv"
+    try:
+        if window and window.get("index_gap"):
+            raise ValueError(window["index_gap"])
+        body = (market / index_name).read_bytes()
+        manifest = json.loads((market / "manifest.json").read_bytes())
+        acquired = dt.datetime.fromisoformat(manifest["finished_at"])
+        matches = [r for r in manifest["datasets"] if r.get("file") == index_name]
+        info = validate_nse_market_data(body, "indices", day)
+        if (manifest.get("report_date") != str(day) or len(matches) != 1
+                or matches[0].get("status") != "VALIDATED_DATED_CSV" or matches[0].get("sha256") != info["sha256"]
+                or not dt.datetime.combine(day, dt.time(15, 30), IST) <= acquired <= cutoff):
+            raise ValueError("invalid index close receipt, checksum or acquisition time")
+        data.indices = parse_indices_close_csv(body)
+        if not data.indices:
+            raise ValueError("no readable index closes")
+        data.loaded_sources.append(f"{day}/nse_market_data/{index_name}")
+    except errors as exc:
+        data.price_load_errors.append(f"{day} NSE indices: prior close unavailable ({exc})")
+
+
 def load_staged_session_data(
     *,
     staging_root: Path,
     ingest_job: str,
     session_date: str,
+    closed_session_cutoff: dt.datetime | None = None,
+    disclosure_cutoff: dt.datetime | None = None,
+    price_cutoff: dt.datetime | None = None,
 ) -> StagedSessionData:
     """
     Load all available staged exchange CSV/JSON files for `(ingest_job, session_date)`.
     Missing optional files are skipped cleanly so partial-ingest sessions remain inspectable.
     """
     run_dir = staging_root / ingest_job / session_date
-    prior_eod_dir = (
-        _latest_prior_eod_dir(staging_root, session_date)
-        if ingest_job == "ingest-morning"
-        else None
-    )
-    eod_search_dirs = [run_dir] + ([prior_eod_dir] if prior_eod_dir is not None else [])
     data = StagedSessionData(session_date=session_date, staging_dir=run_dir)
-    if not run_dir.exists() and prior_eod_dir is None:
+    if closed_session_cutoff is not None:
+        _load_closed_session_context(data, closed_session_cutoff)
         return data
+    morning = ingest_job == "ingest-morning"
+    day = dt.date.fromisoformat(previous_trading_day(session_date) if morning else session_date)
+    eod_search_dirs = [run_dir]
+    if morning:
+        eod_search_dirs.append(staging_root / "ingest-eod" / str(day))
 
     # 1. Reference data: ETF list, EQUITY_L, symbol_sector_map, ca_feed
     ref_dir = run_dir / "reference_data"
@@ -354,11 +659,10 @@ def load_staged_session_data(
         data.loaded_sources.append(ca_file.name)
 
     # 2. BSE Bhavcopy (load early to know BSE ISINs for dual-listing flags)
-    bse_bhav_file = _first_match_in_dirs(eod_search_dirs, "bse_bhavcopy", "BhavCopy_BSE_CM_*.csv")
-    bse_isins: set[str] = set()
-    if bse_bhav_file:
-        data.bse_equity_rows = _read_equity_prices(bse_bhav_file, parse_bse_udiff_bhavcopy, data)
-        bse_isins = {r.isin for r in data.bse_equity_rows if r.isin}
+    data.bse_equity_rows = _read_session_prices(
+        eod_search_dirs, bundle_paths(day, "BSE")[0], day, parse_bse_udiff_bhavcopy, "BSE bhavcopy", data, price_cutoff,
+    )
+    bse_isins = {r.isin for r in data.bse_equity_rows if r.isin}
 
     # 3. EQUITY_L -> UniverseRegistry (NSE)
     eq_l_file = ref_dir / "EQUITY_L.csv"
@@ -372,14 +676,13 @@ def load_staged_session_data(
         data.loaded_sources.append(eq_l_file.name)
 
     # 4. NSE Market Data (sec_bhavdata_full + ind_close_all)
-    bhav_file = _first_match_in_dirs(eod_search_dirs, "nse_market_data", "sec_bhavdata_full_*.csv")
-    if bhav_file:
-        data.nse_equity_rows = _read_equity_prices(bhav_file, parse_equity_delivery_csv, data)
-
-    idx_file = _first_match_in_dirs(eod_search_dirs, "nse_market_data", "ind_close_all_*.csv")
-    if idx_file:
-        data.indices = parse_indices_close_csv(idx_file.read_bytes())
-        data.loaded_sources.append(idx_file.name)
+    data.nse_equity_rows = _read_session_prices(
+        eod_search_dirs, bundle_paths(day, "NSE")[0], day, parse_equity_delivery_csv, "NSE bhavcopy", data, price_cutoff,
+    )
+    data.indices = _read_session_prices(
+        eod_search_dirs, f"nse_market_data/ind_close_all_{day:%d%m%Y}.csv", day,
+        parse_indices_close_csv, "NSE index closes", data, price_cutoff,
+    )
 
     # Register BSE listings into UniverseRegistry (keeping BSE prices strictly separate)
     if data.bse_equity_rows:
@@ -457,17 +760,11 @@ def load_staged_session_data(
             data.loaded_sources.append(deal_file.name)
 
     # 7. BSE Announcements (ingest-morning/eod -> bse_data; ingest-postmarket -> bse_postmarket_snapshots)
-    for bse_root_name in ("bse_data", "bse_postmarket_snapshots"):
-        ann_dir = run_dir / bse_root_name / "announcements"
-        if not ann_dir.exists():
-            continue
-        for af in sorted(ann_dir.glob("announcements*.json")):
-            if af.name.endswith("checkpoint.json"):
-                continue
-            loaded = json.loads(af.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                data.bse_announcements.extend(loaded)
-                data.loaded_sources.append(af.name)
+    if disclosure_cutoff is not None:
+        _load_bse_announcements(run_dir / "bse_data/announcements", data, cutoff=disclosure_cutoff)
+    else:
+        for bse_root_name in ("bse_data", "bse_postmarket_snapshots"):
+            _load_bse_announcements(run_dir / bse_root_name / "announcements", data)
 
     master = _first_match_in_dirs(eod_search_dirs, "bse_data/security_master", "security_master.csv")
     _index_bse_announcements(data, master)

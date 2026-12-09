@@ -31,7 +31,10 @@ class _FakePlaywrightRequest:
                 b"RELIANCE,Reliance Industries Ltd,EQ,29-NOV-1995,10,1,INE002A01018,10\n"
             )
             return _FakePlaywrightApiResp(200, csv_bytes)
-        if "/content/indices/" in url:
+        if "/content/indices/" in url or url in {
+            "https://www.niftyindices.com/IndexConstituent/ind_niftyfinancelist.csv",
+            "https://www.niftyindices.com/IndexConstituent/ind_nifty_privatebanklist.csv",
+        }:
             return _FakePlaywrightApiResp(200, b"Company Name,Industry,Symbol,Series,ISIN Code\nReliance,Energy,RELIANCE,EQ,INE002A01018\n")
         if "/api/etf" in url:
             return _FakePlaywrightApiResp(200, b'{"data": [{"symbol": "NIFTYBEES", "assets": "NIFTY 50", "meta": {"companyName": "Nippon ETF"}}]}')

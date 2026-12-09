@@ -26,7 +26,7 @@ def test_evening_pipeline_writes_next_session_baseline_only_with_measured_rvol(
 ) -> None:
     monkeypatch.setattr(cli_mod, "datetime", _FrozenEveningDateTime)
 
-    def _fake_load_staged(*, staging_root: Path, ingest_job: str, session_date: str) -> StagedSessionData:
+    def _fake_load_staged(*, staging_root: Path, ingest_job: str, session_date: str, **_cutoffs) -> StagedSessionData:
         sd = StagedSessionData(session_date=session_date, staging_dir=staging_root / ingest_job / session_date)
         if ingest_job == "ingest-eod":
             sd.loaded_sources.append("sec_bhavdata_full_07122026.csv")

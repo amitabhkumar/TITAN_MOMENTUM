@@ -202,17 +202,17 @@ class WindowPerformanceSummary(BaseModel):
     h1_final_mean_signed_pct: float | None = None
     h3_final_mean_signed_pct: float | None = None
     h5_final_mean_signed_pct: float | None = None
-    baseline_scored_count: int
+    baseline_scored_count: int | None
     baseline_hit_rate_pct: float | None = None
     baseline_mean_signed_return_pct: float | None = None
     edge_vs_baseline_hit_rate_pp: float | None = None
     edge_vs_baseline_mean_return_pp: float | None = None
-    top20_gainers_opportunities: int
-    top20_gainers_headline_hits: int
-    top20_gainers_expanded_hits: int
-    top20_losers_opportunities: int
-    top20_losers_headline_hits: int
-    top20_losers_expanded_hits: int
+    top20_gainers_opportunities: int | None
+    top20_gainers_headline_hits: int | None
+    top20_gainers_expanded_hits: int | None
+    top20_losers_opportunities: int | None
+    top20_losers_headline_hits: int | None
+    top20_losers_expanded_hits: int | None
     failure_counts_by_category: dict[str, int]
     weighting_questions_count: int
     unfrozen_artifacts_count: int
@@ -231,7 +231,7 @@ class GovernanceFloorStatus(BaseModel):
     """
 
     cumulative_pre_open_scored: int
-    cumulative_top20_opportunities: int
+    cumulative_top20_opportunities: int | None
     cumulative_sessions: int
     exploratory_floor_met: bool
     formal_rule_review_floor_met: bool
@@ -266,6 +266,7 @@ class WeeklyStrategyReviewReport(BaseModel):
         default_factory=lambda: ["V1.3", "V1.4", "V2.0", "V2.1", "V2.2", "V2.3"]
     )
     reconstructed_forecasts_excluded: Literal[True] = True
+    unavailable_inputs: list[str] = Field(default_factory=list)
     weekly_summary: WindowPerformanceSummary
     cumulative_summary: WindowPerformanceSummary
     governance_floors: GovernanceFloorStatus
@@ -277,8 +278,8 @@ def _aggregate_window(
     window_label: Literal["Weekly", "Cumulative"],
     session_dates: list[str],
     observations: list[V3OutcomeObservation],
-    baselines: list[SameCutoffRvol20Baseline],
-    recall_reports: list[MissedMoverRecallReport],
+    baselines: list[SameCutoffRvol20Baseline] | None,
+    recall_reports: list[MissedMoverRecallReport] | None,
     failures: list[FailureInvestigationRecord],
     freeze_records: list[FreezeRecord],
     unknown_json: frozenset[str] = frozenset(),
@@ -323,7 +324,7 @@ def _aggregate_window(
 
     # Same-cutoff baseline realized performance
     base_picks: list[BaselinePick] = []
-    for b in baselines:
+    for b in baselines or []:
         base_picks.extend(b.top5_positive)
         base_picks.extend(b.top5_negative)
 
@@ -346,14 +347,6 @@ def _aggregate_window(
         if (pre_mean_ret is not None and base_mean_ret is not None)
         else None
     )
-
-    g_opp = sum(r.top20_gainers_recall.denominator for r in recall_reports)
-    g_head = sum(r.top20_gainers_recall.headline_hits for r in recall_reports)
-    g_exp = sum(r.top20_gainers_recall.expanded_hits for r in recall_reports)
-
-    l_opp = sum(r.top20_losers_recall.denominator for r in recall_reports)
-    l_head = sum(r.top20_losers_recall.headline_hits for r in recall_reports)
-    l_exp = sum(r.top20_losers_recall.expanded_hits for r in recall_reports)
 
     fail_counts = summarize_failures_by_category(failures)
     weighting_cnt = sum(1 for f in failures if f.is_weighting_question_not_oversight)
@@ -380,17 +373,29 @@ def _aggregate_window(
         h1_final_mean_signed_pct=_horizon_mean("H1"),
         h3_final_mean_signed_pct=_horizon_mean("H3"),
         h5_final_mean_signed_pct=_horizon_mean("H5"),
-        baseline_scored_count=len(scored_base),
+        baseline_scored_count=len(scored_base) if baselines is not None else None,
         baseline_hit_rate_pct=base_hit_rate,
         baseline_mean_signed_return_pct=base_mean_ret,
         edge_vs_baseline_hit_rate_pp=edge_hit_pp,
         edge_vs_baseline_mean_return_pp=edge_ret_pp,
-        top20_gainers_opportunities=g_opp,
-        top20_gainers_headline_hits=g_head,
-        top20_gainers_expanded_hits=g_exp,
-        top20_losers_opportunities=l_opp,
-        top20_losers_headline_hits=l_head,
-        top20_losers_expanded_hits=l_exp,
+        top20_gainers_opportunities=(
+            sum(r.top20_gainers_recall.denominator for r in recall_reports) if recall_reports is not None else None
+        ),
+        top20_gainers_headline_hits=(
+            sum(r.top20_gainers_recall.headline_hits for r in recall_reports) if recall_reports is not None else None
+        ),
+        top20_gainers_expanded_hits=(
+            sum(r.top20_gainers_recall.expanded_hits for r in recall_reports) if recall_reports is not None else None
+        ),
+        top20_losers_opportunities=(
+            sum(r.top20_losers_recall.denominator for r in recall_reports) if recall_reports is not None else None
+        ),
+        top20_losers_headline_hits=(
+            sum(r.top20_losers_recall.headline_hits for r in recall_reports) if recall_reports is not None else None
+        ),
+        top20_losers_expanded_hits=(
+            sum(r.top20_losers_recall.expanded_hits for r in recall_reports) if recall_reports is not None else None
+        ),
         failure_counts_by_category=fail_counts,
         weighting_questions_count=weighting_cnt,
         unfrozen_artifacts_count=unfrozen_cnt,
@@ -406,11 +411,14 @@ def evaluate_governance_floors(cumulative: WindowPerformanceSummary) -> Governan
     mover opportunities, >=20 sessions for rule-change review) and enforce human approval.
     """
     calls = cumulative.pre_open_scored_count
-    opps = cumulative.top20_gainers_opportunities + cumulative.top20_losers_opportunities
+    gainers = cumulative.top20_gainers_opportunities
+    losers = cumulative.top20_losers_opportunities
+    opps = gainers + losers if gainers is not None and losers is not None else None
+    recall_progress = f"{opps}/100 Top-20 opps" if opps is not None else "Top-20 opportunity count unavailable"
     sessions = cumulative.sessions_count
 
     exploratory_met = calls >= 20
-    formal_met = (calls >= 60) and (opps >= 100) and (sessions >= 20)
+    formal_met = (calls >= 60) and (opps is not None and opps >= 100) and (sessions >= 20)
 
     if formal_met:
         tier: Literal[
@@ -425,13 +433,13 @@ def evaluate_governance_floors(cumulative: WindowPerformanceSummary) -> Governan
     elif exploratory_met:
         tier = "EXPLORATORY_DIAGNOSTIC_ONLY"
         msg = (
-            f"Exploratory floor met ({calls} calls in 20-30+ band; {opps}/100 Top-20 opps; {sessions}/20 sessions). "
+            f"Exploratory floor met ({calls} calls in 20-30+ band; {recall_progress}; {sessions}/20 sessions). "
             "Diagnostic commentary only; formal rule changes locked until 60/100/20 floors are met."
         )
     else:
         tier = "INSUFFICIENT_SAMPLE_NO_TUNING"
         msg = (
-            f"Below exploratory floor ({calls}/20 calls, {opps}/100 Top-20 opps, {sessions}/20 sessions). "
+            f"Below exploratory floor ({calls}/20 calls, {recall_progress}, {sessions}/20 sessions). "
             "Zero parameter or rule tuning permitted."
         )
 
@@ -454,8 +462,8 @@ def generate_weekly_strategy_review(
     week_end_date: str,
     all_session_dates: list[str],
     all_observations: list[V3OutcomeObservation],
-    all_baselines: list[SameCutoffRvol20Baseline],
-    all_recall_reports: list[MissedMoverRecallReport],
+    all_baselines: list[SameCutoffRvol20Baseline] | None,
+    all_recall_reports: list[MissedMoverRecallReport] | None,
     all_failures: list[FailureInvestigationRecord],
     all_freeze_records: list[FreezeRecord],
     unknown_json: frozenset[str] = frozenset(),
@@ -471,8 +479,8 @@ def generate_weekly_strategy_review(
 
     week_dates = [d for d in all_session_dates if _in_week(d)]
     week_obs = [o for o in all_observations if _in_week(o.outcome.signal_date)]
-    week_base = [b for b in all_baselines if _in_week(b.session_date)]
-    week_rec = [r for r in all_recall_reports if _in_week(r.session_date)]
+    week_base = [b for b in all_baselines if _in_week(b.session_date)] if all_baselines is not None else None
+    week_rec = [r for r in all_recall_reports if _in_week(r.session_date)] if all_recall_reports is not None else None
     week_fail = [f for f in all_failures if _in_week(f.session_date)]
     week_frz = [
         fr
@@ -516,6 +524,12 @@ def generate_weekly_strategy_review(
         default=("none", 0),
     )
 
+    unavailable_inputs = []
+    if all_baselines is None:
+        unavailable_inputs.append("Verified same-cutoff baseline history is unavailable.")
+    if all_recall_reports is None:
+        unavailable_inputs.append("Verified independent missed-mover recall history is unavailable.")
+
     questions = [
         WeeklyQuestionAnswer(
             question_id="Q1",
@@ -527,6 +541,7 @@ def generate_weekly_strategy_review(
                 f"Cumulative PreOpenIssued hit rate: {cum_sum.pre_open_hit_rate_pct if cum_sum.pre_open_hit_rate_pct is not None else 'N/A'}% "
                 f"(Edge={cum_sum.edge_vs_baseline_hit_rate_pp if cum_sum.edge_vs_baseline_hit_rate_pp is not None else 'N/A'} pp; "
                 f"H1={cum_sum.h1_final_mean_signed_pct}, H3={cum_sum.h3_final_mean_signed_pct}, H5={cum_sum.h5_final_mean_signed_pct})."
+                + (" Same-cutoff baseline history is unavailable." if all_baselines is None else "")
             ),
         ),
         WeeklyQuestionAnswer(
@@ -547,6 +562,7 @@ def generate_weekly_strategy_review(
                 f"Losers Headline={weekly_sum.top20_losers_headline_hits}/{weekly_sum.top20_losers_opportunities} "
                 f"(Expanded={weekly_sum.top20_losers_expanded_hits}/{weekly_sum.top20_losers_opportunities}). "
                 f"Cumulative Top-20 opps={gov.cumulative_top20_opportunities}."
+                if all_recall_reports is not None else "Verified independent missed-mover recall history is unavailable."
             ),
         ),
         WeeklyQuestionAnswer(
@@ -581,6 +597,7 @@ def generate_weekly_strategy_review(
         week_start_date=week_start_date,
         week_end_date=week_end_date,
         generated_at_ist=datetime.now(IST).isoformat(),
+        unavailable_inputs=unavailable_inputs,
         weekly_summary=weekly_sum,
         cumulative_summary=cum_sum,
         governance_floors=gov,

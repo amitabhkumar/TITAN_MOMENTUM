@@ -1,6 +1,7 @@
 """Adversarial smoke tests for SOP V3.0 loopholes: overflow caps, restrictions, bad OHLCV, holidays."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.staged_loader import load_staged_session_data
 from titan.pipeline.weekly import WeeklyReviewLedger
 from tests.pdf_storage import DriveLinkPdfStorage
-from titan.schemas.sop_v3_models import AccessLabel, DecisionBucket, TitanRunReport
+from titan.schemas.sop_v3_models import AccessLabel, DecisionBucket, ReportCompleteness, RouteStatus, TitanRunReport
 
 
 def test_smoke_sop12_overflow_displacement_and_sop11_restriction_routing(tmp_path: Path) -> None:
@@ -123,7 +124,7 @@ def test_smoke_quarantined_ohlcv_and_malformed_announcements_fail_closed(tmp_pat
 
 
 def test_smoke_weekend_and_holiday_fail_closed_in_pipeline_evening(tmp_path: Path) -> None:
-    """Saturday 2026-12-05 and Christmas 2026-12-25 must freeze clean non-trading reports with zero decisions."""
+    """A blank staging directory can never establish that all sources were scanned."""
     for non_trading_date in ("2026-12-05", "2026-12-25"):
         sub = tmp_path / non_trading_date
         rc = _run_formal_pipeline_job(
@@ -144,5 +145,45 @@ def test_smoke_weekend_and_holiday_fail_closed_in_pipeline_evening(tmp_path: Pat
         ]
         rep = TitanRunReport.model_validate_json(frozen_files[0].read_text(encoding="utf-8"))
         assert rep.calendar_gate.is_trading_day is False
+        assert rep.completeness == ReportCompleteness.PRELIMINARY
+        assert all(r.status == RouteStatus.UNAVAILABLE for r in rep.routes_coverage)
+        assert rep.momentum_scan is None
         assert len(rep.headline_decisions) == 0
         assert len(rep.flagged_decisions) == 0
+
+def test_sunday_filing_reaches_evening_report_without_a_sunday_price_signal(tmp_path: Path) -> None:
+    sunday = "2026-12-06"
+    staging = tmp_path / "staging"
+    step = staging / "ingest-eod" / sunday
+    announcements = step / "bse_data" / "announcements"
+    announcements.mkdir(parents=True)
+    raw = json.dumps([{
+        "NEWSID": "WEEKEND-ORDER", "SCRIP_CD": "500001",
+        "NEWS_DT": sunday + "T15:00:00", "HEADLINE": "Receipt of a new order",
+    }]).encode()
+    (announcements / "announcements.json").write_bytes(raw)
+    (announcements / "manifest.json").write_text(json.dumps({
+        "dataset": "announcements", "requested_report_date": sunday,
+        "expected_rows": 1, "captured_unique_rows": 1, "status": "VALIDATED_DATED_RECORDS",
+        "exports": [{"files": [{"file": "announcements.json", "sha256": hashlib.sha256(raw).hexdigest()}]}],
+    }))
+    (step / "routes_coverage.json").write_text(json.dumps([{
+        "route_id": 5, "status": "Partial", "source": "BSE announcements",
+        "scope": "BSE corporate filings", "window": "2026-12-04 through 2026-12-06 at 21:00 IST",
+    }]))
+    frozen = tmp_path / "frozen"
+    assert _run_formal_pipeline_job(
+        "pipeline-evening", sunday, watermark_ledger=WatermarkLedger(tmp_path / "marks"),
+        frozen_storage=LocalFilesystemStorage(frozen), pdf_storage=DriveLinkPdfStorage(tmp_path / "pdf"),
+        outcome_ledger=OutcomeLedger(tmp_path / "outcomes"), failure_ledger=FailureLedger(tmp_path / "failures"),
+        weekly_ledger=WeeklyReviewLedger(tmp_path / "weekly"), staging_dir=staging,
+    ) == 0
+    [report_path] = [p for p in frozen.glob("TITAN_V3.0_*.json") if not p.name.endswith(".freeze_receipt.json")]
+    report = TitanRunReport.model_validate_json(report_path.read_bytes())
+    assert report.accounting.unique_items == 1
+    assert report.pending_items[0].event_summary == "Receipt of a new order"
+    assert report.completeness == ReportCompleteness.PRELIMINARY
+    assert report.routes_coverage[4].source == "BSE announcements"
+    assert report.momentum_scan is None
+    assert not (staging / "pipeline-evening" / sunday / "same_cutoff_baseline.json").exists()
+    assert not (staging / "pipeline-postmarket" / sunday / "recall_report.json").exists()

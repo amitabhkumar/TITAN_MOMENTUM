@@ -181,6 +181,7 @@ def run_discovery_triage(
     reviews: dict[str, BseFilingReview] | None = None,
     cutoff: datetime | None = None,
     observed_at: datetime | None = None,
+    include_momentum: bool = True,
 ) -> DiscoveryTriageResult:
     """
     Triage staged BSE announcements and NSE bulk/block deals into SOP V3.0 buckets
@@ -239,7 +240,7 @@ def run_discovery_triage(
                 "scrip_code": None,
                 "symbol": deal.symbol,
                 "headline": headline,
-                "public_time": f"{deal.deal_date}T20:35:00+05:30",
+                "public_time": f"Trade date {deal.deal_date}; exchange publication time unverified",
                 "setup_type": SetupType.EVENT,
                 "deal_side": deal.side,
             }
@@ -424,7 +425,7 @@ def run_discovery_triage(
     momentum_scan = None
     technical_items: list[PendingItem] = []
     staged.momentum_by_listing.clear()
-    if cutoff is not None:
+    if include_momentum and cutoff is not None:
         momentum_scan, technical_items = scan_momentum(staged, cutoff=cutoff, observed_at=observed_at)
         staged.momentum_by_listing = {
             (row.exchange, row.ticker, row.series, row.isin, row.signal_session): row

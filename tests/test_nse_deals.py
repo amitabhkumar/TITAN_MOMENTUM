@@ -133,5 +133,4 @@ def test_pending_publication_window_fail_closed_watermark(tmp_path: Path) -> Non
         now_ist=dt.datetime(2026, 11, 6, 16, 30, tzinfo=IST),
     )
     assert manifest["status"] == "PENDING_PUBLICATION_WINDOW"
-    wm = wl.load_latest_by_source()["NSE_BULK_BLOCK_DEALS"]
-    assert wm.status == RouteStatus.UNAVAILABLE
+    assert "NSE_BULK_BLOCK_DEALS" not in wl.load_latest_by_source()

@@ -554,11 +554,16 @@ def announcement_ui_response(
     def matches(response: Any) -> bool:
         if not official(response.url) or "AnnSubCategoryGetData" not in response.url:
             return False
-        q = parse_qs(urlparse(response.url).query)
+        q = parse_qs(urlparse(response.url).query, keep_blank_values=True)
         return (
             q.get("pageno") == [str(n)]
             and q.get("strPrevDate") == [start.replace("-", "")]
             and q.get("strToDate") == [target.replace("-", "")]
+            and q.get("strCat") == ["-1"]
+            and q.get("subcategory") == ["-1"]
+            and q.get("strScrip") == [""]
+            and q.get("strSearch") == ["P"]
+            and q.get("strType") == ["C"]
         )
 
     try:
@@ -574,9 +579,22 @@ def announcement_ui_response(
         obj = safe_json_bytes(body)
         if not isinstance(obj, dict) or "Table" not in obj:
             raise ValueError("Announcement response missing Table")
-        page.get_by_text(re.compile(r"Current Page Number\s*" + str(n) + r"\s+out of")).first.wait_for(
-            state="visible", timeout=30000
-        )
+        totals = obj.get("Table1")
+        if not isinstance(totals, list) or len(totals) != 1 or not isinstance(totals[0], dict):
+            raise ValueError("Missing official announcement ROWCNT")
+        value = str(totals[0].get("ROWCNT"))
+        if not value.isascii() or not value.isdecimal() or int(value) > 50000:
+            raise ValueError("Invalid official announcement ROWCNT")
+        count = int(value)
+        expected = result.setdefault("expected_rows", count)
+        if count != expected:
+            raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
+        if not isinstance(obj["Table"], list) or (count == 0) != (obj["Table"] == []):
+            raise ValueError("Announcement rows inconsistent with official ROWCNT")
+        if count > len(obj["Table"]):
+            page.get_by_text(re.compile(r"Current Page Number\s*" + str(n) + r"\s+out of")).first.wait_for(
+                state="visible", timeout=30000
+            )
         return obj
     finally:
         write_blob(dest, label + "_after_dom.json", json.dumps(snapshot_page(page), ensure_ascii=False).encode())
@@ -605,19 +623,29 @@ def announcement_pages(
             return announcement_ui_response(page, target, start, dest, result, n, label, backward=backward)
 
     obj = fetch(1, "ann_page_001")
-    rows = require_rows(obj.get("Table"), ["NEWSID", "SCRIP_CD", "NEWS_DT"])
-    expected = int(obj["Table1"][0]["ROWCNT"])
-    size = len(rows)
-    if expected < 1 or expected > 50000:
-        raise ValueError("Announcement count outside explicit safety bound")
-    result["expected_rows"] = expected
+    expected = result["expected_rows"]
+    if expected == 0:
+        fetch(1, "ann_page_001_recheck")
+        result.update(
+            status="VALIDATED_DATED_RECORDS",
+            coverage="BSE confirmed zero announcements for the requested window.",
+            pagination_stable=True,
+            unique_ids=True,
+            record_dates_match=True,
+            captured_unique_rows=0,
+            duplicate_records=0,
+            exports=[],
+        )
+        return
+    rows = require_rows(obj["Table"], ["NEWSID", "SCRIP_CD", "NEWS_DT"])
+    pages = (expected + len(rows) - 1) // len(rows)
     unique: dict[str, dict[str, Any]] = {}
     duplicate_count = 0
 
     def add(records: list[dict[str, Any]]) -> None:
         nonlocal duplicate_count
         for row in records:
-            ident = str(row["NEWSID"])
+            ident = str(row["NEWSID"] or "")
             if not ident.strip():
                 raise ValueError("Empty NEWSID")
             if ident in unique:
@@ -630,19 +658,15 @@ def announcement_pages(
         write_blob(dest, "announcements_partial_checkpoint.json", json.dumps(list(unique.values()), ensure_ascii=False).encode())
 
     add(rows)
-    for n in range(2, (expected + size - 1) // size + 1):
+    for n in range(2, pages + 1):
         obj = fetch(n, "ann_page_%03d" % n)
-        if int(obj["Table1"][0]["ROWCNT"]) != expected:
-            raise ValueError("Announcement ROWCNT changed during pagination")
         add(require_rows(obj.get("Table"), ["NEWSID", "SCRIP_CD", "NEWS_DT"]))
     check = obj
-    for n in range((expected + size - 1) // size - 1, 0, -1):
+    for n in range(pages - 1, 0, -1):
         check = fetch(n, "ann_recheck_%03d" % n)
-    if (expected + size - 1) // size == 1:
+    if pages == 1:
         check = fetch(1, "ann_page_001_recheck")
-    stable = int(check["Table1"][0]["ROWCNT"]) == expected and [x["NEWSID"] for x in check["Table"]] == [
-        x["NEWSID"] for x in rows
-    ]
+    stable = [x["NEWSID"] for x in check["Table"]] == [x["NEWSID"] for x in rows]
     allrows = list(unique.values())
     dates_ok = all(start <= str(x["NEWS_DT"])[:10] <= target for x in allrows)
     result.update(pagination_stable=stable, unique_ids=True, record_dates_match=dates_ok)
@@ -663,100 +687,6 @@ def announcement_pages(
     result.update(
         status="VALIDATED_DATED_RECORDS",
         coverage="All unique rows reconciled to stable official ROWCNT; publication times retained; material attachments remain research work",
-    )
-
-
-def announcement_api_fallback(page: Any, target: str, dest: Path, result: dict[str, Any]) -> None:
-    start = result.get("requested_from_date", target)
-    result["requests"] = []
-    result["retry_policy"] = "Same-session official AnnSubCategoryGetData API (single-day queries) with BSE_PACING_MS delay"
-    history = result.setdefault("attempt_history", [])
-    days = [start] if start == target else [start, target]
-    unique: dict[str, dict[str, Any]] = {}
-    duplicate_count = 0
-    total_expected = 0
-
-    def fetch_day_page(day_str: str, n: int, label: str) -> dict[str, Any]:
-        if n > 1 or day_str != days[0]:
-            page.wait_for_timeout(BSE_PACING_MS)
-        d = day_str.replace("-", "")
-        url = (
-            f"https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
-            f"?pageno={n}&strCat=-1&strPrevDate={d}&strScrip=&strSearch=P&strToDate={d}&strType=C&subcategory=-1"
-        )
-
-        def call_api(_attempt: int) -> dict[str, Any]:
-            x = page.evaluate(
-                """async u => {const r=await fetch(u,{headers:{'Accept':'application/json, text/plain, */*'},signal:AbortSignal.timeout(90000)}); return {status:r.status,url:r.url,text:await r.text()};}""",
-                url,
-            )
-            if x["status"] in [401, 403, 429]:
-                raise PermissionError("Official API denied access: " + str(x["status"]))
-            if x["status"] != 200 or not official(x["url"]):
-                raise ValueError("Unexpected API response " + str(x["status"]))
-            b = x["text"].encode()
-            meta = dict(url=url, retrieved_at=now(), http_status=x["status"], **write_blob(dest, label + ".json", b))
-            result["requests"].append(meta)
-            obj = safe_json_bytes(b)
-            if not isinstance(obj, dict) or "Table" not in obj:
-                raise ValueError("Announcement response missing Table; empty object is not zero records")
-            return obj
-
-        with timed(result, "api_fallback_page", day=day_str, page=n, label=label):
-            return bounded_attempt(call_api, 2, page, history, label)
-
-    def add(records: list[dict[str, Any]]) -> None:
-        nonlocal duplicate_count
-        for row in records:
-            ident = str(row["NEWSID"])
-            if not ident.strip():
-                raise ValueError("Empty NEWSID")
-            if ident in unique:
-                duplicate_count += 1
-            else:
-                unique[ident] = row
-        result.update(captured_unique_rows=len(unique), duplicate_records=duplicate_count)
-
-    for day_str in days:
-        obj = fetch_day_page(day_str, 1, f"ann_api_{day_str}_001")
-        expected = int((obj.get("Table1") or [{}])[0].get("ROWCNT", 0))
-        total_expected += expected
-        if expected == 0:
-            continue
-        if expected > 50000:
-            raise ValueError("Announcement count outside explicit safety bound")
-        rows = require_rows(obj.get("Table"), ["NEWSID", "SCRIP_CD", "NEWS_DT"])
-        size = len(rows)
-        add(rows)
-        for n in range(2, (expected + size - 1) // size + 1):
-            obj = fetch_day_page(day_str, n, f"ann_api_{day_str}_{n:03d}")
-            page_rows = obj.get("Table") or []
-            if not page_rows:
-                break
-            add(require_rows(page_rows, ["NEWSID", "SCRIP_CD", "NEWS_DT"]))
-
-    result["expected_rows"] = total_expected
-    allrows = list(unique.values())
-    dates_ok = all(start <= str(x["NEWS_DT"])[:10] <= target for x in allrows)
-    result.update(unique_ids=True, record_dates_match=dates_ok)
-    if not allrows and total_expected > 0:
-        raise ValueError("No announcements captured despite nonzero ROWCNT")
-    if not dates_ok:
-        raise ValueError("Announcement date verification failed")
-    if allrows:
-        result["exports"] = [
-            export_rows(
-                dest,
-                "announcements",
-                allrows,
-                ["NEWSID", "SCRIP_CD", "NEWS_DT"],
-                result["requests"][0]["url"],
-                "All category announcements for inclusive date window (single-day API queries); attachments not assessed",
-            )
-        ]
-    result.update(
-        status="VALIDATED_DATED_RECORDS",
-        coverage="All unique rows reconciled to official AnnSubCategoryGetData ROWCNT via same-session single-day API queries; publication times retained",
     )
 
 
@@ -957,15 +887,12 @@ def adapt(
 ) -> None:
     result["exports"] = []
     if key == "announcements":
-        if os.getenv("BSE_DIAGNOSTIC_SINGLE_PASS") == "1":
-            result["date_controls_filled"] = fill_dates(page, target)
-            from_input = page.locator("#corporates-ann-from-date")
-            fd = result.get("requested_from_date", target)
-            from_input.fill(fd[8:10] + "/" + fd[5:7] + "/" + fd[:4])
-            from_input.press("Tab")
-            announcement_pages(page, target, dest, responses, result)
-            return
-        announcement_api_fallback(page, target, dest, result)
+        for control, day in (("from", result.get("requested_from_date", target)), ("to", target)):
+            field = page.locator(f"#corporates-ann-{control}-date")
+            field.fill(date.fromisoformat(day).strftime("%d/%m/%Y"))
+            field.press("Tab")
+        result["date_controls_filled"] = ["corporates-ann-from-date", "corporates-ann-to-date"]
+        announcement_pages(page, target, dest, responses, result)
         return
     if key == "pledges":
         pledge_csv(page, target, dest, result)
@@ -1550,7 +1477,11 @@ def dataset_dates(
             eod = _fallback_previous_session(base_day, holidays, special)
         overlap = event_day if explicit else _fallback_previous_session(clock.date() - timedelta(days=1), holidays, special)
 
+    first_year = event_day.year
+    while first_year - 1 in years:
+        first_year -= 1
     return {
+        "calendar_from_date": date(first_year, 1, 1).isoformat(),
         "event_date": event_day.isoformat(),
         "announcement_from_date": overlap.isoformat(),
         "eod_date": eod.isoformat(),
@@ -1565,6 +1496,8 @@ def record_bse_results_to_sop(
     finished_ist: str,
     watermark_ledger: WatermarkLedger | None = None,
     coverage_builder: NineRouteCoverageBuilder | None = None,
+    date_plan: dict[str, Any] | None = None,
+    closure_disclosures: bool = False,
 ) -> None:
     """SOP-03 & SOP-04: Record per-dataset fail-closed watermarks and route statuses."""
     route_states: dict[int, list[tuple[str, bool]]] = {}
@@ -1574,17 +1507,50 @@ def record_bse_results_to_sop(
         ok = rec.get("status") in VALIDATED_STATUSES
         feed_key = BSE_DATASET_TO_FEED.get(ds, f"BSE_{ds.upper()}")
 
+        covered_through = finished_ist
+        advance = ok and not (date_plan and date_plan["historical_replay"])
+        if date_plan and (closure_disclosures or ds == "announcements"):
+            first_receipt = next((
+                receipt["retrieved_at"] for receipt in rec.get("requests", [])
+                if receipt.get("http_status") == 200 and receipt.get("retrieved_at")
+            ), None)
+            # Conservative live coverage stops at attempt start, ahead of pagination.
+            covered_through = rec.get("started_at")
+            advance = bool(advance and first_receipt and covered_through
+                           and covered_through[:10] == date_plan["event_date"])
+            if ds == "announcements" and date_plan.get("announcement_window_truncated"):
+                advance = False
         if watermark_ledger:
+            status = RouteStatus.DONE if ok else RouteStatus.UNAVAILABLE
+            if ok and not advance:
+                status = RouteStatus.PARTIAL
             watermark_ledger.record_attempt(
                 feed_key,
-                status=RouteStatus.DONE if ok else RouteStatus.UNAVAILABLE,
-                new_covered_through_ist=finished_ist if ok else None,
+                status=status,
+                new_covered_through_ist=covered_through if status == RouteStatus.DONE else None,
                 overlap_minutes=30,
                 attempted_at_ist=finished_ist,
             )
 
         route_id = BSE_DATASET_TO_ROUTE.get(ds)
-        if route_id is not None:
+        if route_id is not None and closure_disclosures and date_plan:
+            if coverage_builder:
+                event_day = date_plan["event_date"]
+                if ds == "announcements":
+                    window = f"{date_plan['announcement_from_date']} through {event_day}"
+                    scope = "BSE official corporate-announcement metadata across all categories"
+                else:
+                    window = f"Corporate-action snapshot requested on {event_day}"
+                    scope = "BSE official corporate-action records by ex-date"
+                timing = f"first response received {first_receipt}" if first_receipt else "source receipt time unavailable"
+                if date_plan["historical_replay"]:
+                    timing = "retrospective collection, " + timing
+                coverage_builder.record_route(
+                    route_id, status=RouteStatus.PARTIAL if ok else RouteStatus.UNAVAILABLE,
+                    source=f"BSE {ds}: {rec.get('status', 'FAILED')}",
+                    window=f"{window}; {timing}", scope=scope,
+                )
+        elif route_id is not None:
             route_states.setdefault(route_id, []).append((ds, ok))
 
     if coverage_builder:
@@ -1604,15 +1570,15 @@ def run_bse_data_ingest(
     *,
     datasets: list[str] | str = "all",
     explicit_date: str | None = None,
+    now_ist: datetime | None = None,
     output_dir: Path = Path("data_local/staging/bse_data"),
     watermark_ledger: WatermarkLedger | None = None,
     coverage_builder: NineRouteCoverageBuilder | None = None,
     allow_nonempty: bool = True,
+    closure_disclosures: bool = False,
 ) -> dict[str, Any]:
     """Programmatic SOP V3.0 entrypoint for BSE multi-source acquisition."""
-    clock = datetime.now(IST)
-    date_plan = dataset_dates(clock, explicit_date)
-    target = date_plan["event_date"]
+    clock = (now_ist or datetime.now(IST)).astimezone(IST)
     output_dir.mkdir(parents=True, exist_ok=True)
     if not allow_nonempty and any(output_dir.iterdir()):
         raise ValueError("Output must be empty; never reuse stale outputs")
@@ -1620,6 +1586,34 @@ def run_bse_data_ingest(
     names = list(SOURCES) if datasets == "all" else (datasets.split(",") if isinstance(datasets, str) else list(datasets))
     if not set(names) <= set(SOURCES):
         raise ValueError(f"Unknown BSE dataset(s): {set(names) - set(SOURCES)}")
+
+    if closure_disclosures:
+        event_day = date.fromisoformat(explicit_date) if explicit_date else clock.date()
+        if event_day > clock.date():
+            raise ValueError("Future report date")
+        historical = event_day < clock.date()
+        permitted = {"announcements"} if historical else {"announcements", "corporate_actions"}
+        if not names or not set(names) <= permitted:
+            raise ValueError("Only dated disclosures are permitted in a closed-session collection")
+        # Give the automatic calendar policy the requested closure day as its anchor.
+        anchor = datetime.combine(event_day, clock.timetz())
+        date_plan = dataset_dates(anchor.replace(hour=23, minute=59, second=0, microsecond=0))
+        if date_plan["eod_date"] == event_day.isoformat():
+            raise ValueError("Expected a non-trading disclosure date")
+    else:
+        date_plan = dataset_dates(clock, explicit_date)
+    target = date_plan["event_date"]
+    date_plan["historical_replay"] = target < clock.date().isoformat()
+    if watermark_ledger and "announcements" in names:
+        anchor = datetime.combine(date.fromisoformat(target), clock.timetz())
+        since = watermark_ledger.get_resume_window_start(
+            BSE_DATASET_TO_FEED["announcements"], reference_now_ist=anchor,
+        ).astimezone(IST).date().isoformat()
+        if not explicit_date or closure_disclosures:
+            requested = min(date_plan["announcement_from_date"], since)
+            date_plan["announcement_from_date"] = max(requested, date_plan["calendar_from_date"])
+        # Preserve explicitly requested trading-day windows, without claiming omitted dates.
+        date_plan["announcement_window_truncated"] = since < date_plan["announcement_from_date"]
 
     names = [n for n in names if n not in ["price_bands", "shareholding"]] + [
         n for n in ["price_bands", "shareholding"] if n in names
@@ -1667,6 +1661,8 @@ def run_bse_data_ingest(
                     )
                     x["execution_calendar_date"] = clock.date().isoformat()
                     x["date_policy"] = date_plan["policy"]
+                    if n == "announcements" and date_plan.get("announcement_window_truncated"):
+                        x["announcement_window_truncated"] = True
                     results.append(x)
         except Exception as e:
             seen = {x["dataset"] for x in results}
@@ -1680,9 +1676,11 @@ def run_bse_data_ingest(
         finished_ist=finished_ist,
         watermark_ledger=watermark_ledger,
         coverage_builder=coverage_builder,
+        date_plan=date_plan, closure_disclosures=closure_disclosures,
     )
 
-    status = "COMPLETE" if results and all(x["status"] in VALIDATED_STATUSES for x in results) else "PARTIAL"
+    complete = results and all(x["status"] in VALIDATED_STATUSES for x in results)
+    status = "COMPLETE" if complete and not date_plan.get("announcement_window_truncated") else "PARTIAL"
     manifest = {
         "schema_version": 2,
         "date_plan": date_plan,

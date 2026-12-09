@@ -58,7 +58,7 @@ def test_cli_ingest_postmarket_handoff_to_preliminary_pipeline(tmp_path: Path) -
     assert any(r.status == RouteStatus.UNAVAILABLE for r in rep.routes_coverage)
 
 
-def test_cli_ingest_holiday_skips_connectors_and_leaves_watermarks_clean(tmp_path: Path) -> None:
+def test_cli_ingest_holiday_collects_disclosures_and_leaves_price_watermarks_clean(tmp_path: Path) -> None:
     wl = WatermarkLedger(tmp_path / "watermarks.jsonl")
     called = []
 
@@ -68,11 +68,12 @@ def test_cli_ingest_holiday_skips_connectors_and_leaves_watermarks_clean(tmp_pat
         watermark_ledger=wl,
         staging_dir=tmp_path / "staging",
         connectors_override={
-            "nse_market_data": lambda _d: (called.append("nse") or {"status": "COMPLETE"}),
+            "bse_data": lambda _d: (called.append("bse_disclosures") or {"status": "COMPLETE"}),
+            "nse_market_data": lambda _d: (called.append("nse_prices") or {"status": "COMPLETE"}),
         },
     )
     assert rc == 0
-    assert called == []
+    assert called == ["bse_disclosures"]
     assert "NSE_BHAVCOPY_EOD" not in wl.load_latest_by_source()
 
 

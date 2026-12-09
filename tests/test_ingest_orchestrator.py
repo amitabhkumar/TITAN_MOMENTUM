@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from titan.ingest import bse_bhavcopy, bse_data, nse_reports
 from titan.ingest.coverage import NineRouteCoverageBuilder
 from titan.ingest.nse_reports import IST
 from titan.ingest.orchestrator import POSTMARKET_AWAITING_EOD_FEEDS, run_ingest_job
@@ -86,13 +88,16 @@ def test_ingest_postmarket_stays_preliminary_and_keeps_eod_watermarks_fail_close
 
     assert summary["status"] == "PRELIMINARY"
     wms = wl.load_latest_by_source()
+    assert set(wms) == {"NSE_BHAVCOPY_EOD"}
+    assert wms["NSE_BHAVCOPY_EOD"].status == RouteStatus.DONE
+    assert wms["NSE_BHAVCOPY_EOD"].attempted_at == prior_ts
     for feed in POSTMARKET_AWAITING_EOD_FEEDS:
-        assert wms[feed].status == RouteStatus.UNAVAILABLE
+        assert summary["deferred_feeds"][feed]["attempted"] is False
     assert wms["NSE_BHAVCOPY_EOD"].last_successful_coverage == prior_ts
 
 
 @pytest.mark.parametrize("job,expected_steps", [
-    ("ingest-morning", ["nse_reports", "nse_deals", "bse_data", "reference_data"]),
+    ("ingest-morning", ["nse_market_data", "bse_bhavcopy", "nse_reports", "nse_deals", "bse_data", "reference_data"]),
     ("ingest-weekly", ["reference_data", "bse_weekly", "nse_reports"]),
 ])
 def test_ingest_morning_and_weekly_complete(tmp_path: Path, job: str, expected_steps: list[str]) -> None:
@@ -103,8 +108,32 @@ def test_ingest_morning_and_weekly_complete(tmp_path: Path, job: str, expected_s
         explicit_date="2026-12-04",
         staging_root=tmp_path / "staging",
         watermark_ledger=wl,
-        now_ist=datetime(2026, 12, 5, 7, 0, tzinfo=IST),
+        now_ist=datetime(2026, 12, 4, 7, 0, tzinfo=IST),
         connectors_override=overrides,
     )
     assert summary["status"] == "COMPLETE"
     assert list(summary["steps"].keys()) == expected_steps
+
+
+def test_session_date_selectors_use_the_job_start_clock(tmp_path, monkeypatch):
+    clock = datetime(2026, 12, 7, 20, 45, tzinfo=IST)
+    reports_date = Mock(return_value=(clock.date(), "PENDING_PUBLICATION_WINDOW"))
+    bhavcopy = Mock(side_effect=bse_bhavcopy.Unavailable("offline"))
+    announcements_date = Mock(side_effect=ValueError("offline"))
+    monkeypatch.setattr(nse_reports, "select_date", reports_date)
+    monkeypatch.setattr(bse_bhavcopy, "collect", bhavcopy)
+    monkeypatch.setattr(bse_data, "dataset_dates", announcements_date)
+
+    run_ingest_job(
+        "ingest-eod", now_ist=clock, staging_root=tmp_path,
+        watermark_ledger=WatermarkLedger(tmp_path / "watermarks.jsonl"),
+        connectors_override={
+            name: lambda _: {"status": "COMPLETE"}
+            for name in ("nse_market_data", "nse_deals", "reference_data")
+        },
+    )
+
+    reports_date.assert_called_once_with(clock, None)
+    announcements_date.assert_called_once_with(clock, None)
+    assert bhavcopy.call_args.kwargs["now"] == clock
+    assert bhavcopy.call_args.kwargs["explicit"] is None

@@ -6,6 +6,8 @@ import pytest
 from tests.pdf_storage import DriveLinkPdfStorage
 
 from titan import cli
+from titan.ingest.bse_data import dataset_dates
+from titan.ingest.nse_reports import select_date
 
 
 @pytest.fixture
@@ -49,16 +51,49 @@ def test_cli_sync_uses_job_and_bounded_ist_cutoff(dispatch_with_drive, job, day,
     args, ingest, pipeline, _ = dispatch_with_drive(job, day)
     assert args == {"job": job, "session_date": session, "cutoff": datetime.fromisoformat(cutoff),
                     "is_trading_day": trading}
+    if ingest.called:
+        assert ingest.call_args.kwargs["now_ist"] == datetime.fromisoformat("2026-12-09T07:25:00+05:30")
     if job in cli.SEQUENTIAL_JOBS:
         ingest_job, pipeline_job = cli.SEQUENTIAL_JOBS[job]
-        assert ingest.call_args.args[:2] == (ingest_job, session)
+        assert ingest.call_args.args[:2] == (ingest_job, day)
         assert pipeline.call_args.args[:2] == (pipeline_job, session)
     elif job.startswith("ingest-"):
-        assert ingest.call_args.args[:2] == (job, session)
+        assert ingest.call_args.args[:2] == (job, day)
         pipeline.assert_not_called()
     else:
         assert pipeline.call_args.args[:2] == (job, session)
         ingest.assert_not_called()
+
+
+@pytest.mark.parametrize("job,clock,override,start,end,eod,nse_status", [
+    ("ingest-morning", "2026-12-09T07:22", None, "2026-12-08", "2026-12-09", "2026-12-08", "ELIGIBLE_FOR_SINGLE_ATTEMPT"),
+    ("ingest-morning", "2026-12-09T07:22", "2026-12-09", "2026-12-09", "2026-12-09", "2026-12-09", "PENDING_PUBLICATION_WINDOW"),
+    ("ingest-postmarket", "2026-12-09T16:03", None, "2026-12-08", "2026-12-09", "2026-12-08", None),
+    ("ingest-weekly", "2026-12-12T07:00", None, "2026-12-11", "2026-12-12", "2026-12-11", "ELIGIBLE_FOR_SINGLE_ATTEMPT"),
+    ("ingest-morning", "2026-12-14T07:22", None, "2026-12-11", "2026-12-14", "2026-12-11", "ELIGIBLE_FOR_SINGLE_ATTEMPT"),
+    ("ingest-eod", "2026-12-09T21:00", "2026-12-07", "2026-12-07", "2026-12-07", "2026-12-07", "ELIGIBLE_FOR_SINGLE_ATTEMPT"),
+])
+def test_ingest_session_and_exchange_date_selection(
+    monkeypatch, tmp_path, job, clock, override, start, end, eod, nse_status
+):
+    run_clock = datetime.fromisoformat(clock + "+05:30")
+
+    def check_plan(job_name, *, explicit_date, now_ist, **kwargs):
+        assert job_name == job
+        assert explicit_date == override
+        assert now_ist == run_clock
+        dates = dataset_dates(now_ist, explicit_date)
+        assert (dates["announcement_from_date"], dates["event_date"], dates["eod_date"]) == (start, end, eod)
+        if nse_status:
+            nse_day, eligibility = select_date(now_ist, explicit_date)
+            assert (nse_day.isoformat(), eligibility) == (eod, nse_status)
+        return {"status": "COMPLETE", "staging_dir": str(tmp_path)}
+
+    monkeypatch.setattr(cli, "run_ingest_job", check_plan)
+    ledger = cli.WatermarkLedger(tmp_path / "watermarks.jsonl")
+    assert cli._run_ingest_job(job, override, now_ist=run_clock, watermark_ledger=ledger, staging_dir=tmp_path) == 0
+    session = override or run_clock.date().isoformat()
+    assert (tmp_path / job / session / "routes_coverage.json").is_file()
 
 
 @pytest.mark.parametrize("delivery_mode", ["shared", "local", "failed"])

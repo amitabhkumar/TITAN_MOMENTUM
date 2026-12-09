@@ -10,13 +10,14 @@ import re
 import tempfile
 import zipfile
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from titan.common.calendar_gate import IST, _load_calendar_year_metadata, load_exchange_calendar
 from titan.ingest.bse_bhavcopy import validate as validate_bse
-from titan.ingest.nse_market_data import validate as validate_nse
+from titan.ingest.nse_market_data import market_attempt_name, validate as validate_nse
 
 logger = logging.getLogger(__name__)
 EOD_WINDOW_SESSIONS = 60
@@ -161,14 +162,46 @@ def _read_member(path: Path) -> bytes:
     return raw
 
 
+def prior_nse_price_receipt(directory: Path, names: Iterable[str]) -> str | None:
+    """After a failed acquisition, find the first preserved receipt for the same CSV bytes."""
+    price, manifest = bundle_paths(date.fromisoformat(directory.name), "NSE")[:2]
+    try:
+        latest = _receipt(_read_member(directory / manifest))
+        if latest.get("status") not in ("BLOCKED", "PARTIAL_OR_BLOCKED"):
+            return None
+        if any(isinstance(r, dict) and r.get("file") == Path(price).name and r.get("status") == "VALIDATED_DATED_CSV"
+               for r in latest.get("datasets", [])):
+            return None
+        prefix = "attempt-" + hashlib.sha256(_read_member(directory / price)).hexdigest() + "-"
+        return min((name for name in names if name.startswith(prefix)
+                    and re.fullmatch(r"\d{8}T\d{12}Z-[a-f0-9]{64}\.json", name[len(prefix):])), default=None)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def verified_eod_members(directory: Path, exchange: str) -> tuple[datetime, dict[str, bytes]]:
+    """Verify the dated prices and required identity receipts, including preserved acquisitions."""
+    day = date.fromisoformat(directory.name)
+    required = bundle_paths(day, exchange)
+    members = {p: _read_member(directory / p) for p in required}
+    if exchange == "NSE":
+        market = directory / "nse_market_data"
+        prior = prior_nse_price_receipt(directory, (path.name for path in market.iterdir()))
+        if prior:
+            receipt = _read_member(market / prior)
+            if market_attempt_name(_receipt(receipt), receipt) != prior:
+                raise ValueError("NSE acquisition receipt identity mismatch")
+            members[required[1]] = receipt
+    return _verified_time(day, exchange, members), members
+
+
 def build_eod_bundle(directory: Path, exchange: str) -> tuple[str, bytes] | None:
     """A failed acquisition yields no bundle. A failed optional CA feed leaves intact NSE prices."""
     day = date.fromisoformat(directory.name)
-    required = bundle_paths(day, exchange)
     if session_window(day, 1) != [day]:
         return None
     try:
-        members = {p: _read_member(directory / p) for p in required}
+        available, members = verified_eod_members(directory, exchange)
         ca = _ca_path(day)
         if exchange == "NSE" and (directory / ca).is_file():
             try:
@@ -179,7 +212,6 @@ def build_eod_bundle(directory: Path, exchange: str) -> tuple[str, bytes] | None
                 logger.warning("Omitting unverified %s/%s: %s", day, ca, exc)
         if sum(map(len, members.values())) > MAX_BUNDLE:
             raise ValueError("Oversized EOD source group")
-        available = _verified_time(day, exchange, members)
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w") as archive:
             for name in sorted(members):

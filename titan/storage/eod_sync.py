@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from titan.storage.eod_history import (
-    EOD_WINDOW_SESSIONS, build_eod_bundle, bundle_paths, parse_bundle_name, restore_eod_bundle, session_window,
+    EOD_WINDOW_SESSIONS, build_eod_bundle, bundle_paths, parse_bundle_name, prior_nse_price_receipt,
+    restore_eod_bundle, session_window,
 )
 
 if TYPE_CHECKING:
@@ -75,6 +76,11 @@ class _LegacyStaging:
                 target = directory / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(self.client.download_bytes(fid))
+            if exchange == "NSE":
+                files = self.files[self.child(day_id, "nse_market_data")]
+                prior = prior_nse_price_receipt(directory, files)
+                if prior:
+                    (directory / "nse_market_data" / prior).write_bytes(self.client.download_bytes(files[prior]))
             return build_eod_bundle(directory, exchange)
 
 
@@ -189,11 +195,13 @@ def _restore_group(client, archive, versions, legacy, directory, exchange, cutof
 
 def hydrate_eod_history(
     client: GoogleDriveClient, *, staging_dir: Path, signal_session: date, cutoff: datetime,
+    context_session: date | None = None,
 ) -> dict:
     """Restore a verified window with a shared limit of 120 archive object reads per run."""
     if cutoff.utcoffset() is None:
         raise ValueError("Historical EOD cutoff must include its timezone")
-    days = session_window(signal_session)
+    days = (session_window(signal_session) if context_session is None
+            else [day for day in session_window(signal_session, 1) if day == context_session])
     shadow = staging_dir.parent / "eod_history"
     # Cloud Run may reuse its local disk. A later run's shadow must never supply a backdated run.
     for exchange in EXCHANGES:
@@ -217,6 +225,8 @@ def hydrate_eod_history(
     legacy = _LegacyStaging(client)
     restored = dict.fromkeys(EXCHANGES, 0)
     missing = {}
+    if context_session is not None and not days:
+        missing[str(context_session)] = dict.fromkeys(EXCHANGES, "Last trading session is outside the confirmed normal-session archive")
     recovery = {}
     conflicts = {}
     full_dates = []
@@ -254,8 +264,9 @@ def hydrate_eod_history(
             full_dates.append(day.isoformat())
 
     return {
-        "signal_session": days[0].isoformat() if days else None, "cutoff": cutoff.isoformat(),
-        "requested_sessions": EOD_WINDOW_SESSIONS, "confirmed_calendar_sessions": len(days),
+        "signal_session": days[0].isoformat() if days else (str(context_session) if context_session else None),
+        "cutoff": cutoff.isoformat(), "requested_sessions": 1 if context_session else EOD_WINDOW_SESSIONS,
+        "confirmed_calendar_sessions": len(days),
         "verified_dates": full_dates, "partial_dates": partial_dates,
         "restored_by_exchange": restored, "archive_packages_read": remote_reads,
         "packages_seeded": seeded, "missing": missing, "recovery": recovery,

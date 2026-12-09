@@ -452,6 +452,7 @@ def collect(
 def run_bse_bhavcopy_ingest(
     *,
     explicit_date: str | None = None,
+    now_ist: datetime | None = None,
     output_dir: Path = Path("data_local/staging/bse_bhavcopy"),
     watermark_ledger: WatermarkLedger | None = None,
     coverage_builder: NineRouteCoverageBuilder | None = None,
@@ -462,16 +463,17 @@ def run_bse_bhavcopy_ingest(
     if not allow_nonempty and any(output_dir.iterdir()):
         raise ValueError("Output directory must be empty; use a new run directory")
 
-    now = datetime.now(IST)
+    started = datetime.now(IST)
+    clock = (now_ist or started).astimezone(IST)
     manifest: dict[str, Any] = {
-        "started_at": now.isoformat(),
+        "started_at": started.isoformat(),
         "status": "STARTED",
         "calendar_status": "VERIFY_IN_SOP_TASK",
         "date_policy": "Before 19:00 IST previous completed session; at/after 19:00 latest eligible session; explicit date overrides",
     }
 
     try:
-        manifest.update(collect(None, output_dir, now=now, explicit=explicit_date, manifest=manifest))
+        manifest.update(collect(None, output_dir, now=clock, explicit=explicit_date, manifest=manifest))
         manifest["status"] = "VALIDATED_DOWNLOAD"
     except Blocked as e:
         manifest.update(status="ACCESS_BLOCKED", error=str(e))
