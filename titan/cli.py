@@ -20,6 +20,7 @@ from titan.freeze.freezer import (
 from titan.ingest.coverage import (
     NineRouteCoverageBuilder,
     determine_report_completeness,
+    momentum_route_coverage,
 )
 from titan.ingest.orchestrator import ConnectorFn, run_ingest_job
 from titan.ledger.watermarks import WatermarkLedger
@@ -338,13 +339,34 @@ def _run_formal_pipeline_job(
                 len(staged_data.bse_announcements),
             )
 
+    triage = None
+    if mode in (RunMode.EVENING_DISCOVERY, RunMode.MORNING_SCAN) and staged_data is not None:
+        triage = run_discovery_triage(
+            staged_data, session_date=session_date, run_id=run_id,
+            reviews=load_bse_filing_reviews(staging_dir.parent / "processed"),
+            cutoff=min(now_ist, datetime.fromisoformat(gate.cutoff_time_ist)),
+            observed_at=now_ist,
+        )
+        if triage.momentum_scan is not None:
+            routes_matrix = momentum_route_coverage(routes_matrix, triage.momentum_scan)
+        completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
+        logger.info(
+            "Phase 5A Discovery Triage | raw=%d | unique=%d | routine=%d | headline=%d | flagged=%d | pending=%d",
+            triage.accounting.raw_items,
+            triage.accounting.unique_items,
+            triage.accounting.routine_items,
+            len(triage.headline_decisions),
+            len(triage.flagged_decisions),
+            len(triage.pending_items),
+        )
+
     # SOP-19: Build same-cutoff RVOL20 baseline for next trading session strictly before its pre-open cutoff
     if mode == RunMode.EVENING_DISCOVERY and staged_data and staged_data.loaded_sources:
         next_session = next_trading_day(session_date)
         next_gate = evaluate_calendar_gate(RunMode.MORNING_SCAN, next_session)
         cutoff_dt = datetime.fromisoformat(next_gate.cutoff_time_ist)
         candidates = staged_data.build_baseline_candidates()
-        if candidates and now_ist <= cutoff_dt:
+        if now_ist <= cutoff_dt and any(c.rvol20 is not None for c in candidates):
             baseline = build_same_cutoff_rvol20_baseline(
                 session_date=next_session,
                 cutoff_time_ist=next_gate.cutoff_time_ist,
@@ -462,24 +484,6 @@ def _run_formal_pipeline_job(
     latest_watermarks = list(watermark_ledger.load_latest_by_source().values())
     completed_gate = mark_completed(gate)
 
-    triage = None
-    if mode in (RunMode.EVENING_DISCOVERY, RunMode.MORNING_SCAN) and staged_data and staged_data.loaded_sources:
-        triage = run_discovery_triage(
-            staged_data, session_date=session_date, run_id=run_id,
-            reviews=load_bse_filing_reviews(staging_dir.parent / "processed"),
-            cutoff=min(now_ist, datetime.fromisoformat(gate.cutoff_time_ist)),
-        )
-        completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
-        logger.info(
-            "Phase 5A Discovery Triage | raw=%d | unique=%d | routine=%d | headline=%d | flagged=%d | pending=%d",
-            triage.accounting.raw_items,
-            triage.accounting.unique_items,
-            triage.accounting.routine_items,
-            len(triage.headline_decisions),
-            len(triage.flagged_decisions),
-            len(triage.pending_items),
-        )
-
     report = TitanRunReport(
         run_id=run_id,
         mode=mode,
@@ -499,6 +503,7 @@ def _run_formal_pipeline_job(
                 candidate_signals_separate=0,
             )
         ),
+        momentum_scan=triage.momentum_scan if triage else None,
         routine_items=triage.routine_items if triage else [],
         pending_items=triage.pending_items if triage else [],
         headline_decisions=triage.headline_decisions if triage else [],

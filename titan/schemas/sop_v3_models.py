@@ -4,6 +4,7 @@ import re
 from enum import Enum
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
+from titan.schemas.momentum import MomentumScan
 
 SOP_VERSION_LOCK: Literal["V3.0_Rev1"] = "V3.0_Rev1"
 UNREVIEWED_CALL_EXACT_STRING = "scheduled time passed; commentary unreviewed"
@@ -427,6 +428,7 @@ class TitanRunReport(BaseModel):
     routes_coverage: list[RouteCoverage] = Field(min_length=9, max_length=9)
     completeness: ReportCompleteness
     accounting: UniqueItemAccounting
+    momentum_scan: MomentumScan | None = None
     routine_items: list[RoutineItem] = Field(default_factory=list)
     pending_items: list[PendingItem] = Field(default_factory=list)
     headline_decisions: list[AssessedDecision] = Field(default_factory=list, max_length=5)

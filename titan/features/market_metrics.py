@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from math import fsum, isfinite
 from typing import Literal
 from pydantic import BaseModel, Field
 
@@ -56,7 +57,9 @@ def validate_ohlcv_bar(bar: DailyOhlcvBar) -> OhlcvValidationResult:
         reasons.append("One or more OHLC fields are null")
     else:
         assert bar.open is not None and bar.high is not None and bar.low is not None and bar.close is not None
-        if bar.open <= 0 or bar.high <= 0 or bar.low <= 0 or bar.close <= 0:
+        if not all(isfinite(p) for p in (bar.open, bar.high, bar.low, bar.close)):
+            reasons.append("All OHLC prices must be finite")
+        elif bar.open <= 0 or bar.high <= 0 or bar.low <= 0 or bar.close <= 0:
             reasons.append("All OHLC prices must be strictly positive (> 0)")
         if bar.low > min(bar.open, bar.close):
             reasons.append(f"Low ({bar.low}) > min(Open={bar.open}, Close={bar.close})")
@@ -119,9 +122,19 @@ class SignalDayMetrics(BaseModel):
     delivery_vs_20d_mean_ratio: float | None = None
     breakout_20d: bool | None = None
     breakout_50d: bool | None = None
+    breakdown_20d: bool | None = None
+    breakdown_50d: bool | None = None
+    prior_high_20d: float | None = None
+    prior_low_20d: float | None = None
+    prior_high_50d: float | None = None
+    prior_low_50d: float | None = None
+    prior_max_volume_20d: int | None = None
+    volume_20d_high: bool | None = None
     breakout_52w: bool | None = None
     ma20_incl_signal: float | None = None
     ma50_incl_signal: float | None = None
+    previous_ma50: float | None = None
+    ma50_cross: Literal["up", "down", "none"] | None = None
     close_location: float | None = None
     high_to_close_giveback_pct: float | None = None
     reported_traded_value_proxy: float | None = None
@@ -208,16 +221,15 @@ def compute_signal_day_metrics(
                     delivery_ratio_20d = adj_sig.deliverable_qty / mean_deliv_20
 
     # Breakouts (20D, 50D, 52W=252D) strictly excluding signal day
-    breakout_20d = (
-        adj_sig.close > max(b.high for b in normal_prior[-20:] if b.high is not None)
-        if n_prior >= 20
-        else None
-    )
-    breakout_50d = (
-        adj_sig.close > max(b.high for b in normal_prior[-50:] if b.high is not None)
-        if n_prior >= 50
-        else None
-    )
+    def prior_range(days: int) -> tuple[float | None, float | None]:
+        if n_prior < days:
+            return None, None
+        bars = normal_prior[-days:]
+        return max(b.high for b in bars if b.high is not None), min(b.low for b in bars if b.low is not None)
+
+    high20, low20 = prior_range(20)
+    high50, low50 = prior_range(50)
+    max_volume20 = max(vols_20) if n_prior >= 20 else None
     breakout_52w = (
         adj_sig.close > max(b.high for b in normal_prior[-252:] if b.high is not None)
         if n_prior >= 252
@@ -232,10 +244,22 @@ def compute_signal_day_metrics(
         else None
     )
     ma50 = (
-        sum(b.close for b in all_normal[-50:] if b.close is not None) / 50.0
+        fsum(b.close for b in all_normal[-50:] if b.close is not None) / 50.0
         if len(all_normal) >= 50
         else None
     )
+    previous_ma50 = None
+    ma50_cross = None
+    if n_prior >= 50 and ma50 is not None:
+        previous_ma50 = fsum(b.close for b in normal_prior[-50:] if b.close is not None) / 50.0
+        prev = normal_prior[-1].close
+        assert prev is not None
+        if prev <= previous_ma50 and adj_sig.close > ma50:
+            ma50_cross = "up"
+        elif prev >= previous_ma50 and adj_sig.close < ma50:
+            ma50_cross = "down"
+        else:
+            ma50_cross = "none"
 
     # Close location & high-to-close giveback
     bar_range = adj_sig.high - adj_sig.low
@@ -256,11 +280,21 @@ def compute_signal_day_metrics(
         rvol20_status=rvol20_status,
         delivery_pct=delivery_pct,
         delivery_vs_20d_mean_ratio=delivery_ratio_20d,
-        breakout_20d=breakout_20d,
-        breakout_50d=breakout_50d,
+        breakout_20d=adj_sig.close > high20 if high20 is not None else None,
+        breakout_50d=adj_sig.close > high50 if high50 is not None else None,
+        breakdown_20d=adj_sig.close < low20 if low20 is not None else None,
+        breakdown_50d=adj_sig.close < low50 if low50 is not None else None,
+        prior_high_20d=high20,
+        prior_low_20d=low20,
+        prior_high_50d=high50,
+        prior_low_50d=low50,
+        prior_max_volume_20d=max_volume20,
+        volume_20d_high=adj_sig.volume > max_volume20 if max_volume20 is not None else None,
         breakout_52w=breakout_52w,
         ma20_incl_signal=ma20,
         ma50_incl_signal=ma50,
+        previous_ma50=previous_ma50,
+        ma50_cross=ma50_cross,
         close_location=close_loc,
         high_to_close_giveback_pct=giveback_pct,
         reported_traded_value_proxy=traded_val_proxy,

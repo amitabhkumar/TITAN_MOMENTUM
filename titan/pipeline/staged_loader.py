@@ -35,6 +35,7 @@ from titan.ingest.nse_market_data import (
 from titan.ingest.reference_data import populate_universe_from_equity_l
 from titan.outcomes.recall import MarketMoverEntry
 from titan.pipeline.weekly import PreCutoffBaselineCandidate
+from titan.schemas.momentum import MomentumEvidence
 from titan.schemas.sop_v3_models import AccessStatus, MarketAndSectorContext, PeerReturnWindow, SecurityIdentifier
 
 
@@ -56,6 +57,8 @@ class StagedSessionData:
     ca_events: list[dict[str, str]] = field(default_factory=list)
     loaded_sources: list[str] = field(default_factory=list)
     bse_announcement_listings: dict[str, SecurityIdentifier | None] = field(default_factory=dict)
+    # Exact exchange listing and signal session, including series changes and cross-listings.
+    momentum_by_listing: dict[tuple[str, str, str, str, str], MomentumEvidence] = field(default_factory=dict)
 
     def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
         """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
@@ -141,12 +144,14 @@ class StagedSessionData:
                 sym_to_isin[nse_rec.security.ticker] = (isin, nse_rec.security.issuer_name)
 
         for sym, row in nse_by_sym.items():
-            if not row.validation.is_valid or not row.prev_close or row.prev_close <= 0:
-                continue
             if sym in self.etf_symbols:
                 continue
             isin, issuer_name = sym_to_isin.get(sym, (f"NSE:{sym}", sym))
             if isin.startswith("INF"):
+                continue
+            evidence = self.momentum_by_listing.get(("NSE", row.symbol, row.series, isin, row.bar.session_date))
+            prev_close = evidence.previous_close if evidence else row.prev_close
+            if not row.validation.is_valid or prev_close is None or prev_close <= 0:
                 continue
             seen_isins.add(isin)
             entries.append(
@@ -156,15 +161,18 @@ class StagedSessionData:
                     ticker=row.symbol,
                     series=row.series,
                     isin=isin,
-                    prev_close=row.prev_close,
+                    prev_close=prev_close,
                     signal_bar=row.bar,
+                    rvol20=evidence.rvol20 if evidence else None,
                 )
             )
 
         for row in self.bse_equity_rows:
-            if not row.validation.is_valid or not row.prev_close or row.prev_close <= 0:
-                continue
             if not row.isin or row.isin.startswith("INF") or row.isin in seen_isins:
+                continue
+            evidence = self.momentum_by_listing.get(("BSE", row.scrip_code, row.series, row.isin, row.bar.session_date))
+            prev_close = evidence.previous_close if evidence else row.prev_close
+            if not row.validation.is_valid or prev_close is None or prev_close <= 0:
                 continue
             seen_isins.add(row.isin)
             entries.append(
@@ -174,8 +182,9 @@ class StagedSessionData:
                     ticker=row.scrip_code,
                     series=row.series,
                     isin=row.isin,
-                    prev_close=row.prev_close,
+                    prev_close=prev_close,
                     signal_bar=row.bar,
+                    rvol20=evidence.rvol20 if evidence else None,
                 )
             )
 

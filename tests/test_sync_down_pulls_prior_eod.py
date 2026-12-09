@@ -155,11 +155,16 @@ def _seed_drive_with_6_eod_sessions() -> _NestedMockDriveService:
         bse_data_id = svc.add_folder(day_id, "bse_data")
         ann_id = svc.add_folder(bse_data_id, "announcements")
         rep_id = svc.add_folder(day_id, "nse_reports")
+        ref_id = svc.add_folder(day_id, "reference_data")
 
+        svc.add_file(day_id, "ingest_summary.json", b"{}")
         svc.add_file(nse_id, f"sec_bhavdata_full_{ddmmyyyy}.csv", _NSE_CSV)
         svc.add_file(nse_id, f"ind_close_all_{ddmmyyyy}.csv", _IND_CSV)
         svc.add_file(nse_id, "manifest.json", b"{}")
         svc.add_file(bse_id, f"BhavCopy_BSE_CM_0_0_0_{yyyymmdd}_F_0000.csv", _BSE_CSV)
+        svc.add_file(bse_id, "manifest.json", b"{}")
+        svc.add_file(ref_id, "EQUITY_L.csv", _EQUITY_L_CSV.encode())
+        svc.add_file(ref_id, "fetch_reference_data_summary.json", b"{}")
         svc.add_file(bse_id, "navigation_state.json", b"{}")
         svc.add_file(ann_id, "announcements.json", b"[]")
         svc.add_file(rep_id, "security_access_evidence.json", b"{}")
@@ -178,25 +183,37 @@ def test_sync_down_pulls_prior_eod_files_for_morning(tmp_path: Path, monkeypatch
     sync.RETRY_BASE_DELAY_SECONDS = 0.0
 
     dry_res = sync.sync_down(dry_run=True)
-    assert dry_res["staging_eod_files"] == 15
+    assert dry_res["staging_eod_files"] == 40
     assert not (tmp_path / "data_local" / "staging" / "ingest-eod").exists()
 
     res = sync.sync_down()
-    assert res["staging_eod_files"] == 15
+    assert res["staging_eod_files"] == 40
 
     downloaded_names = {svc.items[fid]["name"] for fid in svc.downloaded_ids}
     assert "sec_bhavdata_full_07122026.csv" in downloaded_names
     assert "ind_close_all_07122026.csv" in downloaded_names
     assert "BhavCopy_BSE_CM_0_0_0_20261207_F_0000.csv" in downloaded_names
     assert "announcements.json" not in downloaded_names
-    assert "manifest.json" not in downloaded_names
+    assert "navigation_state.json" not in downloaded_names
     assert "security_access_evidence.json" not in downloaded_names
     assert "sec_bhavdata_full_01122026.csv" not in downloaded_names
 
     staging_root = tmp_path / "data_local" / "staging"
+    signal_dir = staging_root / "ingest-eod" / "2026-12-07"
+    assert all((signal_dir / name).is_file() for name in (
+        "nse_market_data/manifest.json", "bse_bhavcopy/manifest.json", "ingest_summary.json",
+        "reference_data/EQUITY_L.csv", "reference_data/fetch_reference_data_summary.json",
+    ))
     assert (staging_root / "ingest-eod" / "2026-12-07" / "nse_market_data" / "sec_bhavdata_full_07122026.csv").exists()
     assert (staging_root / "ingest-eod" / "2026-12-07" / "nse_market_data" / "ind_close_all_07122026.csv").exists()
     assert (staging_root / "ingest-eod" / "2026-12-07" / "bse_bhavcopy" / "BhavCopy_BSE_CM_0_0_0_20261207_F_0000.csv").exists()
+
+    uploaded = []
+    monkeypatch.setattr(sync.client, "upsert_bytes", lambda parent, name, raw, **kw: uploaded.append(name))
+    assert sync.sync_up(retention_days=0)["staging_files_pushed"] == 0
+    (signal_dir / "ingest_summary.json").write_text('{"status":"CORRECTED"}', encoding="utf-8")
+    assert sync.sync_up(retention_days=0)["staging_files_pushed"] == 1
+    assert uploaded == ["ingest_summary.json"]
 
     morn = staging_root / "ingest-morning" / "2026-12-08"
     (morn / "reference_data").mkdir(parents=True)

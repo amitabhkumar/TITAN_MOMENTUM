@@ -10,6 +10,7 @@ Implements:
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import mimetypes
 from datetime import date, datetime, timedelta
@@ -315,14 +316,20 @@ class GoogleDriveStateSync:
         self.ledger_dir = ledger_dir
         self.frozen_dir = frozen_dir
         self.staging_dir = staging_dir
+        self._downloaded_eod_hashes: dict[Path, bytes] = {}
 
     DEFAULT_EOD_LOOKBACK = 0
     RETRY_MAX_ATTEMPTS = 3
     RETRY_BASE_DELAY_SECONDS = 0.5
     EOD_SYNC_PATTERNS: tuple[tuple[str, str], ...] = (
+        (".", "ingest_summary.json"),
         ("nse_market_data", "sec_bhavdata_full_*.csv"),
         ("nse_market_data", "ind_close_all_*.csv"),
+        ("nse_market_data", "manifest.json"),
         ("bse_bhavcopy", "BhavCopy_BSE_CM_*.csv"),
+        ("bse_bhavcopy", "manifest.json"),
+        ("reference_data", "EQUITY_L.csv"),
+        ("reference_data", "fetch_reference_data_summary.json"),
     )
 
     def _call_with_retry(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -389,6 +396,7 @@ class GoogleDriveStateSync:
                 str(f.get("name", "")): str(f["id"])
                 for f in self._call_with_retry(self.client.list_folders, date_folder_id)
             }
+            subfolders["."] = date_folder_id
             files_cache: dict[str, list[dict[str, Any]]] = {}
             files_to_pull: list[tuple[str, dict[str, Any]]] = []
             missing_patterns: list[str] = []
@@ -425,6 +433,7 @@ class GoogleDriveStateSync:
                     local_dest = self.staging_dir / "ingest-eod" / session_name / subdir / fname
                     local_dest.parent.mkdir(parents=True, exist_ok=True)
                     local_dest.write_bytes(raw)
+                    self._downloaded_eod_hashes[local_dest] = hashlib.sha256(raw).digest()
                 pulled += 1
 
             if not session_hits:
@@ -602,6 +611,10 @@ class GoogleDriveStateSync:
             for p in sorted(self.staging_dir.rglob("*")):
                 if not p.is_file() or p.name.startswith(".") or p.name.endswith(".tmp"):
                     continue
+                raw = p.read_bytes()
+                previous = self._downloaded_eod_hashes.get(p)
+                if previous is not None and hashlib.sha256(raw).digest() == previous:
+                    continue  # This run consumed the archived input without producing a revision.
                 rel_parts = p.relative_to(self.staging_dir).parts[:-1]
                 cache_key = ("staging", *rel_parts)
                 target_folder = folder_cache.get(cache_key)
@@ -611,7 +624,7 @@ class GoogleDriveStateSync:
                 self.client.upsert_bytes(
                     target_folder,
                     p.name,
-                    p.read_bytes(),
+                    raw,
                     mimetype=self._guess_mimetype(p),
                 )
                 staging_files_pushed += 1

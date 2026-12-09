@@ -18,7 +18,10 @@ class _FrozenEveningDateTime(dt.datetime):
         return fixed if tz is None else fixed.astimezone(tz)
 
 
-def test_evening_pipeline_passes_next_session_to_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("rvol20", "existing"), [(3.8, False), (None, False), (None, True)])
+def test_evening_pipeline_writes_next_session_baseline_only_with_measured_rvol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rvol20: float | None, existing: bool,
+) -> None:
     monkeypatch.setattr(cli_mod, "datetime", _FrozenEveningDateTime)
 
     def _fake_load_staged(*, staging_root: Path, ingest_job: str, session_date: str) -> StagedSessionData:
@@ -39,11 +42,15 @@ def test_evening_pipeline_passes_next_session_to_baseline(tmp_path: Path, monkey
                 series="EQ",
                 isin="INE701A01010",
                 prior_return_pct=2.4,
-                rvol20=3.8,
+                rvol20=rvol20,
             )
         ],
     )
 
+    baseline_path = tmp_path / "staging/pipeline-evening/2026-12-07/same_cutoff_baseline.json"
+    if existing:
+        baseline_path.parent.mkdir(parents=True)
+        baseline_path.write_text('{"baseline_id": "previously-frozen"}')
     rc = cli_mod._run_formal_pipeline_job(
         "pipeline-evening",
         "2026-12-07",
@@ -57,9 +64,13 @@ def test_evening_pipeline_passes_next_session_to_baseline(tmp_path: Path, monkey
     )
     assert rc == 0
 
-    payload = json.loads(
-        (tmp_path / "staging" / "pipeline-evening" / "2026-12-07" / "same_cutoff_baseline.json").read_text(encoding="utf-8")
-    )
+    if rvol20 is None:
+        if existing:
+            assert json.loads(baseline_path.read_text()) == {"baseline_id": "previously-frozen"}
+        else:
+            assert not baseline_path.exists()
+        return
+    payload = json.loads(baseline_path.read_text(encoding="utf-8"))
     assert payload["baseline_id"] == "BASE-RVOL20-2026-12-08"
     assert payload["session_date"] == "2026-12-08"
 

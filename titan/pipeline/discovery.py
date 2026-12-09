@@ -13,7 +13,9 @@ from typing import Any
 from titan.features.universe import compute_release_lineage_id
 from titan.pipeline.bse_triage import classify_bse_notice
 from titan.pipeline.filing_reviews import BseFilingReview, eligible_review
+from titan.pipeline.momentum import scan_momentum
 from titan.pipeline.staged_loader import StagedSessionData
+from titan.schemas.momentum import MomentumScan
 from titan.schemas.sop_v3_models import (
     AccessLabel,
     AccessStatus,
@@ -82,6 +84,7 @@ class DiscoveryTriageResult:
     flagged_decisions: list[AssessedDecision] = field(default_factory=list)
     developing_restriction_items: list[AssessedDecision] = field(default_factory=list)
     rejected_thesis_items: list[AssessedDecision] = field(default_factory=list)
+    momentum_scan: MomentumScan | None = None
 
 
 def _match_routine_reason(headline: str) -> str | None:
@@ -177,6 +180,7 @@ def run_discovery_triage(
     run_id: str,
     reviews: dict[str, BseFilingReview] | None = None,
     cutoff: datetime | None = None,
+    observed_at: datetime | None = None,
 ) -> DiscoveryTriageResult:
     """
     Triage staged BSE announcements and NSE bulk/block deals into SOP V3.0 buckets
@@ -415,8 +419,21 @@ def run_discovery_triage(
         + len(developing_items)
         + len(rejected_thesis_items)
     )
+    # A dated technical observation is its own research item even when the issuer has news.
+    # Without an explicit cutoff a legacy caller cannot establish a point-in-time scan.
+    momentum_scan = None
+    technical_items: list[PendingItem] = []
+    staged.momentum_by_listing.clear()
+    if cutoff is not None:
+        momentum_scan, technical_items = scan_momentum(staged, cutoff=cutoff, observed_at=observed_at)
+        staged.momentum_by_listing = {
+            (row.exchange, row.ticker, row.series, row.isin, row.signal_session): row
+            for row in momentum_scan.listings
+            if row.adjustment_verified and row.prior_sessions and row.previous_close is not None and row.previous_close > 0
+        }
+        pending_items.extend(technical_items)
     accounting = UniqueItemAccounting(
-        raw_items=bse_row_count + len(staged.nse_deals),
+        raw_items=bse_row_count + len(staged.nse_deals) + len(technical_items),
         unique_items=len(routine_items) + assessed_total + len(pending_items),
         routine_items=len(routine_items),
         assessed_items=assessed_total,
@@ -426,6 +443,7 @@ def run_discovery_triage(
 
     return DiscoveryTriageResult(
         accounting=accounting,
+        momentum_scan=momentum_scan,
         routine_items=routine_items,
         pending_items=sorted(pending_items, key=lambda p: p.research_priority != "Priority"),
         headline_decisions=headline_decisions,

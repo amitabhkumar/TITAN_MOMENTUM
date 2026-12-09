@@ -44,6 +44,8 @@ def resolve_parent_evening_run(
     if archive_dir is not None and archive_dir.exists():
         pattern = f"TITAN_V3.0_{expected_parent_date}_EVENING_DISCOVERY_*.json"
         for json_path in sorted(archive_dir.glob(pattern)):
+            if json_path.name.endswith(".freeze_receipt.json"):
+                continue
             rep = TitanRunReport.model_validate_json(json_path.read_text(encoding="utf-8"))
             reports.append(rep)
 

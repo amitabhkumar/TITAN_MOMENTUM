@@ -202,6 +202,12 @@ def parse_ca_purpose(purpose: str) -> tuple[str, float | None, bool]:
     p = str(purpose or "").strip()
     pl = p.lower()
 
+    # Ratios for preference shares/debentures or composite schemes do not rebase ordinary shares.
+    if re.search(r"\b(?:de[- ]?merger|amalgamation|scheme of arrangement|capital reduction|"
+                 r"reduction of (?:share )?capital|consolidation of (?:equity )?shares|"
+                 r"special dividend|preference shares?|ncrps|ocrps|ccps|debentures?|warrants?)\b", pl):
+        return ("capital_action", None, True)
+
     if "rights" in pl:
         return ("rights", None, True)
 

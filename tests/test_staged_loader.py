@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
+import pytest
+from tests.test_momentum_history import CUTOFF, DAY, ISIN, _session
+from titan.common.calendar_gate import previous_trading_day
 from titan.outcomes.recall import evaluate_missed_mover_recall
+from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.staged_loader import load_staged_session_data
+from titan.schemas.momentum import MomentumEvidence
 from titan.schemas.sop_v3_models import AccessLabel
 
 
@@ -104,13 +110,41 @@ def test_load_staged_session_data_hydrates_universe_context_recall_and_access(tm
     assert ctx.nifty50_ret_1d_pct == 0.61
     assert ctx.sector_ret_1d_pct == 1.25
 
+    # Neither the prior close nor the RVOL of a different exchange, series or day can be borrowed.
+    lookup_only = MomentumEvidence.model_construct(previous_close=102, rvol20=2.25)
+    staged.momentum_by_listing.update(dict.fromkeys([
+        ("NSE", "RELIANCE", "EQ", "INE002A01018", "2026-12-03"),
+        ("NSE", "RELIANCE", "BE", "INE002A01018", "2026-12-04"),
+        ("BSE", "500325", "A", "INE002A01018", "2026-12-04"),
+        ("BSE", "543210", "B", "INE888A01018", "2026-12-04"),
+    ], lookup_only))
     movers = staged.build_market_mover_entries()
     assert len(movers) == 2
+    assert {m.ticker: m.rvol20 for m in movers} == {"RELIANCE": None, "543210": 2.25}
+    assert {m.ticker: m.prev_close for m in movers} == {"RELIANCE": 1300, "543210": 102}
+    assert {c.ticker: c.rvol20 for c in staged.build_baseline_candidates()} == {"RELIANCE": None, "543210": 2.25}
     recall = evaluate_missed_mover_recall(
         session_date="2026-12-04",
         market_entries=movers,
         assessed_decisions=[],
     )
     assert recall.eligible_unique_issuers == 2
-    assert recall.top20_gainers[0].ticker == "543210"  # +10% BSE-only preserved
+    assert recall.top20_gainers[0].ticker == "543210"
     assert recall.top20_gainers[1].ticker == "RELIANCE"  # +5% NSE primary
+
+
+def test_verified_split_basis_reaches_return_and_rvol_baseline(tmp_path):
+    day = DAY
+    # This window contains the 8 November special session, excluded from the 20-day mean.
+    for _ in range(21):
+        day = date.fromisoformat(previous_trading_day(str(day)))
+        _session(tmp_path, day, price=100, volume=100)
+    _session(tmp_path, DAY, price=51, prev=100, volume=400,
+             action=f"ISSUER,{ISIN},{DAY},0.5,split,False,Split from Rs 10 to Rs 5\n")
+    staged = load_staged_session_data(staging_root=tmp_path, ingest_job="ingest-eod", session_date=str(DAY))
+    run_discovery_triage(staged, session_date=str(DAY), run_id="split-test", cutoff=CUTOFF)
+    [mover] = staged.build_market_mover_entries()
+    [candidate] = staged.build_baseline_candidates()
+    assert mover.prev_close == 50 and mover.signal_bar.close == 51
+    assert mover.rvol20 == candidate.rvol20 == pytest.approx(2)
+    assert candidate.prior_return_pct == pytest.approx(2)

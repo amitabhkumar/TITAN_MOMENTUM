@@ -643,6 +643,9 @@ def export_sop_v3_processed_artifacts(
         "failure_investigation_templates": failure_templates,
     }
 
+    if report.momentum_scan is not None:
+        # Includes verified RVOL even below a past volume peak; full per-listing bars stay in staging.
+        digest_payload["momentum_scan"] = report.momentum_scan.model_dump(mode="json")
     digest_path = processed_dir / DIGEST_FILENAME
     _atomic_write_json(digest_path, digest_payload)
 

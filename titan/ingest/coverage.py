@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from titan.schemas.momentum import MomentumScan
 from titan.schemas.sop_v3_models import (
     PendingItem,
     ReportCompleteness,
@@ -154,6 +155,35 @@ class NineRouteCoverageBuilder:
                     )
                 )
         return matrix
+
+
+def momentum_route_coverage(routes: list[RouteCoverage], scan: MomentumScan) -> list[RouteCoverage]:
+    """Replace ingest-only status with what the independent technical scan measured."""
+    metrics = {
+        2: (("rvol20", "volume20_high"), "Abnormal turnover coverage unverified."),
+        3: (("delivery_pct", "delivery_vs_20d_mean_ratio"), "Deliverable-quantity history coverage unverified."),
+        4: (("ma50", "ma50_cross", "range20", "range50"), "52-week structure coverage unverified."),
+    }
+    output = []
+    for route in routes:
+        if route.route_id not in metrics:
+            output.append(route)
+            continue
+        keys, remaining = metrics[route.route_id]
+        measured = any(scan.metric_counts.get(k, 0) or scan.provisional_metric_counts.get(k, 0) for k in keys)
+        counts = ", ".join(
+            f"{k}={scan.metric_counts.get(k, 0)}/{scan.provisional_metric_counts.get(k, 0)}"
+            for k in keys
+        )
+        output.append(route.model_copy(update={
+            "status": RouteStatus.PARTIAL if measured else RouteStatus.UNAVAILABLE,
+            "source": f"{route.source}; quantitative scan (see momentum_scan.sources and gaps)",
+            "window": (f"Signal session {scan.signal_session or 'unavailable'}, cutoff {scan.cutoff.isoformat()}, "
+                       f"observed {scan.observed_at.isoformat()}"),
+            "scope": (f"{scan.listing_count} listings scanned, up to {scan.max_history} prior sessions. "
+                      f"Verified/provisional counts: {counts}. {remaining}"),
+        }))
+    return output
 
 
 def determine_report_completeness(
