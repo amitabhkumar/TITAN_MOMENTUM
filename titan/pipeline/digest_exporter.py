@@ -210,7 +210,8 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
             "breakout_50d": confirmed.breakout_50d if confirmed else None,
             "delivery_vs_20d_mean_ratio": confirmed.delivery_vs_20d_mean_ratio if confirmed else None,
             "rvol20": round(float(entry.rvol20), 2) if entry.rvol20 is not None else None,
-            "sector": staged.symbol_sector_map.get(sym, "Unmapped"),
+            "sector": staged.classifications.get(isin, {}).get("sector", "Unmapped"),
+            "index_membership": staged.symbol_sector_map.get(sym) if entry.exchange == "NSE" else None,
             "access_label": _access_label_str(access),
         }
 
@@ -386,9 +387,11 @@ def export_sop_v3_processed_artifacts(
         cov_pct = 0.0 if universe_equities > 0 else None
         cov_status = "UNAVAILABLE"
 
+    classified = set(staged_data.universe._by_isin).intersection(staged_data.classifications) if staged_data else set()
     sector_map_coverage = {
+        "classified_isins": len(classified), "membership_scope": "NSE constituent inventory only",
         "status": cov_status,
-        "sector_status": "Partial" if verified_symbols else "Missing", "peer_status": "Missing",
+        "sector_status": "Partial" if classified else "Missing", "peer_status": "Missing",
         "verified_symbols": verified_symbols, "unverified_symbols": legacy_symbols,
         "mapped_symbols": mapped_symbols,
         "universe_equities": universe_equities,
@@ -448,7 +451,7 @@ def export_sop_v3_processed_artifacts(
                 "quantity": d.quantity,
                 "trade_price": format(d.trade_price, "f"),
                 "value_cr": val_cr,
-                "sector": staged_data.symbol_sector_map.get(sym, "Unmapped"),
+                "sector": staged_data.classifications.get(security.isin, {}).get("sector", "Unmapped"),
                 "access_label": _access_label_str(cash_access(staged_data, security)),
                 "remarks": d.remarks,
             }
@@ -525,7 +528,7 @@ def export_sop_v3_processed_artifacts(
                     "subject": subj,
                     "exchange_summary": str(ann.get("MORE") or ann.get("HEADLINE") or "").strip(),
                     "attachment": str(ann.get("ATTACHMENTNAME") or "").strip(),
-                    "sector": staged_data.symbol_sector_map.get(sym, "Unmapped") if sym else "Unmapped",
+                    "sector": staged_data.classifications.get(sec.isin, {}).get("sector", "Unmapped") if sec else "Unmapped",
                     "access_label": _access_label_str(access),
                 }
             )

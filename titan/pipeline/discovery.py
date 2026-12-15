@@ -51,7 +51,7 @@ def _response(staged, sec):
 
 def _resolve_security_and_return(staged, *, symbol=None, scrip_code=None):
     sec = deal_security(staged, symbol) if symbol else staged.bse_announcement_listings.get(str(scrip_code))
-    sector = staged.symbol_sector_map.get(sec.ticker) if sec and sec.exchange == "NSE" else None
+    sector = staged.classifications.get(sec.isin, {}).get("sector") if sec and sec.identity_state == "Verified" else None
     return sec, _response(staged, sec), sector
 
 
@@ -80,7 +80,7 @@ def _candidate(staged, group, route, context, metrics):
         what_changed=" / ".join(item.event_summary for item in group),
         access_status=access, prior_rise_pct=prior, requires_extension_review=extend,
         open_questions=[item.exact_unanswered_question for item in group], warnings=warnings,
-        sector_status="Partial" if sec.exchange == "NSE" and sec.ticker in staged.symbol_sector_map else "Missing",
+        sector_status="Partial" if sec.identity_state == "Verified" and sec.isin in staged.classifications else "Missing",
     )
 
 

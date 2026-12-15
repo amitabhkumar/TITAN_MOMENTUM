@@ -36,6 +36,7 @@ def transactions(events, values):
 
 
 def build(root, doc, audit, report, data, recall):
+    from titan.pipeline.issuer_context import benchmark, context, coverage
     index = EvidenceIndex(root, doc, audit)
     ref = index.resolve
     proof = {e["evidence_id"]: e for e in doc["evidence"]}
@@ -64,6 +65,15 @@ def build(root, doc, audit, report, data, recall):
             metrics={k: values[k] for k in FIELDS if values.get(k) is not None},
             relative={c["name"]: {str(v["sessions"]): v["excess_pp"] for v in c["returns"]}
                       for c in metric.get("comparisons", [])}, events=[], cases=[], warnings=[])
+        info = data.classifications.get(sec["isin"]) if sec["identity_state"] == "Verified" else None
+        if info:
+            group.update(classification=context(info), classification_ref=ref("sector-map"),
+                         sector=info["sector"], sector_status="Partial", benchmark=benchmark(info))
+        if metric:
+            peers = [c for c in metric["comparisons"] if c["kind"] == "Peer"]
+            if peers:
+                group["peers"] = [dict(listing=ref(c["peer_listing_id"]), name=c["name"],
+                                       results=c["peer_results_status"]) for c in peers]
         if not metric:
             group["metric_gap"] = "No verified snapshot for this listing. Do not borrow other series."
         ids, trades = set(), []
@@ -115,8 +125,7 @@ def build(root, doc, audit, report, data, recall):
         completeness=doc["completeness"], coverage=doc["coverage"], watermarks=doc["watermarks"],
         accounting=doc["accounting"], candidate_counts={k:counts[k] for k in ("Event","Momentum","Hybrid")}, market_context=doc["market_context"],
         baseline=doc["baseline"], recall={k:v for k,v in doc["recall"].items() if k != "open_warning_ids"},
-        sector_mapping=dict(matched=sum(bool(m["sector"]) for m in metrics.values()),
-                            snapshots=len(metrics), scope="NSE index constituents only"),
+        sector_mapping=coverage(data, stock, metrics),
         recall_pin=recall, continuity=doc["continuity"], history=health,
         parent_reviews=[r.model_dump(mode="json") for r in continuity],
         parent_status_count=len(report.evening_parent_statuses),
@@ -127,6 +136,7 @@ def build(root, doc, audit, report, data, recall):
         guide=dict(cases=["candidate_ref", "route", "event_refs", "extension_review"],
                    trades=["event_ref", "date", "type", "client", "side", "shares", "price_inr", "value_inr"],
                    relative="Excess in percentage points by horizon. Omitted values unavailable.",
+                   peers="Up to three same-basic-industry issuers. When more qualify, use comparable reported turnover proximity. Review business fit and results.",
                    lookup="Resolve short references through the pinned retrieval map before freezing a decision.",
                    review="All groups require review. Handle all pages before qualitative comparison. No implicit permission."),
         groups=groups)

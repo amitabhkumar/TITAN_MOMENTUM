@@ -481,6 +481,16 @@ def run_ingest_job(
             summary["filing_evidence"] = {"status": "Unavailable", "gap": type(exc).__name__}
         if summary["status"] == "COMPLETE" and summary["filing_evidence"]["status"] != "Done":
             summary["status"] = "PRELIMINARY"
+    if (connectors_override is None and explicit_date in (None, datetime.now(IST).date().isoformat()) and is_trading_day
+            and job in {"ingest-eod", "ingest-morning"} and "reference_data" in summary["steps"]):
+        from titan.ingest.issuer_profiles import acquire
+        try:
+            end = datetime.fromisoformat(evaluate_calendar_gate(mode, date_tag).cutoff_time_ist)
+            summary["industry_master"] = acquire(run_dir, end)
+        except Exception as exc:
+            summary["industry_master"] = dict(status="Unavailable", gap=type(exc).__name__)
+        if summary["status"] == "COMPLETE":
+            summary["status"] = "PRELIMINARY"
     summary["finished_at_ist"] = datetime.now(IST).isoformat()
     (run_dir / "ingest_summary.json").write_text(
         json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"

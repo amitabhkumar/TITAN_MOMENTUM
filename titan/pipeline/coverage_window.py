@@ -41,10 +41,10 @@ def research_window(gate, staged, routes, cutoff, prepared):
             route.source = "No verified broker reports or revision feed available."
             route.window = "Unverified"
         elif route.route_id == 8:
-            partial = bool(staged.indices or staged.symbol_sector_map)
+            partial = bool(staged.indices or staged.symbol_sector_map or staged.classifications)
             route.status = RouteStatus.PARTIAL if partial else RouteStatus.UNAVAILABLE
-            route.source = "Incomplete sector mapping. Peer comparisons and global cues unverified."
-            route.window = "Dated indices only" if partial else "Unverified"
+            route.source = "Issuer and benchmark coverage incomplete. Peer results and global cues unverified."
+            route.window = "Dated references and available index closes" if partial else "Unverified"
     return ScanWindow(scheduled_cutoff=scheduled, evidence_cutoff=cutoff, observed_coverage_end=observed,
                       prepared_at=prepared, gap=gap,
                       coverage_basis="Start of reconciled BSE pagination, conservative lower bound. Other routes separate.")

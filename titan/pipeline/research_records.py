@@ -95,17 +95,20 @@ def records(report, data, route_keys, pins, day, target, prepared, movers, direc
             source_url=None, source_date=day, read_level="Unavailable", locator=name, retrieved_at=None,
             available_at=None, archive_ref=pin, gap="Aggregate index. See individual source receipts for times."))
     from titan.pipeline.research_archive import pin
-    from titan.pipeline.history_health import comparisons
+    from titan.pipeline.issuer_context import enrich_metrics
     evidence.append(dict(evidence_id="history-index", watermark_id=route_keys[7],
         source_name="Dated index closes", source_record_id="history_inventory",
         source_url=None, source_date=day, read_level="Unavailable", locator="history_inventory",
         retrieved_at=None, available_at=None, archive_ref=pins["source_receipts"],
         gap="See per-session checksums and receipt times"))
-    if data.industry_by_isin:
+    if data.classifications:
         evidence.append(dict(evidence_id="sector-map", watermark_id=route_keys[7],
-            source_name="Dated industry membership", source_record_id="symbol_sector_map.csv",
-            source_url=None, source_date=data.session_date, read_level="Unavailable", locator="sector_map",
-            retrieved_at=None, available_at=None, archive_ref=pins["source_receipts"],
+            source_name="Issuer classification by ISIN", source_record_id="issuer_industry_master" if data.classification_blob else "sector_map",
+            source_url=None, source_date=data.session_date,
+            read_level="Report read" if data.classification_time else "Unavailable",
+            locator="source_receipts / issuer_industry_master or sector_map / ISIN",
+            retrieved_at=data.classification_time, available_at=data.classification_time,
+            archive_ref=pins["source_receipts"],
             gap="Industry classification only. Peer results require independent review."))
     for item in report.routine_items + report.pending_items:
         event, source = event_record(item, route_keys, pins["raw_index"], day)
@@ -122,12 +125,9 @@ def records(report, data, route_keys, pins, day, target, prepared, movers, direc
         key = sec.listing_id
         securities.setdefault(key, sec)
         metrics[key] = metric_snapshot(row, ist(report.momentum_scan.observed_at),
-            data.symbol_sector_map.get(row.ticker) if row.exchange == "NSE" else None,
+            None,
             amounts.get((row.exchange, row.ticker, row.series)), "market-history")
-    comparisons(data, metrics.values())
-    if data.industry_by_isin:
-        from titan.pipeline.research_metrics import compare_peers
-        compare_peers(data, metrics, securities)
+    enrich_metrics(data, metrics, securities)
     for case in report.candidates:
         key = case.security.listing_id
         warning_ids = []

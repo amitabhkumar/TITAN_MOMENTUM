@@ -57,36 +57,60 @@ def reported_turnover(data):
 
 
 def compare_peers(data, metrics, securities):
-    """All verified same-industry, same-sector constituents. No selected or inferred peers."""
+    """Same basic industry and aligned windows. A comparator is not a forecast."""
+    from collections import Counter
+    from math import isfinite, log
     sessions = data.history_health.get("sessions", [])
-    if len(sessions) < 21:
+    if len(sessions) < 21 or len(set(sessions[:21])) != 21:
         return
+    counts = Counter(securities[key].isin for key in metrics)
     buckets = {}
     for key, row in metrics.items():
         sec = securities[key]
-        industry = data.industry_by_isin.get(sec.isin)
-        if (sec.exchange == "NSE" and sec.identity_state == "Verified" and industry and row["sector"]
-                and row["adjustment_status"] == "Verified"):
-            buckets.setdefault((row["sector"], industry), []).append(key)
-    for (_, industry), group in buckets.items():
+        basic = data.industry_by_isin.get(sec.isin)
+        info = getattr(data, "classifications", {}).get(sec.isin, {})
+        if (sec.identity_state == "Verified" and basic and row["sector"] and counts[sec.isin] == 1
+                and row["adjustment_status"] == "Verified"
+                and row.get("signal_session", sessions[0]) == sessions[0]):
+            buckets.setdefault((row["sector"], info.get("industry"), basic), []).append(key)
+
+    def number(v):
+        return type(v) in (int, float) and isfinite(v)
+
+    def turnover(k):
+        amount = metrics[k]["values"].get("reported_turnover_inr")
+        return log(amount) if number(amount) and amount > 0 else None
+
+    for (_, _, basic), group in buckets.items():
         for key in group:
             row = metrics[key]
+            peers = {}
             for other in sorted(group):
-                peer = securities[other]
-                if peer.isin == securities[key].isin:
+                if key == other:
                     continue
                 values = []
                 for n in (1, 3, 5, 20):
                     attr = f"return_{n}_pct"
                     stock = row["values"].get(attr)
-                    comparison = metrics[other]["values"].get(attr)
-                    excess = None if stock is None or comparison is None else stock - comparison
+                    comparator = metrics[other]["values"].get(attr)
+                    if not number(comparator):
+                        comparator = None
+                    excess = stock - comparator if number(stock) and comparator is not None else None
                     values.append(dict(sessions=n, start_session=sessions[n], end_session=sessions[0],
-                                       comparator_pct=comparison, excess_pp=excess,
+                                       comparator_pct=comparator, excess_pp=excess,
                                        gap=None if excess is not None else "Comparable closes missing"))
                 if any(v["excess_pp"] is not None for v in values):
-                    row["comparisons"].append(dict(kind="Peer", name=f"{industry} / {peer.ticker} {peer.series}",
-                        peer_listing_id=other, evidence_ids=["market-history","sector-map"],
-                        returns=values, peer_results_status="Missing"))
-                    row.update(peer_status="Partial", context_gaps=[
-                        "Only dated constituent peers. Results, wider industry and global context incomplete."])
+                    peers[other] = values
+            chosen = list(peers)
+            if len(chosen) > 3:
+                own = turnover(key)
+                if own is None:
+                    continue
+                chosen = sorted((k for k in chosen if turnover(k) is not None),
+                                key=lambda k: (abs(turnover(k)-own), k))[:3]
+            for other in chosen:
+                peer = securities[other]
+                row["comparisons"].append(dict(kind="Peer", name=f"{basic} / {peer.ticker} {peer.series}",
+                    peer_listing_id=other, evidence_ids=["market-history", "sector-map"],
+                    returns=peers[other], peer_results_status="Missing"))
+                row["peer_status"] = "Partial"

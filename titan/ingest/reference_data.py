@@ -311,8 +311,6 @@ def fetch_symbol_sector_map(
                 if not sym or sym == "NAN":
                     continue
                 has_members = True
-                if sym in seen_symbols:
-                    continue
                 seen_symbols.add(sym)
                 rows.append(
                     {
@@ -342,7 +340,7 @@ def fetch_symbol_sector_map(
         "status": "partial" if failed_indices else "ok",
         "file": "symbol_sector_map.csv",
         "path": str(out_path),
-        "unique_symbols": len(rows),
+        "unique_symbols": len(seen_symbols),
         "indices_loaded": len(loaded_indices),
         "indices_expected": len(SECTOR_INDICES),
         "indices_failed": failed_indices,

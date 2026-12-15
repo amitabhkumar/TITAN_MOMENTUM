@@ -23,6 +23,8 @@ def coverage(report, data, requested, actual, receipt):
         gaps.append("NSE corporate announcement index unavailable. Deal files cover separate disclosures.")
     else:
         gaps.append(data.nse_announcement_evidence.get("gap", "NSE disclosure coverage incomplete"))
+    gaps.extend(data.classification_gaps)
+    mapped = {r.isin for r in scan.listings if r.isin in data.classifications} if scan else set()
     for route in report.routes_coverage:
         key = ROUTES[route.route_id - 1]
         status = route.status.value
@@ -32,7 +34,7 @@ def coverage(report, data, requested, actual, receipt):
         count = {1: len(data.momentum_by_listing), 2: measured.get("rvol20"), 3: measured.get("delivery_pct"),
                  4: max((measured.get(k, 0) for k in ("range20", "ma20", "ma50")), default=0),
                  5: len(data.bse_announcements) + len(data.nse_announcements), 6: len(data.nse_deals),
-                 8: len(data.symbol_sector_map), 9: len(data.ca_events)}.get(route.route_id)
+                 8: len(mapped), 9: len(data.ca_events)}.get(route.route_id)
         if count and status == "Unavailable":
             status = "Partial"
         if status == "Unavailable":

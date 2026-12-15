@@ -50,6 +50,8 @@ def archive(directory, data, report, full, prepared):
     if path.is_file():
         receipts["ingest"] = pin(directory, path.read_bytes())
     sector_file = data.staging_dir / "reference_data" / "symbol_sector_map.csv"
+    if data.classification_blob:
+        receipts["issuer_industry_master"] = pin(directory, data.classification_blob)
     if sector_file.is_file():
         receipts["sector_map"] = pin(directory, sector_file.read_bytes())
     scan = report.momentum_scan

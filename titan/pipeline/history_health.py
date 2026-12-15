@@ -114,12 +114,16 @@ def inventory(data, signal, cutoff):
         core_files_verified=len(days) == 60 and not any(gaps.values()), receipts=rows)
 
 
-def comparisons(data, metrics):
+def comparisons(data, metrics, sector_indices=None):
     sessions = data.history_health.get("sessions", [])
     for record in metrics:
-        if len(sessions) < 21 or record["adjustment_status"] != "Verified":
+        if (len(sessions) < 21 or len(set(sessions[:21])) != 21
+                or record.get("signal_session", sessions[0]) != sessions[0]
+                or record["adjustment_status"] != "Verified"):
             continue
-        for kind, name in [("Index", "Nifty 50"), ("Sector", record["sector"])]:
+        sector = (sector_indices.get(record["listing_id"]) if sector_indices is not None
+                  else record["sector"])
+        for kind, name in [("Index", "Nifty 50"), ("Sector", sector)]:
             if not name:
                 continue
             values = []
@@ -134,4 +138,5 @@ def comparisons(data, metrics):
                     comparator_pct=pct, excess_pp=excess, gap=None if excess is not None else "Comparable closes missing"))
             if any(v["excess_pp"] is not None for v in values):
                 record["comparisons"].append(dict(kind=kind, name=name, peer_listing_id=None,
-                    evidence_ids=["history-index"], returns=values, peer_results_status="N/A"))
+                    evidence_ids=["history-index"] + (["sector-map"] if kind == "Sector" else []),
+                    returns=values, peer_results_status="N/A"))

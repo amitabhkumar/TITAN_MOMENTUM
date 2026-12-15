@@ -165,6 +165,33 @@ class ScanInputs:
                 except (*ERRORS, BadZipFile, csv.Error) as exc:
                     self.log["gaps"].append(f"{day} {name}: {exc}")
 
+    def industry(self, prior):
+        """Restore one cumulative, validated EOD reference without editing an earlier snapshot."""
+        from titan.common.industry import MASTER, validate_cache
+        for day in session_window(prior, 5):
+            prefix = Path("ingest-eod", str(day))
+            rel = prefix / "reference_data" / MASTER
+            try:
+                parent = self.folder(rel.parts[:-1])
+                if not parent:
+                    continue
+                if parent not in self.files:
+                    self.files[parent] = unique(self.client.list_files(parent))
+                if MASTER not in self.files[parent]:
+                    continue
+                raw, proof = self.read(rel)
+                path = prefix / "ingest_summary.json"
+                manifest, receipt = self.read(path)
+                summary = json.loads(manifest)
+                if summary["date_tag"] != str(day):
+                    raise ValueError("Mismatched issuer master date")
+                validate_cache(raw, summary["industry_master"], day, self.cutoff)
+                self.keep(path, manifest, receipt)
+                self.keep(rel, raw, proof)
+                return
+            except ERRORS as exc:
+                self.log["gaps"].append(f"{rel}: {exc}")
+
     def restore(self, job, target, trading):
         mode = job.split("-", 1)[-1]
         try:
@@ -186,6 +213,10 @@ class ScanInputs:
             except ERRORS as exc:
                 self.log["gaps"].append(f"{args[0]}: {exc}")
         if mode in ("morning", "evening") and trading:
+            try:
+                self.industry(prior)
+            except ERRORS as exc:
+                self.log["gaps"].append(f"Industry cache: {exc}")
             try:
                 self.supplements(session_window(target if mode == "evening" else prior))
             except ERRORS as exc:

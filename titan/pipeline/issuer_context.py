@@ -1,0 +1,104 @@
+"""Join company classifications by ISIN and choose explicit return comparators separately."""
+import json
+from titan.common.industry import ERRORS, MASTER, resolve, validate_cache
+
+# Broad Indian sector indices with matching scope. A thematic holding does not define a sector.
+BENCHMARK = {
+    "Automobile and Auto Components": "Nifty Auto",
+    "Chemicals": "Nifty Chemicals",
+    "Consumer Durables": "Nifty Consumer Durables",
+    "Fast Moving Consumer Goods": "Nifty FMCG",
+    "Financial Services": "Nifty Financial Services",
+    "Healthcare": "Nifty Healthcare Index",
+    "Information Technology": "Nifty IT",
+    "Media, Entertainment & Publication": "Nifty Media",
+    "Metals & Mining": "Nifty Metal",
+    "Oil, Gas & Consumable Fuels": "Nifty Oil & Gas",
+    "Realty": "Nifty Realty",
+}
+
+
+def load_master(data, cutoff):
+    path = data.staging_dir / "reference_data" / MASTER
+    if not path.is_file():
+        data.classification_gaps.append("Issuer master absent")
+        return
+    try:
+        raw = path.read_bytes()
+        summary = json.loads((data.staging_dir / "ingest_summary.json").read_bytes())
+        if summary["date_tag"] != data.session_date:
+            raise ValueError("Wrong issuer master session")
+        obj = validate_cache(raw, summary["industry_master"], data.session_date, cutoff)
+        profiles, conflicts = resolve(obj, cutoff)
+        data.classification_blob = raw
+        data.classification_time = summary["industry_master"]["completed"]
+        if obj.get("nifty") and not any(r.get("url") == obj["nifty"]["url"] for r in profiles.values()):
+            data.classification_gaps.append("No usable Nifty 1000 sector snapshot")
+        if any(k not in profiles or "industry" not in profiles[k] for k in obj["profiles"]):
+            data.classification_gaps.append("Expired or conflicting company profiles excluded")
+        for key, entry in profiles.items():
+            previous = data.classifications.get(key)
+            if previous and previous["sector"] != entry["sector"]:
+                conflicts.append(key)
+            else:
+                data.classifications[key] = entry
+        for key in set(conflicts) | data.classification_conflicts:
+            data.classifications.pop(key, None)
+            data.classification_gaps.append(f"{key} conflicting classification")
+        if obj["gaps"]:
+            data.classification_gaps.append(f"{len(obj['gaps'])} source gaps in issuer master")
+        data.loaded_sources.append(MASTER)
+    except ERRORS as exc:
+        data.classification_gaps.append(f"Unverified issuer master ({type(exc).__name__})")
+    data.industry_by_isin = {k: row["basic_industry"] for k, row in data.classifications.items()
+                             if row.get("basic_industry") and row.get("industry")}
+
+
+def benchmark(info):
+    if info.get("industry") == "Banks":
+        return "Nifty Bank"
+    return BENCHMARK.get(info.get("sector"))
+
+
+def context(info):
+    return {k: info[k] for k in ("macro", "industry", "basic_industry", "observed", "url", "source", "effective") if k in info}
+
+
+def enrich_metrics(data, metrics, securities):
+    from titan.pipeline.history_health import comparisons
+    from titan.pipeline.research_metrics import compare_peers
+    indices = {}
+    for key, row in metrics.items():
+        sec = securities[key]
+        row["comparisons"] = []
+        row["peer_status"] = "Missing"
+        row["evidence_ids"] = [e for e in row["evidence_ids"] if e != "sector-map"]
+        info = data.classifications.get(sec.isin) if sec.identity_state == "Verified" else None
+        row["sector"] = info["sector"] if info else None
+        row["sector_status"] = "Partial" if info else "Missing"
+        if info:
+            row["evidence_ids"].append("sector-map")
+            indices[key] = benchmark(info)
+    comparisons(data, metrics.values(), indices)
+    if data.industry_by_isin:
+        compare_peers(data, metrics, securities)
+    for row in metrics.values():
+        gaps = ["Global cues and peer results require separate review."]
+        if not row["sector"]:
+            gaps.append("Verified issuer sector missing.")
+        elif not any(c["kind"] == "Sector" for c in row["comparisons"]):
+            gaps.append("Matching sector index or comparable closes unavailable.")
+        if row["peer_status"] == "Missing":
+            gaps.append("No verified comparable basic-industry peer with aligned returns.")
+        row["context_gaps"] = gaps
+
+
+def coverage(data, securities, metrics):
+    rows = list(metrics.items())
+    return dict(scope="Verified issuer ISINs in listing snapshots. Index membership counted separately.",
+                snapshots=len(rows), matched=sum(bool(m["sector"]) for _, m in rows),
+                basic_industries_mapped=sum(bool(m["sector"]) and securities[k]["isin"] in
+                                             data.industry_by_isin for k,m in rows),
+                peer_returns=sum(m["peer_status"] != "Missing" for _, m in rows),
+                benchmark_returns=sum(any(c["kind"] == "Sector" for c in m["comparisons"]) for _, m in rows),
+                membership_symbols=len(data.symbol_sector_map), gaps=data.classification_gaps)

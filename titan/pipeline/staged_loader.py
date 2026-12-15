@@ -58,6 +58,11 @@ class StagedSessionData:
     indices: dict[str, NseIndexCloseRow] = field(default_factory=dict)
     symbol_sector_map: dict[str, str] = field(default_factory=dict)
     industry_by_isin: dict[str, str] = field(default_factory=dict)
+    classifications: dict[str, dict] = field(default_factory=dict)
+    classification_gaps: list[str] = field(default_factory=list)
+    classification_conflicts: set[str] = field(default_factory=set)
+    classification_blob: bytes | None = None
+    classification_time: str | None = None
     access_gaps: dict = field(default_factory=dict)
     unverified_sector_symbols: set[str] = field(default_factory=set)
     etf_symbols: set[str] = field(default_factory=set)
@@ -138,20 +143,8 @@ class StagedSessionData:
             volatility_summary=vol_summary,
             sector_name=sec.index_name if sec else sector_name,
             sector_ret_1d_pct=sec.change_pct if sec else None,
-            peers=[
-                PeerReturnWindow(
-                    peer_ticker=r.symbol,
-                    status="Available",
-                    ret_1d_pct=round(((r.bar.close - r.prev_close) / r.prev_close) * 100.0, 2),
-                )
-                for r in self.nse_equity_rows
-                if r.validation.is_valid
-                and not any(key[:3] == ("NSE", r.symbol, r.series) for key in self.quarantined)
-                and r.prev_close
-                and r.prev_close > 0
-                and r.bar.close is not None
-                and self.symbol_sector_map.get(r.symbol, "").upper() == sector_name.upper()
-            ][:3] or [PeerReturnWindow(peer_ticker="UNAVAILABLE", status="Missing")],
+            # A market-level context has no issuer against which to select peers.
+            peers=[PeerReturnWindow(peer_ticker="UNAVAILABLE", status="Missing")],
             company_vs_sector_explanation="Hydrated from official NSE ind_close_all.",
         )
 
@@ -743,6 +736,9 @@ def load_staged_session_data(
     index_listings(data)
     if sec_map_file.exists():
         _sectors(data, sec_map_file, disclosure_cutoff or price_cutoff)
+    if disclosure_cutoff or price_cutoff:
+        from titan.pipeline.issuer_context import load_master
+        load_master(data, disclosure_cutoff or price_cutoff)
 
     # 6. NSE Bulk & Block Deals
     deals_dir = run_dir / "nse_deals"
@@ -888,9 +884,13 @@ def _sectors(data, path, cutoff):
             if sector and symbol:
                 by_symbol.setdefault(symbol, set()).add((isin, sector, record.get("sector_effective_date"), (record.get("industry") or "").strip()))
         for symbol, entries in by_symbol.items():
-            if len(entries) != 1:
+            pairs = {(isin, effective) for isin, _, effective, _ in entries}
+            labels = {label for _, _, _, label in entries if label}
+            if len(pairs) != 1:
                 continue
-            isin, sector, effective, industry = next(iter(entries))
+            isin, effective = next(iter(pairs))
+            sector = " | ".join(sorted({index for _, index, _, _ in entries}))
+            industry = next(iter(labels)) if len(labels) == 1 else None
             if cutoff:
                 actual = {sec.isin for (sym, _), sec in data.nse_listings.items() if sym == symbol}
                 if not isin or actual != {isin} or effective != data.session_date:
@@ -899,8 +899,18 @@ def _sectors(data, path, cutoff):
                 data.unverified_sector_symbols.add(symbol)
             else:
                 data.symbol_sector_map[symbol] = sector
-                if cutoff and industry.casefold() not in ("", "-", "n/a", "other", "others", "unknown", "na"):
-                    data.industry_by_isin[isin] = industry
+                # The CSV's "Industry" field contains broad sector labels, not peer groups.
+                from titan.common.industry import SECTORS, verify_isin
+                if cutoff and len(labels) > 1:
+                    data.classification_gaps.append(f"{isin} conflicting constituent sectors")
+                    data.classification_conflicts.add(isin)
+                if cutoff and industry in SECTORS:
+                    try:
+                        verify_isin(isin)
+                    except ValueError:
+                        continue
+                    data.classifications[isin] = dict(sector=industry, observed=stamp.isoformat(),
+                                                      url="symbol_sector_map.csv")
         if legacy:
             data.price_load_errors.append("Legacy sector file lacks a receipt. Counted for inventory only.")
         data.loaded_sources.append(path.name)
