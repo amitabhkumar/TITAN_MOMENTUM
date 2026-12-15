@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 
 from titan.common.calendar_gate import IST, previous_trading_day
 from titan.common.identity import bse_disclosure, nse_disclosure
+from titan.common.nse_sources import WEB_ORIGIN
 from titan.ingest.filing_bodies import acquire, download
 from titan.ingest.reference_data import make_nse_session
 from titan.schemas.sop_v3_models import RouteStatus
@@ -29,7 +30,7 @@ def nse_row(source):
 
 
 def nse_index(folder, start, cutoff, fetch, clock):
-    url = "https://www.nseindia.com/api/corporate-announcements?" + urlencode(
+    url = f"{WEB_ORIGIN}/api/corporate-announcements?" + urlencode(
         dict(index="equities", from_date=start.strftime("%d-%m-%Y"), to_date=cutoff.strftime("%d-%m-%Y")))
     attempted = clock()
     raw = fetch(url, 12_000_000)

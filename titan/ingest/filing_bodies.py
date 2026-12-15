@@ -11,6 +11,7 @@ from pypdf import PdfReader
 from pypdf.constants import UserAccessPermissions
 
 from titan.common.calendar_gate import IST
+from titan.common.nse_sources import RECEIPT_HOSTS
 from titan.pipeline.bse_triage import classify_bse_notice
 
 MAX_PDF = 8_000_000
@@ -28,7 +29,7 @@ def document_url(venue, attachment):
     name = attachment.strip()
     if venue == "BSE" and re.fullmatch(r"[\w.-]+\.pdf", name, re.I):
         name = "https://www.bseindia.com/xml-data/corpfiling/AttachLive/" + name
-    hosts = {"NSE": {"nsearchives.nseindia.com", "nsearchives.nseindia.in", "archives.nseindia.com", "www.nseindia.com"},
+    hosts = {"NSE": {"nsearchives.nseindia.com", "nsearchives.nseindia.in", "archives.nseindia.com", *RECEIPT_HOSTS},
              "BSE": {"www.bseindia.com", "www.bseindia.in"}}
     try:
         url = urlsplit(name)

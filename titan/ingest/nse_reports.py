@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
+from titan.common.nse_sources import WEB_ORIGIN
 from titan.ingest.coverage import NineRouteCoverageBuilder
 from titan.ingest.nse_access import decode_master, official_url, reconcile
 from titan.ledger.watermarks import WatermarkLedger
@@ -23,7 +24,7 @@ from titan.schemas.sop_v3_models import AccessLabel, AccessStatus, RouteStatus
 logger = logging.getLogger("titan.ingest.nse_reports")
 
 IST = ZoneInfo("Asia/Kolkata")
-PAGE = "https://www.nseindia.com/all-reports"
+PAGE = WEB_ORIGIN + "/all-reports"
 PATTERN = re.compile(
     r"^(REG1_IND\d{6}|sec_list_\d{8}|eq_band_changes_\d{8}|sme_bands_complete_\d{8})\.csv$"
 )
@@ -640,7 +641,7 @@ def fetch_nse_all_reports(
                 band_dates = [filedate(n) for n in selected if n.startswith("eq_band_changes_")]
                 if band_dates:
                     history_url = (
-                        "https://www.nseindia.com/api/eqsurvactions?from_date="
+                        f"{WEB_ORIGIN}/api/eqsurvactions?from_date="
                         + min(band_dates).strftime("%d-%m-%Y")
                         + "&to_date="
                         + max(band_dates).strftime("%d-%m-%Y")

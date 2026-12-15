@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from titan.common.nse_sources import CA_PATH, WEB_ORIGIN
 from titan.features.universe import UniverseRegistry
 from titan.ingest.coverage import NineRouteCoverageBuilder
 from titan.ledger.watermarks import WatermarkLedger
@@ -38,7 +39,7 @@ NSE_HEADERS = {
     ),
     "Accept": "text/csv,application/json,text/plain,*/*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/",
+    "Referer": WEB_ORIGIN + "/",
 }
 
 # Exact (slug, exact index_name in ind_close_all_*.csv) pairs
@@ -150,7 +151,7 @@ def make_nse_session() -> requests.Session:
     sess = requests.Session()
     sess.headers.update(NSE_HEADERS)
     try:
-        sess.get("https://www.nseindia.com/", timeout=20)
+        sess.get(WEB_ORIGIN + "/", timeout=20)
     except Exception:
         pass
     return sess
@@ -158,7 +159,7 @@ def make_nse_session() -> requests.Session:
 
 @contextmanager
 def _open_live_nse_session() -> Any:
-    """Open a Chromium browser context warmed on nseindia.com, falling back to requests."""
+    """Open a Chromium browser context warmed on the NSE web origin, falling back to requests."""
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
@@ -180,11 +181,11 @@ def _open_live_nse_session() -> Any:
                 context = browser.new_context()
                 page = context.new_page()
                 page.set_default_timeout(45000)
-                page.goto("https://www.nseindia.com/", wait_until="domcontentloaded", timeout=60000)
+                page.goto(WEB_ORIGIN + "/", wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(2500)
                 try:
                     page.goto(
-                        "https://www.nseindia.com/market-data/live-equity-market",
+                        WEB_ORIGIN + "/market-data/live-equity-market",
                         wait_until="domcontentloaded",
                         timeout=30000,
                     )
@@ -359,7 +360,7 @@ def fetch_etf_list(
     *,
     uploader: UploaderFn | None = None,
 ) -> dict[str, Any]:
-    url = "https://www.nseindia.com/api/etf"
+    url = WEB_ORIGIN + "/api/etf"
     r = sess.get(url, timeout=30)
     r.raise_for_status()
     payload = r.json()
@@ -408,7 +409,7 @@ def fetch_ca_feed(
     from_dt = (now_ist - timedelta(days=100)).strftime("%d-%m-%Y")
     to_dt = (now_ist + timedelta(days=14)).strftime("%d-%m-%Y")
     url = (
-        f"https://www.nseindia.com/api/corporates-corporateActions"
+        f"{WEB_ORIGIN}{CA_PATH}"
         f"?index=equities&from_date={from_dt}&to_date={to_dt}"
     )
     r = sess.get(url, timeout=30)

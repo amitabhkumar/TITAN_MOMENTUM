@@ -16,6 +16,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from titan.common.calendar_gate import IST, _load_calendar_year_metadata, load_exchange_calendar
+from titan.common.nse_sources import corporate_action_source
 from titan.ingest.bse_bhavcopy import validate as validate_bse
 from titan.ingest.nse_market_data import market_attempt_name, validate as validate_nse
 from titan.storage.nse_historical_identity import identity_master, udiff_name
@@ -101,7 +102,7 @@ def _check_file(record: dict, path: str, body: bytes, status: str) -> None:
 def _check_ca(reference: dict, path: str, body: bytes) -> None:
     record = reference["fetches"]["ca_feed"]
     _check_file(record, path, body, "ok")
-    if not str(record.get("source_url", "")).startswith("https://www.nseindia.com/api/corporates-corporateActions?"):
+    if not corporate_action_source(record.get("source_url", "")):
         raise ValueError("Unexpected corporate-action source")
     reader = csv.DictReader(io.StringIO(body.decode("utf-8-sig")))
     if not {"symbol", "isin", "ex_date", "price_factor", "ca_type", "needs_manual_review"}.issubset(reader.fieldnames or []):

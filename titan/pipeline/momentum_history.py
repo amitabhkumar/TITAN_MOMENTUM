@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from zipfile import BadZipFile
 
 from titan.common.calendar_gate import IST, _load_calendar_year_metadata, load_exchange_calendar, previous_trading_day
+from titan.common.nse_sources import corporate_action_source
 from titan.features.market_metrics import DailyOhlcvBar, _adjusted_bar, validate_ohlcv_bar
 from titan.features.universe import classify_equity_segment, is_ordinary_equity
 from titan.ingest.bse_bhavcopy import csv_bytes, parse_bse_udiff_bhavcopy
@@ -233,10 +234,9 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
     events = defaultdict(list)
     raw = _source(path, cutoff, root, result, "ca_feed")
     rec = _json(reference / "fetch_reference_data_summary.json")["fetches"]["ca_feed"]
-    source = urlparse(rec["source_url"])
-    if source.hostname != "www.nseindia.com" or source.path != "/api/corporates-corporateActions":
+    if not corporate_action_source(rec["source_url"]):
         raise ValueError("unverified corporate-action source")
-    query = parse_qs(source.query)
+    query = parse_qs(urlparse(rec["source_url"]).query)
     start, end = [datetime.strptime(query[k][0], "%d-%m-%Y").date() for k in ("from_date", "to_date")]
     reader = _csv(raw)
     needed = {"symbol", "isin", "ca_type", "ex_date", "price_factor", "needs_manual_review"}
