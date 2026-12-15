@@ -373,7 +373,9 @@ def export_sop_v3_processed_artifacts(
     universe_equities = len(getattr(staged_data.universe, "_by_isin", {})) if staged_data else 0
     eligible = {r.security.ticker for group in staged_data.universe._by_isin.values()
                 for r in group if r.security.exchange == "NSE"} if staged_data else set()
-    mapped_symbols = len(eligible.intersection(staged_data.symbol_sector_map)) if staged_data else 0
+    verified_symbols = len(eligible.intersection(staged_data.symbol_sector_map)) if staged_data else 0
+    legacy_symbols = len(eligible.intersection(staged_data.unverified_sector_symbols)) if staged_data else 0
+    mapped_symbols = verified_symbols + legacy_symbols
     if universe_equities > 0 and mapped_symbols > 0:
         cov_pct: float | None = round(100.0 * mapped_symbols / universe_equities, 2)
         cov_status = "PARTIAL"
@@ -386,13 +388,14 @@ def export_sop_v3_processed_artifacts(
 
     sector_map_coverage = {
         "status": cov_status,
-        "sector_status": "Partial" if mapped_symbols else "Missing", "peer_status": "Missing",
+        "sector_status": "Partial" if verified_symbols else "Missing", "peer_status": "Missing",
+        "verified_symbols": verified_symbols, "unverified_symbols": legacy_symbols,
         "mapped_symbols": mapped_symbols,
         "universe_equities": universe_equities,
         "coverage_pct": cov_pct,
         "note": (
             f"NSE sector constituents map covers {mapped_symbols}/{universe_equities} "
-            f"({cov_pct:.2f}%)."
+            f"({cov_pct:.2f}%). {legacy_symbols} lack receipts and are excluded from comparisons."
             if cov_pct is not None and universe_equities > 0
             else "Sector constituent mapping unavailable or unhydrated in this run."
         ),

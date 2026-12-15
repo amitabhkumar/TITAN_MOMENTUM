@@ -57,6 +57,7 @@ class StagedSessionData:
     bse_equity_rows: list[BseUdiffEquityRow] = field(default_factory=list)
     indices: dict[str, NseIndexCloseRow] = field(default_factory=dict)
     symbol_sector_map: dict[str, str] = field(default_factory=dict)
+    unverified_sector_symbols: set[str] = field(default_factory=set)
     etf_symbols: set[str] = field(default_factory=set)
     access_by_symbol_series: dict[tuple[str, str], AccessStatus] = field(default_factory=dict)
     nse_listings: dict[tuple[str, str], SecurityIdentifier] = field(default_factory=dict)
@@ -65,6 +66,13 @@ class StagedSessionData:
     delivery_sources: list[str] = field(default_factory=list)
     deal_receipts: dict = field(default_factory=dict)
     quarantined: set[tuple] = field(default_factory=set)
+    filing_cache: dict = field(default_factory=dict)
+    notice_bodies: dict = field(default_factory=dict)
+    nse_announcements: list[dict] = field(default_factory=list)
+    nse_announcement_evidence: dict = field(default_factory=dict)
+    linked_releases: dict = field(default_factory=dict)
+    history_health: dict = field(default_factory=dict)
+    index_history: dict = field(default_factory=dict)
     nse_deals: list[NseDealRow] = field(default_factory=list)
     bse_announcements: list[dict[str, Any]] = field(default_factory=list)
     ca_events: list[dict[str, str]] = field(default_factory=list)
@@ -655,6 +663,7 @@ def load_staged_session_data(
     data = StagedSessionData(session_date=session_date, staging_dir=run_dir)
     if closed_session_cutoff is not None:
         _load_closed_session_context(data, closed_session_cutoff)
+        _load_filings(data, closed_session_cutoff)
         return data
     morning = ingest_job == "ingest-morning"
     day = dt.date.fromisoformat(previous_trading_day(session_date) if morning else session_date)
@@ -673,13 +682,6 @@ def load_staged_session_data(
         data.loaded_sources.append(etf_file.name)
 
     sec_map_file = ref_dir / "symbol_sector_map.csv"
-    if sec_map_file.exists():
-        for r in csv.DictReader(io.StringIO(sec_map_file.read_text(encoding="utf-8-sig"))):
-            sym = (r.get("symbol") or "").strip().upper()
-            idx_name = (r.get("sector_index_name") or "").strip()
-            if sym and idx_name:
-                data.symbol_sector_map[sym] = idx_name
-        data.loaded_sources.append(sec_map_file.name)
 
     ca_file = _first_match(ref_dir, "ca_feed_*.csv")
     if ca_file:
@@ -733,6 +735,8 @@ def load_staged_session_data(
         load_access(data, payload, str(day), disclosure_cutoff or price_cutoff)
         data.loaded_sources.append(access_file.name)
     index_listings(data)
+    if sec_map_file.exists():
+        _sectors(data, sec_map_file, disclosure_cutoff or price_cutoff)
 
     # 6. NSE Bulk & Block Deals
     deals_dir = run_dir / "nse_deals"
@@ -812,4 +816,85 @@ def load_staged_session_data(
 
     master = _first_match_in_dirs(eod_search_dirs, "bse_data/security_master", "security_master.csv")
     _index_bse_announcements(data, master)
+    if disclosure_cutoff:
+        _load_filings(data, disclosure_cutoff)
     return data
+
+
+def _load_filings(data, cutoff):
+    from titan.ingest.announcements import nse_row
+    folder = data.staging_dir / "filing_evidence"
+    if not (folder / "manifest.json").exists():
+        return
+    try:
+        receipt = json.loads((folder / "manifest.json").read_bytes())
+        run = json.loads((data.staging_dir / "ingest_summary.json").read_bytes())
+        if receipt != run.get("filing_evidence") or receipt["session"] != data.session_date:
+            raise ValueError("Unmatched announcement acquisition")
+        raw = (folder / "bodies.json").read_bytes()
+        if receipt["bodies_sha256"] != hashlib.sha256(raw).hexdigest():
+            raise ValueError("Filing index checksum mismatch")
+        data.filing_cache = json.loads(raw)
+        proof = receipt["nse"]
+        if proof["status"] == "Unavailable":
+            data.nse_announcement_evidence = proof
+            return
+        start, retrieved = instant(receipt["start"]), instant(proof["retrieved_at"])
+        raw = (folder / "nse.json").read_bytes()
+        if not start <= retrieved <= cutoff or proof["sha256"] != hashlib.sha256(raw).hexdigest():
+            raise ValueError("NSE receipt outside cutoff or checksum mismatch")
+        rows = json.loads(raw)
+        admitted = []
+        for source in rows:
+            try:
+                _, _, public = nse_row(source)
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if start <= public <= retrieved:
+                admitted.append(source)
+        if len(rows) != proof["rows"] or len(admitted) != proof["admitted"]:
+            raise ValueError("NSE filing count discrepancy")
+        data.nse_announcements = admitted
+        data.nse_announcement_evidence = dict(proof, requested_from=receipt["start"])
+    except (KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
+        data.price_load_errors.append(f"Filing verification failed ({exc})")
+
+
+def _sectors(data, path, cutoff):
+    # Index membership is a partial sector reference. Never infer a sector from the name.
+    try:
+        raw = path.read_bytes()
+        receipt_path = data.staging_dir / "ingest_summary.json"
+        legacy = bool(cutoff and not receipt_path.is_file())
+        if cutoff and not legacy:
+            summary = json.loads(receipt_path.read_bytes())
+            proof = summary["steps"]["reference_data"]["manifest"]["fetches"]["symbol_sector_map"]
+            stamp = instant(proof.get("completed_at_ist") or summary.get("finished_at_ist"))
+            if (not stamp or stamp > cutoff or summary["date_tag"] != data.session_date
+                    or proof.get("status") not in {"ok", "partial"}
+                    or proof["sha256"] != hashlib.sha256(raw).hexdigest()):
+                raise ValueError("Unverified or late sector receipt")
+        by_symbol = {}
+        for record in csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))):
+            symbol = (record.get("symbol") or "").strip().upper()
+            sector = (record.get("sector_index_name") or "").strip()
+            isin = (record.get("isin") or "").strip().upper()
+            if sector and symbol:
+                by_symbol.setdefault(symbol, set()).add((isin, sector, record.get("sector_effective_date")))
+        for symbol, entries in by_symbol.items():
+            if len(entries) != 1:
+                continue
+            isin, sector, effective = next(iter(entries))
+            if cutoff:
+                actual = {sec.isin for (sym, _), sec in data.nse_listings.items() if sym == symbol}
+                if not isin or actual != {isin} or effective != data.session_date:
+                    continue
+            if legacy:
+                data.unverified_sector_symbols.add(symbol)
+            else:
+                data.symbol_sector_map[symbol] = sector
+        if legacy:
+            data.price_load_errors.append("Legacy sector file lacks a receipt. Counted for inventory only.")
+        data.loaded_sources.append(path.name)
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, csv.Error) as exc:
+        data.price_load_errors.append(f"Sector membership unavailable ({exc})")

@@ -92,8 +92,14 @@ def run_discovery_triage(staged, *, session_date, run_id, reviews=None, cutoff=N
     scan, technical = None, []
     staged.momentum_by_listing.clear()
     staged.quarantined.clear()
+    staged.notice_bodies.clear()
+    staged.linked_releases.clear()
     metrics = {}
     if include_momentum and cutoff is not None:
+        from titan.pipeline.history_health import inventory
+        from titan.common.calendar_gate import previous_trading_day
+        signal = previous_trading_day(session_date) if staged.staging_dir.parent.name == "ingest-morning" else session_date
+        inventory(staged, signal, cutoff)
         scan, technical = scan_momentum(staged, cutoff=cutoff, observed_at=detected)
         staged.delivery_sources = scan.sources
         for row in scan.listings:
@@ -130,8 +136,10 @@ def run_discovery_triage(staged, *, session_date, run_id, reviews=None, cutoff=N
             item = triage_notice(o) if o.notice is not None else o.item
             if isinstance(item, RoutineItem):
                 routine.append(item)
-            else:
+            elif item.is_consequential:
                 eligible.append(item)
+            else:
+                pending.append(item)
         pending.extend(eligible + momentum)
         context = {item.event_id for item in eligible + momentum}
         for item in eligible + momentum:
@@ -141,6 +149,7 @@ def run_discovery_triage(staged, *, session_date, run_id, reviews=None, cutoff=N
                 candidates.append(_candidate(staged, [item, *hybrids[item.event_id]], "Hybrid", context, metrics))
 
     accounting = UniqueItemAccounting(
-        raw_items=sum(map(len, copies.values())), unique_items=len(copies), routine_items=len(routine),
+        raw_items=sum(map(len, copies.values())) + len(staged.linked_releases), unique_items=len(copies),
+        routine_items=len(routine),
         assessed_items=0, pending_items=len(pending), candidate_signals_separate=len(candidates))
     return DiscoveryTriageResult(accounting, routine, pending, candidates, momentum_scan=scan)

@@ -84,7 +84,6 @@ def _verified_copy(raw_dir: Path, archived_dir: Path | None, result: MomentumHis
             raise ValueError("conflicting verified copies at the same acquisition time")
     result.sources.extend(evidence.sources)
     result.gaps.extend(evidence.gaps)
-    result.gaps.extend(failures)
     return value
 
 
@@ -423,10 +422,15 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                 if exchange == "BSE" and (support or (eod / str(day) / "bse_data/delivery").is_dir()):
                     name = day.strftime("SCBSEALL%d%m.zip")
                     try:
+                        health = staged.history_health.get("receipts", {}).get(str(day), {}).get("delivery")
+                        if health and health.get("gap"):
+                            raise ValueError(health["gap"])
                         if support and (support / str(day) / name).is_file():
                             raw = (support / str(day) / name).read_bytes()
                         else:
                             raw = staged_supplement(eod / str(day), cutoff)[name]
+                        if health and health["sha256"] != hashlib.sha256(raw).hexdigest():
+                            raise ValueError("BSE delivery evidence changed")
                         delivery = delivery_rows(raw, day)
                         result.sources.append(f"{name} sha256={hashlib.sha256(raw).hexdigest()}")
                         missing = 0

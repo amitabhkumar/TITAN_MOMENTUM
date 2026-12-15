@@ -5,6 +5,7 @@ from decimal import localcontext
 
 from titan.common.identity import NseDeal, bse_disclosure, nse_deals
 from titan.pipeline.bse_triage import classify_bse_notice
+from titan.pipeline.filing_evidence import attach, nse_items, reconcile_copies
 from titan.pipeline.filing_reviews import eligible_review
 from titan.pipeline.listings import deal_security, instant, unresolved
 from titan.pipeline.staged_loader import _announcement_public_time
@@ -54,7 +55,11 @@ def disclosures(staged, detected, cutoff, reviews):
             lineage_id=key.lineage_id, provenance=provenance,
             review_evidence=review.assessment_fields() if review else {},
             exact_unanswered_question="", why_it_matters="", next_checkpoint="Next filing review")
+        attach(staged, item, row, "BSE", cutoff)
         versions.setdefault(key.event_id, []).append(Observation(item, row))
+    for item, row in nse_items(staged, detected, cutoff):
+        versions.setdefault(item.event_id, []).append(Observation(item, row))
+    reconcile_copies(versions, staged)
     return versions
 
 
@@ -100,12 +105,31 @@ def triage_notice(observation):
         return RoutineItem(item_id=f"routine.{item.event_id}", event_id=item.event_id,
             provenance=item.provenance, security=item.security, lineage_id=item.lineage_id,
             source_record_id=item.source_record_id, attachment=item.attachment,
-            headline=item.event_summary, specific_routine_reason=reason)
+            headline=item.event_summary, specific_routine_reason=reason, source=item.source)
     if item.review_evidence:
-        question = f"What do the verified facts for {item.source_record_id} imply after price and countercase review?"
-        why = "The source review is evidence. The ledger assessment remains open."
+        if item.provenance.reviewed_at:
+            question = "How do the reviewed facts change the thesis after the price response and countercase?"
+        else:
+            question = "Which extracted terms are binding and material after checking the source pages and prior expectations?"
+        why = "Documentary evidence requires assessment of incremental economic impact."
+        priority = True
+    if not question:
+        question = "Which eligible security does this procedural filing concern?"
     if item.security.identity_gap:
-        question = (question + f" Which eligible listing matches BSE {item.security.scrip_code}?").strip()
+        question += f" Which verified listing matches {item.security.scrip_code or item.security.ticker}?"
         why = why or item.security.identity_gap
+    from titan.pipeline.bse_triage import procedural_pending
+    procedural_open = procedural_pending(observation.notice)
+    if procedural_open and not priority and not item.review_evidence:
+        question = "What are the effective closure and reopening dates for designated insiders?"
+        why = "The exchange identifies a trading-window closure but the notice gives no dates."
+    subject = observation.notice.get("SUBCATNAME") or observation.notice.get("NEWSSUB") or item.event_summary
+    if subject in ("General", "Others"):
+        subject = item.event_summary
+    question = f"{item.security.ticker} / {item.source_record_id} ({subject}) — {question}"
+    # Unclear procedural notices remain open. Ambiguous economic significance is never demoted.
+    consequential = bool(priority or item.review_evidence or item.security.identity_gap
+                         or not procedural_open)
     return item.model_copy(update=dict(exact_unanswered_question=question, why_it_matters=why,
-                                       research_priority="Priority" if priority else "Standard"))
+        next_checkpoint=f"Verify document {item.source_record_id} at the next evidence review",
+        is_consequential=consequential, research_priority="Priority" if priority else "Standard"))

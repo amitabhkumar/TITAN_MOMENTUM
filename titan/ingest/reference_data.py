@@ -564,6 +564,7 @@ def run_reference_data_ingest(
             results["fetches"][name] = res
 
             finished_ist = datetime.now(IST).isoformat()
+            res["completed_at_ist"] = finished_ist
             if watermark_ledger:
                 feed_status = {"ok": RouteStatus.DONE, "partial": RouteStatus.PARTIAL}.get(
                     res.get("status"), RouteStatus.UNAVAILABLE

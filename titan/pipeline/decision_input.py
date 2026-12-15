@@ -1,0 +1,132 @@
+"""Project a verified research record into review material. No slots or scores."""
+from collections import Counter, defaultdict
+from decimal import Decimal
+from hashlib import sha256
+
+from titan.pipeline.evidence_lookup import EvidenceIndex
+from titan.pipeline.research_archive import pin
+
+INDEX = "sop_v3_review_index.json"
+FILENAME = "sop_v3_decision_input.json"
+FIELDS = ("close_inr previous_close_inr return_1_pct return_2_pct return_3_pct return_5_pct return_20_pct "
+          "volume_shares reported_turnover_inr rvol20 delivery_pct delivery_vs_prior20_ratio "
+          "ma20_inr ma50_inr ma20_distance_pct ma50_distance_pct breakout20 breakdown20 breakout50 breakdown50").split()
+
+
+def transactions(events, values):
+    totals = defaultdict(lambda: [0, Decimal(0)])
+    clients = defaultdict(set)
+    rows = []
+    for ref, deal in events:
+        side = deal.side
+        totals[side][0] += deal.quantity_shares
+        totals[side][1] += Decimal(deal.value_inr)
+        clients[deal.client].add(side)
+        rows.append([ref, deal.trade_date, deal.type, deal.client, side, deal.quantity_shares,
+                     deal.price_inr, deal.value_inr])
+    volume = values.get("volume_shares")
+    close = values.get("close_inr")
+    return dict(trades=rows, both_sides=len(totals) == 2,
+                clients_on_both_sides=sorted(k for k, sides in clients.items() if len(sides) == 2),
+                totals_by_side={side: dict(shares=q, inr=str(amount),
+                    volume_pct=100*q/volume if volume else None,
+                    weighted_price_vs_close_pct=100*(float(amount/q)/close-1) if close else None)
+                    for side, (q, amount) in totals.items()},
+                ownership_change="Unverified. Side totals are gross. Free float and ownership baseline required.")
+
+
+def build(root, doc, audit, report, data, recall):
+    index = EvidenceIndex(root, doc, audit)
+    ref = index.resolve
+    proof = {e["evidence_id"]: e for e in doc["evidence"]}
+    stock = {s["listing_id"]: s for s in doc["securities"]}
+    access = {s["listing_id"]: s for s in doc["access"]}
+    metrics = {r["listing_id"]: r for r in doc["metrics"]}
+    events = {e["event_id"]: e for e in doc["events"]}
+    pending = {p.event_id: p for p in report.pending_items}
+    cases = {c.candidate_id: c for c in report.candidates}
+    needed = set(doc["consequential_pending_event_ids"])
+    by_listing = defaultdict(list)
+    for case in doc["candidates"]:
+        if any(e in needed or events[e]["triage"]["status"] == "assessed" for e in case["event_ids"]):
+            by_listing[case["listing_id"]].append(case)
+    handled, pages, groups, counts = set(), defaultdict(list), [], Counter()
+    for lid, candidates in sorted(by_listing.items()):
+        sec, permission = stock[lid], access[lid]
+        metric = metrics.get(lid, {})
+        values = metric.get("values", {})
+        group = dict(listing=ref(lid), issuer=sec["issuer_name"], isin=sec["isin"], series=sec["series"],
+            exchange=sec["exchange"], ticker=sec["ticker"] or sec["scrip_code"], gap=sec["identity_gap"],
+            access=permission["label"], permission=permission["session_permission"], access_ref=ref(permission["access_id"]),
+            sector=metric.get("sector"), sector_status=metric.get("sector_status","Missing"),
+            peer_status=metric.get("peer_status", "Missing"), adjustment=metric.get("adjustment_status","Unknown"),
+            metrics_ref=ref(metric["snapshot_id"]) if metric else None,
+            metrics={k: values[k] for k in FIELDS if values.get(k) is not None},
+            relative={c["name"]: {str(v["sessions"]): v["excess_pp"] for v in c["returns"]}
+                      for c in metric.get("comparisons", [])}, events=[], cases=[], warnings=[])
+        if not metric:
+            group["metric_gap"] = "No verified snapshot for this listing. Do not borrow other series."
+        ids, trades = set(), []
+        for case in candidates:
+            candidate = cases[case["candidate_id"]]
+            counts[case["route"]] += 1
+            group["cases"].append([ref(case["candidate_id"]), case["route"], [ref(k) for k in case["event_ids"]],
+                                   candidate.requires_extension_review])
+            group["warnings"].extend(candidate.warnings)
+            ids.update(case["event_ids"])
+        group["warnings"] = sorted(set(group["warnings"]))
+        for key in sorted(ids):
+            event, item = events[key], pending[key]
+            if key not in needed:
+                raise ValueError("Nonconsequential pending entered the review input")
+            handled.add(key)
+            sources = [proof[k] for k in event["evidence_ids"]]
+            if not sources:
+                raise ValueError("Review case without evidence")
+            if item.deal:
+                trades.append((ref(key), item.deal))
+            entry = dict(event=ref(key), source_id=item.source_record_id if not item.deal else None,
+                         source=item.source, public=event["earliest_public_at"] or event["public_time_state"],
+                         evidence=[ref(e["evidence_id"]) for e in sources], read_level=sources[0]["read_level"],
+                         priority=item.research_priority, question=item.exact_unanswered_question,
+                         why=item.why_it_matters, next=item.next_checkpoint)
+            if item.provenance.version_id in data.notice_bodies:
+                entry["body_status"] = "Text extracted. Verify source pages before assessment."
+            if not item.deal:
+                entry["change"] = event["summary"]
+            if item.review_evidence:
+                entry["facts"] = item.review_evidence
+            group["events"].append(entry)
+        if trades:
+            group["deals"] = transactions(trades, values)
+        # Page by issuer hash. All issuer evidence is kept together, including conflicts.
+        page = "page-%02d" % (int(sha256((sec["isin"] or lid).encode()).hexdigest()[:8], 16) % 32)
+        pages[page].append(group)
+        groups.append(group)
+    if handled != needed or sum(counts.values()) != len(doc["candidates"]):
+        raise ValueError("Missing review case or consequential pending item")
+    parts = {key: pin(root, dict(digest_id=doc["digest_id"], groups=value)) for key, value in pages.items()}
+    continuity = [r for r in report.evening_parent_statuses if r.decision_id or r.inherited_open_warnings]
+    health = {k:v for k,v in data.history_health.items() if k not in ("sessions", "receipts")}
+    page_counts = {k: dict(listings=len(v), pending=sum(len(g["events"]) for g in v),
+                           candidates=sum(len(g["cases"]) for g in v)) for k, v in pages.items()}
+    return dict(record_type="DecisionInput", digest_id=doc["digest_id"], sop_version=doc["sop_version"],
+        sop_revision=doc["sop_revision"], prepared_at=doc["prepared_at"], run=doc["run"],
+        completeness=doc["completeness"], coverage=doc["coverage"], watermarks=doc["watermarks"],
+        accounting=doc["accounting"], candidate_counts={k:counts[k] for k in ("Event","Momentum","Hybrid")}, market_context=doc["market_context"],
+        baseline=doc["baseline"], recall={k:v for k,v in doc["recall"].items() if k != "open_warning_ids"},
+        sector_mapping=dict(matched=sum(bool(m["sector"]) for m in metrics.values()),
+                            snapshots=len(metrics), scope="NSE index constituents only"),
+        recall_pin=recall, continuity=doc["continuity"], history=health,
+        parent_reviews=[r.model_dump(mode="json") for r in continuity],
+        parent_status_count=len(report.evening_parent_statuses),
+        parent_queue=doc["archive"]["research_queue"], prior_rejected_theses=doc["prior_rejected_theses"],
+        rejected=[c.model_dump(mode="json") for c in report.rejected_thesis_items],
+        outstanding_pdfs=doc["outstanding_pdfs"], scheduled_checks=doc["scheduled_checks"],
+        audit=audit, retrieval_map=index.save(data, parts), page_ids=sorted(parts), page_counts=page_counts,
+        guide=dict(cases=["candidate_ref", "route", "event_refs", "extension_review"],
+                   trades=["event_ref", "date", "type", "client", "side", "shares", "price_inr", "value_inr"],
+                   relative="Excess in percentage points by horizon. Omitted values unavailable.",
+                   lookup="Resolve short references through the pinned retrieval map before freezing a decision.",
+                   review="All groups require review. Handle all pages before qualitative comparison. No implicit permission."),
+        groups=groups)

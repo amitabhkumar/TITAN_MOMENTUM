@@ -16,7 +16,16 @@ def research_window(gate, staged, routes, cutoff, prepared):
         gap = "Announcement coverage end cannot be verified."
     elif observed < scheduled:
         gap = f"Announcement coverage confirmed only through {observed.isoformat()}, scheduled {scheduled.isoformat()}."
+    valid = len(staged.momentum_by_listing)
     for route in routes:
+        if route.route_id == 1 and valid:
+            route.status = RouteStatus.PARTIAL
+            route.source = f"Verified close comparisons for {valid} listings. Complete universe unverified."
+            route.window = staged.history_health.get("signal_session", "Unverified")
+        if route.route_id == 5 and (staged.nse_announcements or staged.bse_announcements):
+            route.status = RouteStatus.PARTIAL
+            if route.source == "UNEXECUTED_OR_MISSING_SOURCE":
+                route.source = "Exchange disclosures"
         if route.route_id == 5 and gap:
             route.window = gap
             if route.status == RouteStatus.DONE:
@@ -24,6 +33,9 @@ def research_window(gate, staged, routes, cutoff, prepared):
         elif route.route_id == 6 and staged.nse_deals:
             route.status = RouteStatus.PARTIAL
             route.source = "NSE bulk and block records. Other ownership coverage unverified."
+        elif route.route_id == 9 and staged.ca_events:
+            route.status = RouteStatus.PARTIAL
+            route.source = "Corporate actions staged. Index changes, structural events and listings unverified."
         elif route.route_id == 7:
             route.status = RouteStatus.UNAVAILABLE
             route.source = "No verified broker reports or revision feed available."

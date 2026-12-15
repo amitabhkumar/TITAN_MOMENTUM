@@ -199,3 +199,14 @@ def candidate_id(listing: str, event_ids: Iterable[str], case_key: str) -> str:
 def decision_id(ledger_id: str, candidate: str, reviewed_thesis_key: str) -> str:
     """Only a reviewed thesis in a specific ledger has a decision identity."""
     return _id("decision", _text(ledger_id), _text(candidate), _text(reviewed_thesis_key))
+
+def nse_disclosure(row: Mapping[str, object], *, body_sha256: str | None = None) -> EventIdentity:
+    """Exchange-assigned sequence and issuer anchor remain independent of enrichment."""
+    seq = _text(str(row.get("seq_id") or row.get("seqId") or ""))
+    symbol = _text(row.get("symbol")).upper()
+    source = _id("source", "NSE", symbol, seq)
+    if body_sha256 is not None and not re.fullmatch("[0-9a-f]{64}", body_sha256):
+        raise ValueError("Invalid attachment checksum")
+    fields = {name: str(row.get(name) or "") for name in
+              ("isin", "desc", "attchmntText", "attchmntFile", "an_dt", "sort_date", "dissemDT")}
+    return _event(source, (fields, body_sha256))

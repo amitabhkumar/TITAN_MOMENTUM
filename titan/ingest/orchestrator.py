@@ -469,6 +469,18 @@ def run_ingest_job(
     else:
         summary["status"] = "FAILED"
 
+    if connectors_override is None and job in {"ingest-eod", "ingest-morning"}:
+        from titan.common.calendar_gate import evaluate_calendar_gate
+        from titan.ingest.announcements import current_filings
+        from titan.schemas.sop_v3_models import RunMode
+        mode = RunMode.MORNING_SCAN if job == "ingest-morning" else RunMode.EVENING_DISCOVERY
+        try:
+            cutoff = datetime.fromisoformat(evaluate_calendar_gate(mode, date_tag).cutoff_time_ist)
+            summary["filing_evidence"] = current_filings(run_dir, summary, wl, cutoff)
+        except Exception as exc:
+            summary["filing_evidence"] = {"status": "Unavailable", "gap": type(exc).__name__}
+        if summary["status"] == "COMPLETE" and summary["filing_evidence"]["status"] != "Done":
+            summary["status"] = "PRELIMINARY"
     summary["finished_at_ist"] = datetime.now(IST).isoformat()
     (run_dir / "ingest_summary.json").write_text(
         json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"

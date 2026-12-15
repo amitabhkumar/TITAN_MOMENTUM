@@ -42,8 +42,69 @@ _WRAPPERS = {
     "announcement under regulation 30 (lodr)-newspaper publication",
 }
 
+# Procedural classification requires a positively identified, single-purpose notice.
+# Any competing material disclosure overrides the routine rule, including in MORE.
+_SENSITIVE = re.compile(
+    r"\b(?:earnings|call transcript|presentations?|results?|guidance|order\w*|transaction\w*|"
+    r"acquisition\w*|allot\w*|dividend\w*|restructur\w*|issue of|funds?|capital|esop\w*|"
+    r"penalty|show cause|default\w*|regulatory|court|litigation|tax|credit|rating\w*|"
+    r"insolvency|suspension|merger|buyback|approval\w*|profit\w*|sales|revenue|"
+    r"pledge\w*|voting|outcome|board meeting|revis\w*|amend\w*|cancel\w*|update|"
+    r"transcript|recording|proceedings|resignation|change in|disposal|investments?)\b|₹|%",
+    re.I)
+_PARTY = r"(?:(?:institutional |financial )?(?:institutions?|analysts?|investors?)(?:['’]+s?)?(?:\(s\))?)"
+_DAY = (r"(?:(?:[a-z]+day, )?(?:[a-z]{3,9} \d{1,2}(?:st|nd|rd|th)?|"
+        r"\d{1,2}(?:st|nd|rd|th)?[./ -](?:[a-z]{3,9}|\d{1,2}))[.,/ -]+20\d\d)")
+_MEET = re.compile(
+    r"(?:(?:we hereby (?:submit|disclose) |please find (?:enclosed|attached) |"
+    r"[a-z .&-]{2,70} limited has informed the exchange about ))?"
+    r"(?:(?:advance )?intimation (?:of |for |regarding )?)?"
+    r"(?:(?:the )?schedules? (?:of|for) )?"
+    rf"(?:(?:{_PARTY}(?:(?: ?/ ?| and | or ){_PARTY}){{0,4}} meet(?:ings?)?)|"
+    r"participation in investor conference|details of meeting scheduled with analysts ?/ ?institutional investors)"
+    rf"(?: (?:(?:(?:scheduled |to be held )?on |- ){_DAY}))?"
+    r"(?: on one[- ]to[- ]one basis)?[,]?")
+_PROCEDURE = (
+    (_MEET, "The exchange text only announces a meeting schedule. Check subsequent commentary separately."),
+    (re.compile(r"(?:please find attached herewith )?(?:intimation (?:of|for) )?(?:the )?closure of trading window(?: for dealing in (?:shares|securities) of the company)?"),
+     "The notice concerns insider trading-window administration only."),
+    (re.compile(r"(?:submission of )?certificate under (?:regulation|reg\.?) 74\s*\(5\) of sebi "
+                r"\(depositories and participants\) regulations,? 2018(?: for the quarter ended .{1,22})?"),
+     "The notice records the depository reconciliation certificate only."),
+)
+_NEUTRAL = {"analyst / investor meet", "analyst / investor meet - intimation",
+            "announcement under regulation 30 (lodr)-analyst / investor meet - intimation",
+            "closure of trading window", "general"}
+
+
+def procedural(row, parts):
+    if str(row.get("CRITICALNEWS")) == "1" or _SENSITIVE.search(" ".join(parts)):
+        return None
+    broad = str(row.get("CATEGORYNAME") or "").lower()
+    if broad == "insider trading / sast" and str(row.get("SUBCATNAME")).lower() == "closure of trading window":
+        broad = "others"
+    if broad not in {"", "company update", "others"}:
+        return None
+    headline = " ".join(str(row.get("HEADLINE") or "").lower().split()).rstrip(".")
+    for pattern, reason in _PROCEDURE:
+        if headline and pattern.fullmatch(headline) and all(
+            part in _NEUTRAL or pattern.fullmatch(part) for part in parts
+        ):
+            return f"{reason} Exchange text: {headline}"
+    return None
+
+
 # Specific questions are queued for the primary filing; no price inputs are needed.
 _RESEARCH = (
+    (r"\b(?:postal ballot|scrutini[sz]er|egm|voting)\b",
+     "Which resolutions were proposed or passed, and do they affect ownership, capital or related-party terms?",
+     "The substance and voting outcome determine whether a proposal can proceed."),
+    (r"\b(?:encumbrance|pledges?|sast|insider trading)\b",
+     "Who changed ownership or encumbrance, by how many shares and what percentage before and after?",
+     "Promoter exposure and free float can change even when gross turnover is small."),
+    (r"\b(?:analyst|investor|conference) (?:meet\w*|calls?)\b",
+     "Is this only a schedule, or did management publish new guidance, slides or commentary?",
+     "A schedule alone does not establish any management statement."),
     (r"\b(?:penalt\w*|fine imposed|defaults?|show[- ]cause|notices? of demand|demand orders?|"
      r"tax demand|tribunal|court order|(?:regulatory|sebi|rbi) (?:orders?|actions?|approvals?|decisions?)|insolvency|"
      r"credit rating|downgrad\w*|suspension|surrender of (?:its |the )?(?:licen[cs]e|registration|cor))\b",
@@ -93,6 +154,9 @@ def classify_bse_notice(ann: dict) -> tuple[str | None, str, str, bool]:
         parts.append("financial results" if broad == "result" else broad)
     critical = str(ann.get("CRITICALNEWS") or "").strip() == "1"
     if has_description and not critical:
+        reason = procedural(ann, parts)
+        if reason:
+            return reason, "", "", False
         for pattern, labels, reason in _ROUTINE:
             specifics = [part for part in parts if part not in labels]
             if specifics and all(re.fullmatch(pattern, part) for part in specifics):
@@ -108,3 +172,15 @@ def classify_bse_notice(ann: dict) -> tuple[str | None, str, str, bool]:
         "The available description does not establish the event's effect on the issuer.",
         critical or broad in {"corp. action", "corp action", "board meeting", "new listing"},
     )
+
+
+def procedural_pending(row):
+    category = str(row.get("SUBCATNAME") or "").casefold()
+    text = " ".join(str(row.get(k) or "") for k in ("NEWSSUB", "HEADLINE", "MORE"))
+    subject = _ISSUER_PREFIX.sub("", str(row.get("NEWSSUB") or "").casefold())
+    if (category == subject == "closure of trading window" and not row.get("MORE")
+            and str(row.get("CRITICALNEWS")) != "1"
+            and str(row.get("CATEGORYNAME") or "").casefold() in {"", "company update", "others", "insider trading / sast"}
+            and str(row.get("HEADLINE") or "").casefold().strip() in {"letter attached", "please refer enclosed file"}):
+        return True
+    return False

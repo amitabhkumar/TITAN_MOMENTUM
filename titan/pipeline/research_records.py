@@ -42,7 +42,7 @@ def event_record(item, route_keys, raw, price_day):
     facts = []
     for name, value in getattr(item, "review_evidence", {}).items():
         if value:
-            facts.append(dict(name=name, value=str(getattr(value, "value", value)), units="Reviewer evidence",
+            facts.append(dict(name=name, value=str(getattr(value, "value", value)), units="Source extract" if name.startswith("page ") else "Reviewer evidence",
                               period=None, entity_scope=item.security.issuer_name, evidence_ids=[ref]))
     trade = None
     if deal:
@@ -83,7 +83,7 @@ def access_record(data, sec, target, checked):
                 open_checks=["Target-session permission"] if label == "Unknown" else [])
 
 
-def records(report, data, route_keys, pins, day, target, prepared, movers):
+def records(report, data, route_keys, pins, day, target, prepared, movers, directory):
     events, evidence, warnings, candidates = [], [], [], []
     refs, securities, metrics = {}, {}, {}
     for name, key, pin in (("listing-index", route_keys[0], pins["raw_index"]),
@@ -92,8 +92,17 @@ def records(report, data, route_keys, pins, day, target, prepared, movers):
         evidence.append(dict(evidence_id=name, watermark_id=key, source_name=name, source_record_id=name,
             source_url=None, source_date=day, read_level="Unavailable", locator=name, retrieved_at=None,
             available_at=None, archive_ref=pin, gap="Aggregate index. See individual source receipts for times."))
+    from titan.pipeline.research_archive import pin
+    from titan.pipeline.history_health import comparisons
+    evidence.append(dict(evidence_id="history-index", watermark_id=route_keys[7],
+        source_name="Dated index closes", source_record_id="history_inventory",
+        source_url=None, source_date=day, read_level="Unavailable", locator="history_inventory",
+        retrieved_at=None, available_at=None, archive_ref=pins["source_receipts"],
+        gap="See per-session checksums and receipt times"))
     for item in report.routine_items + report.pending_items:
         event, source = event_record(item, route_keys, pins["raw_index"], day)
+        if item.provenance.version_id in data.notice_bodies:
+            source["archive_ref"] = pin(directory, data.notice_bodies[item.provenance.version_id][0])
         events.append(event)
         evidence.append(source)
         refs[item.event_id] = source["evidence_id"]
@@ -107,6 +116,7 @@ def records(report, data, route_keys, pins, day, target, prepared, movers):
         metrics[key] = metric_snapshot(row, ist(report.momentum_scan.observed_at),
             data.symbol_sector_map.get(row.ticker) if row.exchange == "NSE" else None,
             amounts.get((row.exchange, row.ticker, row.series)), "market-history")
+    comparisons(data, metrics.values())
     for case in report.candidates:
         key = case.security.listing_id
         warning_ids = []

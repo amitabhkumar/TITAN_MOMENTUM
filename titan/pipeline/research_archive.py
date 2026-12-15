@@ -32,10 +32,12 @@ def dependency(file, stamp, reason="Unverified input"):
 
 def archive(directory, data, report, full, prepared):
     path = data.staging_dir / "ingest_summary.json"
-    raw = dict(bse=data.bse_announcements, nse=[d.model_dump(mode="json") for d in data.nse_deals],
+    raw = dict(bse=data.bse_announcements, nse_announcements=data.nse_announcements,
+               linked_releases=data.linked_releases, nse=[d.model_dump(mode="json") for d in data.nse_deals],
                listings=[s.model_dump() for s in data.nse_listings.values()],
                bse_listings={k: v.model_dump() if v else None for k, v in data.bse_announcement_listings.items()})
-    receipts = dict(watermarks=full["run_metadata"]["watermarks"], deals=data.deal_receipts,
+    receipts = dict(nse_announcements=data.nse_announcement_evidence, filing_cache=data.filing_cache,
+                    watermarks=full["run_metadata"]["watermarks"], deals=data.deal_receipts,
                     bse=data.bse_announcement_evidence, window=report.scan_window.model_dump(mode="json"),
                     access={f"{s}/{series}": rec.model_dump(mode="json")
                             for (s, series), rec in data.access_by_symbol_series.items()})
@@ -44,9 +46,13 @@ def archive(directory, data, report, full, prepared):
     scan = report.momentum_scan
     metrics = pin(directory, [r.model_dump(mode="json") for r in scan.listings]) if scan and scan.listings else None
     queue = dict(triage=full["triage_summary"], evening_parent_statuses=full["evening_parent_statuses"])
+    history = pin(directory, data.history_health) if data.history_health else None
+    if history:
+        receipts["history_inventory"] = history
     return dict(raw_index=pin(directory, raw), research_queue=pin(directory, queue),
                 source_receipts=pin(directory, receipts),
-                quantitative_history=dependency(None, None, "See individual source hashes. No verified full archive pin."),
+                quantitative_history=dependency(history if data.history_health.get("core_files_verified") else None,
+                    prepared, "Full 60-session history unverified. See source receipts for per-session hashes."),
                 universe_metrics=dependency(metrics, prepared, "No validated universe metrics"))
 
 
@@ -72,15 +78,24 @@ def price_inputs(directory, data, signal, cutoff):
     name = day.strftime("SCBSEALL%d%m.zip")
     support = data.staging_dir.parents[2] / "eod_history/support"
     try:
-        available = datetime.fromisoformat((support / "available_at").read_text())
-        body = (support / signal / name).read_bytes()
+        proof = data.history_health.get("receipts", {}).get(signal, {}).get("delivery", {})
+        if not proof.get("available_at"):
+            raise ValueError("No verified delivery receipt")
+        available = datetime.fromisoformat(proof["available_at"])
+        if (support / signal / name).is_file():
+            body = (support / signal / name).read_bytes()
+        else:
+            from titan.storage.eod_support import staged_supplement
+            body = staged_supplement(data.staging_dir.parents[1] / "ingest-eod" / signal, cutoff)[name]
+        if proof.get("sha256") != hashlib.sha256(body).hexdigest():
+            raise ValueError("Delivery hash changed")
         if available > cutoff or not any(
             s == f"{name} sha256={hashlib.sha256(body).hexdigest()}" for s in data.delivery_sources
         ):
             raise ValueError("No matching delivery proof")
         feeds["bse_delivery"] = dict(session=signal, state="Final", available_at=ist(available),
                                      file=pin(directory, body), reason=None)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, KeyError):
         feeds["bse_delivery"] = dict(session=None, state="Missing", available_at=None, file=None,
                                      reason="Delivery supplement not verified at cutoff")
     return feeds

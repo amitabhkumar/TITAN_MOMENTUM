@@ -223,6 +223,7 @@ class UniqueItemAccounting(BaseModel):
 
 
 class RoutineItem(BaseModel):
+    source: str = "BSE_ANNOUNCEMENTS"
     item_id: str
     event_id: str = ""
     provenance: Provenance | None = None

@@ -16,32 +16,58 @@ FILENAME = "sop_v3_research_evidence_digest.json"
 def coverage(report, data, requested, actual, receipt):
     routes, marks, gaps = {}, [], []
     scan = report.momentum_scan
+    health = data.history_health
+    if health and not health["core_files_verified"]:
+        gaps.append(f"60-session history incomplete. Verified core files by feed {health['counts']}.")
+    if not data.nse_announcement_evidence:
+        gaps.append("NSE corporate announcement index unavailable. Deal files cover separate disclosures.")
+    else:
+        gaps.append(data.nse_announcement_evidence.get("gap", "NSE disclosure coverage incomplete"))
     for route in report.routes_coverage:
         key = ROUTES[route.route_id - 1]
         status = route.status.value
         if status == "Done":
             status = "Partial"  # A staging success alone cannot establish the full research scope.
-        count = {5: len(data.bse_announcements), 6: len(data.nse_deals)}.get(route.route_id)
+        measured = scan.metric_counts if scan else {}
+        count = {1: len(data.momentum_by_listing), 2: measured.get("rvol20"), 3: measured.get("delivery_pct"),
+                 4: max((measured.get(k, 0) for k in ("range20", "ma20", "ma50")), default=0),
+                 5: len(data.bse_announcements) + len(data.nse_announcements), 6: len(data.nse_deals),
+                 8: len(data.symbol_sector_map), 9: len(data.ca_events)}.get(route.route_id)
         if count and status == "Unavailable":
             status = "Partial"
         if status == "Unavailable":
             count = None
         gap = f"{route.route_name} — {route.source.rstrip('.')}. {route.window}"
         gaps.append(gap)
-        routes[key] = dict(status=status, watermark_ids=[key], window=actual, scope=route.scope,
+        end = ist(report.scan_window.observed_coverage_end) if route.route_id == 5 else None
+        if route.route_id in (1, 2, 3, 4, 8) and count and health:
+            feeds = {1: ("NSE", "BSE"), 2: ("NSE", "BSE"), 3: ("NSE", "delivery"),
+                     4: ("NSE", "BSE"), 8: ("indices",)}[route.route_id]
+            proof = health["receipts"].get(health["signal_session"], {})
+            if all(proof.get(f, {}).get("available_at") for f in feeds):
+                end = health["signal_session"] + "T15:30:00+05:30"
+        if route.route_id == 6 and count and data.deal_receipts:
+            times = [data.deal_receipts.get(k, {}).get("validated_at") for k in ("bulk_deals", "block_deals")]
+            if all(times) and all(datetime.fromisoformat(t) <= report.scan_window.evidence_cutoff for t in times):
+                sessions = {d.deal_date for d in data.nse_deals}
+                if len(sessions) == 1:
+                    end = str(next(iter(sessions))) + "T15:30:00+05:30"
+        window = dict(requested, through=end or requested["from"])
+        routes[key] = dict(status=status, watermark_ids=[key], window=window, scope=route.scope,
                            screened=count, gaps=[gap])
-        is_notice = route.route_id == 5
-        end = ist(report.scan_window.observed_coverage_end) if is_notice else None
+        attempted = None
+        if route.route_id == 5:
+            attempted = ist(report.scan_window.observed_coverage_end)
         marks.append(dict(watermark_id=key, source_name=route.source, scope=route.scope,
                      route_keys=[key], prior_success_through=None, overlap_seconds=0,
-                     requested=requested, attempted_at=end, last_success_through=end,
+                     requested=requested, attempted_at=attempted, last_success_through=end,
                      status=status, receipt=receipt, observations=count, gap=gap))
     if report.scan_window.gap:
         gaps.append(report.scan_window.gap)
     gaps.extend(data.price_load_errors)
     if scan:
         gaps.extend(scan.gaps)
-    return dict(eligible=None, valid=scan.listing_count if scan else None,
+    return dict(eligible=data.universe.unique_issuer_count() or None, valid=scan.listing_count if scan else None,
                 screened=scan.listing_count if scan else None, routes=routes, gaps=list(dict.fromkeys(gaps))), marks
 
 
@@ -88,7 +114,7 @@ def publish_research(processed, report, data, full, recall_path, write):
     root = processed.parent / "research_archive"
     pins = archive(root, data, report, full, prepared)
     scope, marks = coverage(report, data, requested, actual, pins["source_receipts"])
-    body = records(report, data, ROUTES, pins, day, target, prepared, full["market_movers"])
+    body = records(report, data, ROUTES, pins, day, target, prepared, full["market_movers"], root)
     recall_bytes = recall_path.read_bytes()
     recall = json.loads(recall_bytes)
     latest = recall.get("latest_postmarket_recall") or {}
@@ -146,3 +172,11 @@ def publish_research(processed, report, data, full, recall_path, write):
     write(processed / FILENAME, doc)
     full["research_digest"] = pin(root, (processed / FILENAME).read_bytes())
     full["recall_summary"] = archive_ref
+    from titan.pipeline import decision_input
+    handoff = decision_input.build(root, doc, full["research_digest"], report, data, archive_ref)
+    write(processed / decision_input.FILENAME, handoff)
+    full["decision_input"] = pin(root, (processed / decision_input.FILENAME).read_bytes())
+    review = {k:v for k,v in handoff.items() if k != "groups"}
+    review.update(record_type="ReviewIndex", decision_input=full["decision_input"])
+    write(processed / decision_input.INDEX, review)
+    full["review_index"] = pin(root, (processed / decision_input.INDEX).read_bytes())

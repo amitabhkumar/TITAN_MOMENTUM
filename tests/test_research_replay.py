@@ -11,6 +11,8 @@ import pytest
 
 from titan import cli
 from titan.ingest.nse_deals import parse_nse_deals_csv
+from titan.pipeline import decision_input
+from titan.pipeline.evidence_lookup import Lookup, read_pin
 from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.morning import resolve_parent_evening_run
 from titan.pipeline.research_digest import FILENAME
@@ -117,9 +119,12 @@ def test_morning_cli_cutoff_continuity_and_lossless_research(inputs, tmp_path, m
     doc = json.loads((tmp_path / "processed" / FILENAME).read_bytes())
     assert doc["run"]["window"]["through"] == window.observed_coverage_end.isoformat()
     assert doc["run"]["price_session"] == PRIOR and doc["completeness"] == "PRELIMINARY"
-    assert doc["accounting"] == dict(raw=701, unique=701, duplicates=0, routine=9, pending=692,
-                                     assessed=0, consequential_pending=692, candidates=692)
-    assert len(doc["candidates"]) == len(doc["consequential_pending_event_ids"]) == 692
+    assert doc["accounting"] == dict(raw=701, unique=701, duplicates=0, routine=23, pending=678,
+                                     assessed=0, consequential_pending=676, candidates=676)
+    assert len(doc["candidates"]) == len(doc["consequential_pending_event_ids"]) == 676
+    assert all(r.specific_routine_reason and r.source_record_id for r in report.routine_items)
+    assert {p.security.scrip_code for p in report.pending_items if not p.is_consequential} == {"500002", "500108"}
+    verify_projection(tmp_path, doc, report)
     assert {e["event_id"]: e["triage"]["exact_question"] for e in doc["events"]
             if e["triage"]["status"] == "pending"} == {p.event_id: p.exact_unanswered_question for p in report.pending_items}
     assert len(doc["watermarks"]) == len(doc["coverage"]["routes"]) == 9
@@ -143,9 +148,15 @@ def test_recovered_history_is_retrospective_only_and_quarantines_actions(inputs)
                                     session_date=DAY, disclosure_cutoff=cutoff, price_cutoff=cutoff)
     t = run_discovery_triage(data, session_date=DAY, run_id="retrospective", cutoff=cutoff)
     assert t.accounting.raw_items == t.accounting.unique_items == 1468
-    assert t.accounting.pending_items == 1459 and t.accounting.assessed_items == 0
-    assert Counter(c.route.value for c in t.candidates) == {"Momentum": 767, "Event": 692, "Hybrid": 199}
-    assert len({c.candidate_id for c in t.candidates}) == 1658
+    assert t.accounting.pending_items == 1445 and t.accounting.assessed_items == 0
+    signals = {p.security.listing_id for p in t.pending_items if p.provenance.observed_at}
+    hybrid = sum(p.security.listing_id in signals and p.is_consequential for p in t.pending_items
+                 if not p.provenance.observed_at)
+    assert hybrid > 0
+    assert Counter(c.route.value for c in t.candidates) == {"Momentum": 767, "Event": 676, "Hybrid": hybrid}
+    assert len({c.candidate_id for c in t.candidates}) == 1443 + hybrid
+    assert data.history_health["confirmed_calendar_sessions"] == 60
+    assert set(data.history_health["counts"]) == {"NSE", "BSE", "delivery", "indices"}
     assert not (t.headline_decisions or t.flagged_decisions or t.rejected_thesis_items)
     assert t.momentum_scan.metric_counts["ma50"] == 3009
     assert t.momentum_scan.metric_counts["rvol20"] == 3554
@@ -154,3 +165,40 @@ def test_recovered_history_is_retrospective_only_and_quarantines_actions(inputs)
     assert all(x.issues[0].status == "Quarantined" and not x.returns and x.previous_close is None
                and x.ma20 is x.ma50 is x.breakout_20d is x.breakout_50d is x.rvol20 is None for x in excluded)
     assert not {x.isin for x in excluded} & {m.isin for m in data.build_market_mover_entries()}
+
+
+def verify_projection(tmp_path, doc, report):
+    folder = tmp_path / "processed"
+    root = tmp_path / "research_archive"
+    review = json.loads((folder / decision_input.INDEX).read_bytes())
+    reader = Lookup(root, review)
+    handoff = json.loads(read_pin(root, review["decision_input"]))
+    assert handoff == json.loads((folder / decision_input.FILENAME).read_bytes())
+    assert handoff["accounting"] == doc["accounting"]
+    assert handoff["coverage"] == doc["coverage"] and handoff["watermarks"] == doc["watermarks"]
+    assert not handoff["history"]["core_files_verified"]
+    assert handoff["history"]["required"] == 60
+    assert not handoff["rejected"] and handoff["parent_status_count"] == 1390
+    assert "groups" not in review and len(review["page_ids"]) <= 32
+    paged = [g for page in review["page_ids"] for g in reader.fetch(page)["groups"]]
+    assert sorted(paged, key=lambda g:g["listing"]) == sorted(handoff["groups"], key=lambda g:g["listing"])
+    questions = {}
+    cases = set()
+    for group in paged:
+        for alias, route, linked, _ in group["cases"]:
+            case = reader.fetch(alias)
+            assert case["route"] == route == "Event" and case["support_evidence_ids"]
+            assert case["event_ids"] == [reader.fetch(link)["event_id"] for link in linked]
+            cases.add(case["candidate_id"])
+        for event in group["events"]:
+            original = reader.fetch(event["event"])
+            assert original["triage"]["consequential"] and event["why"] and event["next"]
+            assert original["evidence_ids"] == [reader.fetch(k)["evidence_id"] for k in event["evidence"]]
+            assert original["event_id"] not in questions
+            questions[original["event_id"]] = event["question"]
+    assert cases == {c.candidate_id for c in report.candidates}
+    assert questions == {p.event_id:p.exact_unanswered_question for p in report.pending_items if p.is_consequential}
+    assert sum(len(g.get("deals",{}).get("trades",[])) for g in paged) == 192
+    assert any(g.get("deals",{}).get("both_sides") for g in paged)
+    assert handoff["candidate_counts"] == dict(Event=676, Momentum=0, Hybrid=0)
+    assert not any(g["metrics"].get("ma50_inr") or g["metrics"].get("rvol20") for g in paged)

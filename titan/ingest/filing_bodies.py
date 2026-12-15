@@ -1,0 +1,168 @@
+"""Bounded acquisition of original exchange documents. Never called by a replay."""
+from datetime import datetime
+from hashlib import sha256
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+from pypdf import PdfReader
+
+from titan.common.calendar_gate import IST
+from titan.pipeline.bse_triage import classify_bse_notice
+
+MAX_PDF = 8_000_000
+MAX_PAGES = 80
+MATERIAL = re.compile(
+    r"board|regulatory|acqui|guidance|result|credit|rating|order|merger|agreement|award|"
+    r"proceedings|allotment|restructur|press release|amend|correction|suspension|"
+    r"changes? in|complaint|clarification|management|resignation|approval|dividend|"
+    r"buy.?back|slump sale|m&a|litigation|default|capacity|insolvency|presentation", re.I)
+
+
+def document_url(venue, attachment):
+    if not isinstance(attachment, str):
+        return None
+    name = attachment.strip()
+    if venue == "BSE" and re.fullmatch(r"[\w.-]+\.pdf", name, re.I):
+        name = "https://www.bseindia.com/xml-data/corpfiling/AttachLive/" + name
+    hosts = {"NSE": {"nsearchives.nseindia.com", "archives.nseindia.com", "www.nseindia.com"},
+             "BSE": {"www.bseindia.com", "www.bseindia.in"}}
+    try:
+        url = urlsplit(name)
+    except ValueError:
+        return None
+    if (url.scheme != "https" or url.netloc.lower() not in hosts[venue] or url.fragment
+            or not url.path.lower().endswith(".pdf") or ".." in url.path or "\\" in name):
+        return None
+    return name
+
+
+def download(session, url, limit):
+    with session.get(url, timeout=(4, 12), stream=True, allow_redirects=False) as response:
+        if response.status_code != 200:
+            raise ValueError(f"HTTP {response.status_code}")
+        raw = bytearray()
+        for chunk in response.iter_content(65536):
+            raw.extend(chunk)
+            if len(raw) > limit:
+                raise ValueError("Acquisition byte budget exceeded")
+        return bytes(raw)
+
+
+def extract(body):
+    if not body.startswith(b"%PDF") or len(body) > MAX_PDF:
+        raise ValueError("Invalid or oversized PDF")
+    doc = PdfReader(BytesIO(body))
+    if doc.is_encrypted or not 1 <= len(doc.pages) <= MAX_PAGES:
+        raise ValueError("Manual review required for encrypted or long document")
+    pages = []
+    for page in doc.pages:
+        text = " ".join((page.extract_text() or "").split())
+        if not text or len(text) > 150000:
+            raise ValueError("Page requires manual text verification")
+        pages.append(text)
+    # Retain the source sentence, unit, qualifier and page. Never infer a denominator or sentiment.
+    tokens = re.compile(r"(?:₹|INR\b|Rs\.?|crores?|lakhs?|%|million|billion|effective date|"
+                        r"execut(?:ed|ion)|non.binding|guidance|downgrad|upgrad|valid until|"
+                        r"\d{1,2}[-/ ](?:[A-Za-z]{3,9}|\d{1,2})[-/ ]\d{4})", re.I)
+    facts = [{"page": i, "text": line} for i, page in enumerate(pages, 1)
+             for line in re.split(r"(?<=[.!?])\s+(?=[A-Z])", page) if tokens.search(line)]
+    return {"pages": pages, "source_passages": facts}
+
+
+def eligible(row):
+    reason, _, _, priority = classify_bse_notice(row)
+    text = " ".join(str(row.get(k) or "") for k in ("HEADLINE", "MORE", "NEWSSUB", "SUBCATNAME"))
+    return not reason and (priority or MATERIAL.search(text))
+
+
+def verified_cache(folders):
+    for directory in folders:
+        cache = directory / "filing_evidence"
+        try:
+            receipt = json.loads((directory / "ingest_summary.json").read_bytes())["filing_evidence"]
+            raw = (cache / "bodies.json").read_bytes()
+            if (receipt["session"] != directory.name or receipt["bodies_sha256"] != sha256(raw).hexdigest()
+                    or receipt != json.loads((cache / "manifest.json").read_bytes())):
+                continue
+            for key, record in json.loads(raw).items():
+                if isinstance(record, dict) and record.get("sha256"):
+                    yield key, (cache, record)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
+            continue
+
+
+def acquire(folder, jobs, *, fetch, start, cutoff, clock=lambda: datetime.now(IST),
+            max_files=30, max_bytes=48_000_000, cache_dirs=()):
+    """Each job has a verified publication time. Never retry unchanged URLs within this run."""
+    folder.mkdir(parents=True, exist_ok=True)
+    index = folder / "bodies.json"
+    records, seen = {}, {}
+    cached = dict(verified_cache(cache_dirs))
+    budget = min(max_bytes, MAX_PDF * max_files)
+    for key, row, venue, published in jobs:
+        if not start <= published <= cutoff or not eligible(row):
+            continue
+        url = document_url(venue, row.get("ATTACHMENTNAME"))
+        if not url:
+            records[key] = {"gap": "Original PDF URL unavailable"}
+            continue
+        if key in cached:
+            old, proof = cached[key]
+            try:
+                body, text = verified_body(old, proof, min(cutoff, clock()), url, published)
+                digest = proof["sha256"]
+                if old != folder:
+                    (folder / (digest + ".pdf")).write_bytes(body)
+                    (folder / (digest + ".json")).write_bytes(text)
+                records[key] = dict(proof, reused=True)
+                continue
+            except (ValueError, OSError, TypeError, KeyError):
+                pass
+        if url in seen:
+            records[key] = seen[url]
+            continue
+        if len(seen) >= max_files or budget <= 0 or clock() > cutoff:
+            records[key] = {"gap": "Acquisition budget or cutoff reached", "url": url}
+            continue
+        record = records[key] = seen[url] = {"url": url}
+        limit = min(MAX_PDF, budget)
+        try:
+            raw = fetch(url, limit)
+            received = clock()
+            if len(raw) > limit or received > cutoff:
+                raise ValueError("Outside acquisition limit")
+            payload = extract(raw)
+            digest = sha256(raw).hexdigest()
+            (folder / (digest + ".pdf")).write_bytes(raw)
+            text = json.dumps(payload, ensure_ascii=False).encode()
+            (folder / (digest + ".json")).write_bytes(text)
+            finished = clock()
+            if finished > cutoff:
+                raise ValueError("Extraction completed after cutoff")
+            budget -= len(raw)
+            record.update(sha256=digest, extracted_sha256=sha256(text).hexdigest(),
+                          retrieved_at=received.isoformat(), available_at=finished.isoformat())
+        except Exception as exc:
+            # A failed read may have consumed the full allowance.
+            budget -= limit
+            record.update(gap=f"Original unavailable for review ({type(exc).__name__})")
+    index.write_text(json.dumps(records))
+    return sha256(index.read_bytes()).hexdigest()
+
+
+def verified_body(folder: Path, record, cutoff, expected_url, published):
+    if not expected_url or record.get("url") != expected_url or not record.get("sha256"):
+        raise ValueError("No matching body")
+    digest = record["sha256"]
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("Invalid filing hash")
+    retrieved, available = (datetime.fromisoformat(record[k]) for k in ("retrieved_at", "available_at"))
+    if not published or not published <= retrieved <= available <= cutoff:
+        raise ValueError("Filing evidence not available at cutoff")
+    raw, text = ((folder / (digest + ext)).read_bytes() for ext in (".pdf", ".json"))
+    if sha256(raw).hexdigest() != digest or sha256(text).hexdigest() != record["extracted_sha256"]:
+        raise ValueError("Filing cache hash mismatch")
+    return raw, text
