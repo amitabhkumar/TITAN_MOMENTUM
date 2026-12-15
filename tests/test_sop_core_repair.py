@@ -96,3 +96,19 @@ def test_bse_actions_require_a_complete_dated_snapshot(tmp_path):
     path.write_text(path.read_text().replace("500001", "500002"))
     with pytest.raises(ValueError):
         _bse_actions(stage, DAY, CUTOFF, result)
+
+
+def test_group_opposing_events_only_when_master_proves_identity():
+    from titan.pipeline.review_digest import group_evidence
+    from tests.test_momentum_history import ISIN
+    sec = {"ticker": "ACME", "series": "ST", "exchange": "NSE", "isin": "NSE:ACME"}
+    decisions = [{"security": sec, "decision_id": str(i), "direction": d}
+                 for i, d in enumerate(("Bullish", "Bearish"))]
+    rec = {"target_date": "2026-12-08", "symbol": "ACME", "series": "ST",
+           "master_snapshot": {"symbol": "ACME", "series": "ST", "isin": ISIN, "raw_codes": {"DelFlg": "N"}}}
+    access = {"target_date": "2026-12-08", "report_date": "2026-12-07", "records": [rec],
+              "master": {"status": "VALIDATED_DOWNLOAD", "file_date": "2026-12-07"}}
+    result = group_evidence(decisions, access, "2026-12-08", "2026-12-07")
+    assert result["unique_issuers"] == 1 and result["issuers"][0]["opposing_directions"]
+    assert len(result["issuers"][0]["events"]) == 2
+    assert group_evidence(decisions, access, "2026-12-09", "2026-12-07")["unique_issuers"] == 0
