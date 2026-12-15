@@ -133,7 +133,7 @@ def run_discovery_triage(staged, *, session_date, run_id, reviews=None, cutoff=N
         hybrids = {o.item.event_id: momentum for o in events if momentum}
         eligible = []
         for o in events:
-            item = triage_notice(o) if o.notice is not None else o.item
+            item = triage_notice(o, staged.notice_bodies) if o.notice is not None else o.item
             if isinstance(item, RoutineItem):
                 routine.append(item)
             elif item.is_consequential:

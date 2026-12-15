@@ -74,13 +74,15 @@ def access_record(data, sec, target, checked):
     label = access.label.value if access.effective_date == target else "Unknown"
     permission = {"No known special constraint": "Permitted", "Unknown": "Unknown",
                   "Unavailable": "Not permitted", "Constrained": "Restricted"}[label]
+    checks = data.access_gaps.get((sec.ticker, sec.series)) if (
+        sec.exchange == "NSE" and access.effective_date == target and sec.identity_state == "Verified") else []
     return dict(access_id="access." + sec.listing_id, listing_id=sec.listing_id, target_session=target,
                 instrument="Cash equity", label=label, checks_complete=access.checks_complete and label != "Unknown",
                 checked_at=checked, effective_date=access.effective_date if label != "Unknown" else None,
                 notice_evidence_ids=["access-index"] if label != "Unknown" else [], band=access.price_band or None,
                 surveillance_stage=access.asm_gsm_esm_stage or None, session_permission=permission,
                 reason=access.notes if label != "Unknown" else "Cash permissions unverified for target session",
-                open_checks=["Target-session permission"] if label == "Unknown" else [])
+                open_checks=(checks or ["Target-session permission"]) if label == "Unknown" else [])
 
 
 def records(report, data, route_keys, pins, day, target, prepared, movers, directory):
@@ -99,6 +101,12 @@ def records(report, data, route_keys, pins, day, target, prepared, movers, direc
         source_url=None, source_date=day, read_level="Unavailable", locator="history_inventory",
         retrieved_at=None, available_at=None, archive_ref=pins["source_receipts"],
         gap="See per-session checksums and receipt times"))
+    if data.industry_by_isin:
+        evidence.append(dict(evidence_id="sector-map", watermark_id=route_keys[7],
+            source_name="Dated industry membership", source_record_id="symbol_sector_map.csv",
+            source_url=None, source_date=data.session_date, read_level="Unavailable", locator="sector_map",
+            retrieved_at=None, available_at=None, archive_ref=pins["source_receipts"],
+            gap="Industry classification only. Peer results require independent review."))
     for item in report.routine_items + report.pending_items:
         event, source = event_record(item, route_keys, pins["raw_index"], day)
         if item.provenance.version_id in data.notice_bodies:
@@ -117,6 +125,9 @@ def records(report, data, route_keys, pins, day, target, prepared, movers, direc
             data.symbol_sector_map.get(row.ticker) if row.exchange == "NSE" else None,
             amounts.get((row.exchange, row.ticker, row.series)), "market-history")
     comparisons(data, metrics.values())
+    if data.industry_by_isin:
+        from titan.pipeline.research_metrics import compare_peers
+        compare_peers(data, metrics, securities)
     for case in report.candidates:
         key = case.security.listing_id
         warning_ids = []

@@ -57,6 +57,10 @@ def load_access(data, payload, signal, cutoff):
         else:
             access.effective_date = row["target_date"]
             access.exchange_notice_ref = master.get("source_url", "")
+        if exact and access.label.value == "Unknown":
+            checks = list(row.get("pending_checks") or []) + list(
+                (row.get("gsm_esm_constraints") or {}).get("remaining_checks") or [])
+            data.access_gaps[key] = list(dict.fromkeys(c.strip() for c in checks if isinstance(c, str) and c.strip()))
         data.access_by_symbol_series[key] = access
     for pair, values in proofs.items():
         if len(values) == 1 and re.fullmatch(r"INE[A-Z0-9]{8}[0-9]", next(iter(values)) or ""):

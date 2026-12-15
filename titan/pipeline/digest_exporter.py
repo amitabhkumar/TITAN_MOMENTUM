@@ -744,6 +744,13 @@ def export_sop_v3_processed_artifacts(
         except Exception:
             prior_recall_doc = {}
 
+    # A standalone export of a frozen report can be regenerated later. Enforce the
+    # acquisition cutoff on the staged research run which can introduce new evidence.
+    if (staged_data is not None and report.mode == RunMode.MORNING_SCAN and report.scan_window
+            and recall_report is None and not closed_daily):
+        from titan.pipeline.learning_inputs import prior_recall
+        prior_recall_doc["latest_postmarket_recall"] = prior_recall(
+            staging_dir, session_date, report.scan_window.evidence_cutoff, prior_recall_doc)
     if closed_daily:
         recall_report = None
     pending_postmarket = report.mode == RunMode.POST_MARKET_REVIEW and not closed_daily and recall_report is None

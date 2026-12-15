@@ -33,6 +33,14 @@ def inventory(data, signal, cutoff):
     base = archive / "support"
     days = session_window(date.fromisoformat(signal))
     data.index_history.clear()
+    data.verified_delivery = {}
+    try:
+        restore = json.loads((archive / ".restore.json").read_bytes())
+        conflicts = restore["window"].get("conflicts", {}) if (
+            restore["job_session_date"] == data.session_date and
+            datetime.fromisoformat(restore["cutoff"]) <= cutoff) else {}
+    except ERRORS:
+        conflicts = {}
     try:
         receipts = json.loads((base / "sources.json").read_bytes())
         available = datetime.fromisoformat((base / "available_at").read_text())
@@ -47,6 +55,9 @@ def inventory(data, signal, cutoff):
                 if feed in ("NSE", "BSE"):
                     acquired, members = verified_eod_members(folder, feed)
                     return acquired, members[bundle_paths(day, feed)[0]]
+                if folder == archive:
+                    from titan.ingest.market_recovery import verify_extra
+                    return verify_extra((archive / feed / str(day)).read_bytes(), day, feed, cutoff)
                 if folder == base:
                     return supplemental(base, day, feed, cutoff, receipts, available)
                 if feed == "indices":
@@ -59,6 +70,8 @@ def inventory(data, signal, cutoff):
                 return datetime.fromisoformat(receipt["finished_at"]), body
 
             options = [archive / feed / str(day), raw] if feed in ("NSE", "BSE") else [base, raw]
+            if feed in ("indices", "delivery") and (archive / feed / str(day)).is_file():
+                options.append(archive)
             if feed == "indices" and str(day) == signal:
                 options.append(data.staging_dir)
             valid, errors = [], []
@@ -76,12 +89,21 @@ def inventory(data, signal, cutoff):
                     valid.append((at, hashlib.sha256(body).hexdigest(), body))
                 except ERRORS as exc:
                     errors.append(type(exc).__name__ if isinstance(exc, OSError) else str(exc))
+            disputed = conflicts.get(str(day), {}).get(feed)
+            if disputed:
+                valid = [entry for entry in valid if entry[0] > datetime.fromisoformat(disputed)]
+                if not valid:
+                    gaps[feed].append(str(day))
+                    row[feed] = {"gap": "conflicting archive revisions"}
+                    continue
             if not valid or len({digest for _, digest, _ in valid}) != 1:
                 gaps[feed].append(str(day))
                 row[feed] = {"gap": "Conflicting copies" if valid else ", ".join(errors) or "Missing"}
                 continue
             at, digest, body = min(valid)
             row[feed] = dict(available_at=at.astimezone(IST).isoformat(), sha256=digest)
+            if feed == "delivery":
+                data.verified_delivery[str(day)] = body
             if feed == "indices":
                 data.index_history[str(day)] = {name: index.close_value
                     for name, index in parse_indices_close_csv(body).items()

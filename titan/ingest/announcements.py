@@ -109,6 +109,17 @@ def current_filings(directory, summary, ledger, cutoff, *, clock=lambda: datetim
                  directory.parent.parent / "ingest-morning" / day, directory]
         details["bodies_sha256"] = acquire(folder, jobs, fetch=fetch, start=floor, cutoff=cutoff,
                                            clock=clock, cache_dirs=tuple(dict.fromkeys(cache)))
+        records = json.loads((folder / "bodies.json").read_bytes())
+        details["by_venue"] = {}
+        for venue in ("NSE", "BSE"):
+            keys = {key for key, _, exchange, _ in jobs if exchange == venue}
+            entries = [records[k] for k in keys if k in records]
+            details["by_venue"][venue] = {
+                "indexed": len(keys), "eligible": len(entries),
+                "extracted": sum(bool(r.get("sha256")) for r in entries),
+                "reused": sum(bool(r.get("reused")) for r in entries),
+                "unavailable": sum(bool(r.get("gap")) for r in entries),
+            }
         (folder / "manifest.json").write_text(json.dumps(details))
         return details
     finally:

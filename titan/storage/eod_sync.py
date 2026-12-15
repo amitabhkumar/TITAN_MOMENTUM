@@ -293,6 +293,9 @@ def hydrate_eod_history(
         archive_error = f"Could not list immutable EOD archive: {exc}"
 
     support = hydrate_support(client, files, days if not context_session else [], shadow, cutoff)
+    if not context_session:
+        from titan.storage.recovery_store import restore_extras
+        restore_extras(client, files, shadow, days, cutoff)
     legacy = _LegacyStaging(client)
     restored = dict.fromkeys(EXCHANGES, 0)
     missing = {}

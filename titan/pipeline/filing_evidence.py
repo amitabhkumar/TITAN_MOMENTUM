@@ -23,6 +23,8 @@ def attach(staged, item, raw, venue, cutoff):
                                    expected, proof.earliest_public_at)
         extract = json.loads(text)
         passages = extract["source_passages"]
+        if not extract.get("pages") or not all(isinstance(p, str) for p in extract["pages"]):
+            raise ValueError("No verifiable text pages")
         reader = bse_disclosure if venue == "BSE" else nse_disclosure
         identity = reader(raw, body_sha256=entry["sha256"])
     except (ValueError, KeyError, TypeError, OSError) as exc:

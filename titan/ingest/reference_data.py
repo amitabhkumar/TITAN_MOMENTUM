@@ -318,6 +318,7 @@ def fetch_symbol_sector_map(
                         "symbol": sym,
                         "isin": str(rec.get(isin_col) or "").strip().upper() if isin_col else "",
                         "sector_index_name": index_name,
+                        "industry": str(rec.get(norm_map.get("INDUSTRY", "")) or "").strip(),
                         "sector_effective_date": today_iso,
                         "source_url": url,
                     }
@@ -332,7 +333,7 @@ def fetch_symbol_sector_map(
     if not rows:
         raise RuntimeError(f"No sector constituent CSVs loaded. Failures: {failed_indices}")
 
-    fieldnames = ["symbol", "isin", "sector_index_name", "sector_effective_date", "source_url"]
+    fieldnames = ["symbol", "isin", "sector_index_name", "sector_effective_date", "source_url", "industry"]
     raw = _dicts_to_csv_bytes(rows, fieldnames)
     out_path = output_dir / "symbol_sector_map.csv"
     out_path.write_bytes(raw)

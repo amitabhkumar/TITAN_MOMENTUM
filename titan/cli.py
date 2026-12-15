@@ -458,18 +458,25 @@ def _run_formal_pipeline_job(
         next_gate = evaluate_calendar_gate(RunMode.MORNING_SCAN, next_session)
         cutoff_dt = datetime.fromisoformat(next_gate.cutoff_time_ist)
         candidates = staged_data.build_baseline_candidates()
-        if now_ist <= cutoff_dt and any(c.rvol20 is not None for c in candidates):
+        from titan.pipeline.learning_inputs import save_closes
+        try:
+            save_closes(staging_dir, session_date, staged_data, observed_cutoff)
+        except (OSError, ValueError, TypeError, LookupError, AttributeError) as exc:
+            history_notes.append(f"Unverified baseline closes for {session_date}: {exc}")
+        baseline_path = staging_dir / job / session_date / "same_cutoff_baseline.json"
+        created = datetime.now(IST)
+        if (created <= cutoff_dt and created.date().isoformat() == session_date
+                and not baseline_path.exists() and any(c.rvol20 is not None for c in candidates)):
             baseline = build_same_cutoff_rvol20_baseline(
                 session_date=next_session,
                 cutoff_time_ist=next_gate.cutoff_time_ist,
-                created_at_ist=now_ist.isoformat(),
+                created_at_ist=created.isoformat(),
                 candidates=candidates,
             )
             out_dir = staging_dir / job / session_date
             out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "same_cutoff_baseline.json").write_text(
-                baseline.model_dump_json(indent=2) + "\n", encoding="utf-8"
-            )
+            with baseline_path.open("x", encoding="utf-8") as output:
+                output.write(baseline.model_dump_json(indent=2) + "\n")
             logger.info(
                 "SOP-19 Same-Cutoff Baseline Saved | id=%s | candidates=%d",
                 baseline.baseline_id,
@@ -590,13 +597,19 @@ def _run_formal_pipeline_job(
             result = {}
             for path in sorted(staging_dir.glob(pattern)):
                 try:
-                    entry = model.model_validate_json(path.read_bytes())
+                    from titan.pipeline.learning_inputs import RESULT, verified_input, measured, validated_snapshot
+                    raw = verified_input(staging_dir, path, observed_cutoff)
+                    entry = validated_snapshot(path.name, raw, date.fromisoformat(path.parent.name), observed_cutoff)
+                    if model == SameCutoffRvol20Baseline and entry.session_date <= week_end:
+                        closes = staging_dir / "pipeline-postmarket" / entry.session_date / RESULT
+                        results = verified_input(staging_dir, closes, observed_cutoff)
+                        entry = measured(entry, raw, results, observed_cutoff)
                     if entry.session_date <= week_end:
                         if entry.session_date in result and entry != result[entry.session_date]:
                             raise ValueError("Conflicting snapshots")
                         result[entry.session_date] = entry
-                except (ValueError, OSError):
-                    history_notes.append(f"Unverified weekly input {path.name}")
+                except (ValueError, OSError, TypeError, LookupError, AttributeError):
+                    history_notes.append(f"Unverified weekly input {path.parent.name}/{path.name}")
                     return None
             if not result or set(all_dates).difference(result):
                 history_notes.append(f"Missing or incomplete weekly history for {model.__name__}")
@@ -897,6 +910,14 @@ def dispatch(
                     ingest_rc,
                     pipeline_job,
                 )
+            if job in {"run-morning", "run-evening"} and target_date is None:
+                from titan.ingest.market_recovery import recover
+                gate = evaluate_calendar_gate(JOB_TO_MODE[pipeline_job], session_date)
+                if gate.is_trading_day:
+                    packages = recover(staging_dir, job, date.fromisoformat(session_date),
+                                       datetime.fromisoformat(gate.cutoff_time_ist))
+                    if drive_sync is not None:
+                        drive_sync.recovered_packages = packages
             pipeline_rc = _run_formal_pipeline_job(
                 pipeline_job,
                 session_date,

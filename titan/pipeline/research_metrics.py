@@ -54,3 +54,39 @@ def reported_turnover(data):
     amounts.update({("BSE", r.scrip_code, r.series): r.turnover_value
                     for r in data.bse_equity_rows if r.turnover_value is not None})
     return amounts
+
+
+def compare_peers(data, metrics, securities):
+    """All verified same-industry, same-sector constituents. No selected or inferred peers."""
+    sessions = data.history_health.get("sessions", [])
+    if len(sessions) < 21:
+        return
+    buckets = {}
+    for key, row in metrics.items():
+        sec = securities[key]
+        industry = data.industry_by_isin.get(sec.isin)
+        if (sec.exchange == "NSE" and sec.identity_state == "Verified" and industry and row["sector"]
+                and row["adjustment_status"] == "Verified"):
+            buckets.setdefault((row["sector"], industry), []).append(key)
+    for (_, industry), group in buckets.items():
+        for key in group:
+            row = metrics[key]
+            for other in sorted(group):
+                peer = securities[other]
+                if peer.isin == securities[key].isin:
+                    continue
+                values = []
+                for n in (1, 3, 5, 20):
+                    attr = f"return_{n}_pct"
+                    stock = row["values"].get(attr)
+                    comparison = metrics[other]["values"].get(attr)
+                    excess = None if stock is None or comparison is None else stock - comparison
+                    values.append(dict(sessions=n, start_session=sessions[n], end_session=sessions[0],
+                                       comparator_pct=comparison, excess_pp=excess,
+                                       gap=None if excess is not None else "Comparable closes missing"))
+                if any(v["excess_pp"] is not None for v in values):
+                    row["comparisons"].append(dict(kind="Peer", name=f"{industry} / {peer.ticker} {peer.series}",
+                        peer_listing_id=other, evidence_ids=["market-history","sector-map"],
+                        returns=values, peer_results_status="Missing"))
+                    row.update(peer_status="Partial", context_gaps=[
+                        "Only dated constituent peers. Results, wider industry and global context incomplete."])

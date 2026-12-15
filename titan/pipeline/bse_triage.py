@@ -184,3 +184,21 @@ def procedural_pending(row):
             and str(row.get("HEADLINE") or "").casefold().strip() in {"letter attached", "please refer enclosed file"}):
         return True
     return False
+
+
+def procedural_body(row, pages):
+    """Recognize only a complete single-purpose exchange enclosure, with a page citation."""
+    if len(pages) != 1 or str(row.get("CRITICALNEWS")) == "1":
+        return None
+    metadata = " ".join(str(row.get(k) or "") for k in (
+        "CATEGORYNAME", "SUBCATNAME", "HEADLINE", "NEWSSUB", "MORE"))
+    text = " ".join(pages[0].split()).strip(" .")
+    if (_SENSITIVE.search(metadata + " " + text) or not text or len(text) > 1400
+            or str(row.get("CATEGORYNAME") or "").lower() not in {"", "others", "company update"}):
+        return None
+    # Require the whole page to match, including any applicable quarter or notice date.
+    title = text.casefold()
+    for rule, reason in _PROCEDURE:
+        if rule.fullmatch(title):
+            return f"{reason} Original attachment, page 1: {text}"
+    return None

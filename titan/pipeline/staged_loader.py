@@ -57,6 +57,8 @@ class StagedSessionData:
     bse_equity_rows: list[BseUdiffEquityRow] = field(default_factory=list)
     indices: dict[str, NseIndexCloseRow] = field(default_factory=dict)
     symbol_sector_map: dict[str, str] = field(default_factory=dict)
+    industry_by_isin: dict[str, str] = field(default_factory=dict)
+    access_gaps: dict = field(default_factory=dict)
     unverified_sector_symbols: set[str] = field(default_factory=set)
     etf_symbols: set[str] = field(default_factory=set)
     access_by_symbol_series: dict[tuple[str, str], AccessStatus] = field(default_factory=dict)
@@ -72,6 +74,7 @@ class StagedSessionData:
     nse_announcement_evidence: dict = field(default_factory=dict)
     linked_releases: dict = field(default_factory=dict)
     history_health: dict = field(default_factory=dict)
+    verified_delivery: dict = field(default_factory=dict)
     index_history: dict = field(default_factory=dict)
     nse_deals: list[NseDealRow] = field(default_factory=list)
     bse_announcements: list[dict[str, Any]] = field(default_factory=list)
@@ -266,7 +269,7 @@ def _read_session_prices(
     # A current recovery attempt explicitly supersedes leftover files on a warm worker.
     summary_path = data.staging_dir / "ingest_summary.json"
     morning = data.staging_dir.parent.name == "ingest-morning"
-    receipt_sha = None
+    receipt_sha = receipt_time = None
     if data.staging_dir.parent.name == "ingest-eod" and summary_path.is_file():
         try:
             receipt = json.loads(summary_path.read_bytes())
@@ -293,6 +296,7 @@ def _read_session_prices(
                 if row["status"] not in ("REUSED", "DOWNLOADED"):
                     raise ValueError(row.get("reason", "acquisition unavailable"))
                 receipt_sha = row["sha256"]
+                receipt_time = row.get("acquired_at")
                 dirs = [data.staging_dir]
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
             data.price_load_errors.append(f"{label} on {day}: unverified morning acquisition ({exc})")
@@ -306,7 +310,9 @@ def _read_session_prices(
             else:
                 kinds = {parse_indices_close_csv: "indices", parse_bse_udiff_bhavcopy: "bse",
                          parse_equity_delivery_csv: "equity_delivery"}
-                raw, _ = checked_price_file(path.parent, path.name, kinds[parser], day, cutoff)
+                raw, source_time = checked_price_file(path.parent, path.name, kinds[parser], day, cutoff)
+                if receipt_time and instant(receipt_time) != instant(source_time):
+                    raise ValueError("morning source receipt time mismatch")
             if receipt_sha is not None and receipt_sha != hashlib.sha256(raw).hexdigest():
                 raise ValueError("morning acquisition checksum mismatch")
             if parser is parse_indices_close_csv:
@@ -690,7 +696,7 @@ def load_staged_session_data(
 
     # 2. BSE Bhavcopy (load early to know BSE ISINs for dual-listing flags)
     if disclosure_cutoff and price_cutoff is None and any(
-        (folder / group / "manifest.json").exists()
+        ((folder / group / "manifest.json").exists() or (folder / group / "price_sources.json").exists())
         for folder in eod_search_dirs for group in ("nse_market_data", "bse_bhavcopy")
     ):
         price_cutoff = disclosure_cutoff
@@ -880,11 +886,11 @@ def _sectors(data, path, cutoff):
             sector = (record.get("sector_index_name") or "").strip()
             isin = (record.get("isin") or "").strip().upper()
             if sector and symbol:
-                by_symbol.setdefault(symbol, set()).add((isin, sector, record.get("sector_effective_date")))
+                by_symbol.setdefault(symbol, set()).add((isin, sector, record.get("sector_effective_date"), (record.get("industry") or "").strip()))
         for symbol, entries in by_symbol.items():
             if len(entries) != 1:
                 continue
-            isin, sector, effective = next(iter(entries))
+            isin, sector, effective, industry = next(iter(entries))
             if cutoff:
                 actual = {sec.isin for (sym, _), sec in data.nse_listings.items() if sym == symbol}
                 if not isin or actual != {isin} or effective != data.session_date:
@@ -893,6 +899,8 @@ def _sectors(data, path, cutoff):
                 data.unverified_sector_symbols.add(symbol)
             else:
                 data.symbol_sector_map[symbol] = sector
+                if cutoff and industry.casefold() not in ("", "-", "n/a", "other", "others", "unknown", "na"):
+                    data.industry_by_isin[isin] = industry
         if legacy:
             data.price_load_errors.append("Legacy sector file lacks a receipt. Counted for inventory only.")
         data.loaded_sources.append(path.name)

@@ -5,7 +5,7 @@ import json
 
 from titan.ingest.prior_close import checked_price_file
 from titan.pipeline.research_records import ist
-from titan.pipeline.weekly import SameCutoffRvol20Baseline
+from titan.storage.scan_inputs import BASELINE, validated_snapshot
 from titan.common.identity import listing_id
 
 
@@ -41,8 +41,17 @@ def archive(directory, data, report, full, prepared):
                     bse=data.bse_announcement_evidence, window=report.scan_window.model_dump(mode="json"),
                     access={f"{s}/{series}": rec.model_dump(mode="json")
                             for (s, series), rec in data.access_by_symbol_series.items()})
+    restored = data.staging_dir.parent.parent.parent / ".scan_inputs.json"
+    if restored.is_file():
+        receipts["restored_inputs"] = pin(directory, restored.read_bytes())
+    repair = data.staging_dir / "market_recovery.json"
+    if repair.is_file():
+        receipts["market_recovery"] = pin(directory, repair.read_bytes())
     if path.is_file():
         receipts["ingest"] = pin(directory, path.read_bytes())
+    sector_file = data.staging_dir / "reference_data" / "symbol_sector_map.csv"
+    if sector_file.is_file():
+        receipts["sector_map"] = pin(directory, sector_file.read_bytes())
     scan = report.momentum_scan
     metrics = pin(directory, [r.model_dump(mode="json") for r in scan.listings]) if scan and scan.listings else None
     queue = dict(triage=full["triage_summary"], evening_parent_statuses=full["evening_parent_statuses"])
@@ -82,7 +91,9 @@ def price_inputs(directory, data, signal, cutoff):
         if not proof.get("available_at"):
             raise ValueError("No verified delivery receipt")
         available = datetime.fromisoformat(proof["available_at"])
-        if (support / signal / name).is_file():
+        if signal in data.verified_delivery:
+            body = data.verified_delivery[signal]
+        elif (support / signal / name).is_file():
             body = (support / signal / name).read_bytes()
         else:
             from titan.storage.eod_support import staged_supplement
@@ -104,11 +115,12 @@ def price_inputs(directory, data, signal, cutoff):
 def baseline_link(directory, data, target, signal, cutoff):
     path = data.staging_dir.parents[1] / "pipeline-evening" / signal / "same_cutoff_baseline.json"
     try:
-        raw = path.read_bytes()
-        saved = SameCutoffRvol20Baseline.model_validate_json(raw)
+        from titan.pipeline.learning_inputs import verified_input
+        raw = verified_input(data.staging_dir.parents[1], path, cutoff) if data.staging_dir.parent.name == "ingest-morning" else path.read_bytes()
+        saved = validated_snapshot(BASELINE, raw, date.fromisoformat(signal), cutoff)
         if saved.session_date != target or datetime.fromisoformat(saved.created_at_ist) > cutoff:
             raise ValueError("Baseline outside scan")
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, LookupError, AttributeError):
         return dict(snapshot=dependency(None, None, "No verified same-session baseline"), cutoff=None,
                     frozen_at=None, positive_listing_ids=[], negative_listing_ids=[], gaps=["Baseline unavailable"])
 

@@ -414,18 +414,24 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
             if exchange not in open_exchanges:
                 continue
             try:
+                gap = staged.history_health.get("receipts", {}).get(str(day), {}).get(exchange, {}).get("gap")
+                if gap:
+                    raise ValueError(gap)
                 rows, nse_isins = _verified_copy(
                     eod / str(day), archive / exchange / str(day), result,
                     lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence, nse_isins),
                     conflict_at=conflicts.get((str(day), exchange)),
                 )
-                if exchange == "BSE" and (support or (eod / str(day) / "bse_data/delivery").is_dir()):
+                if exchange == "BSE" and (
+                        str(day) in staged.verified_delivery or support or (eod / str(day) / "bse_data/delivery").is_dir()):
                     name = day.strftime("SCBSEALL%d%m.zip")
                     try:
                         health = staged.history_health.get("receipts", {}).get(str(day), {}).get("delivery")
                         if health and health.get("gap"):
                             raise ValueError(health["gap"])
-                        if support and (support / str(day) / name).is_file():
+                        if str(day) in staged.verified_delivery:
+                            raw = staged.verified_delivery[str(day)]
+                        elif support and (support / str(day) / name).is_file():
                             raw = (support / str(day) / name).read_bytes()
                         else:
                             raw = staged_supplement(eod / str(day), cutoff)[name]

@@ -12,7 +12,7 @@ def read_pin(root, ref):
     digest = ref["sha256"]
     if not re.fullmatch("[a-f0-9]{64}", digest) or ref["file_id"] != "research_archive/" + digest:
         raise ValueError("Invalid archive pointer")
-    raw = (root / digest).read_bytes()
+    raw = root(digest) if callable(root) else (root / digest).read_bytes()
     if sha256(raw).hexdigest() != digest:
         raise ValueError("Evidence checksum mismatch")
     return raw

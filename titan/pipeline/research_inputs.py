@@ -98,10 +98,15 @@ def deals(staged, detected):
             next_checkpoint="Reconcile both sides and the dated ownership disclosures"))
 
 
-def triage_notice(observation):
+def triage_notice(observation, bodies=None):
     item = observation.item
     reason, question, why, priority = classify_bse_notice(observation.notice)
-    if reason and not item.security.identity_gap and not item.review_evidence:
+    body = (bodies or {}).get(item.provenance.version_id)
+    if body and not item.provenance.reviewed_at and not priority:
+        import json
+        from titan.pipeline.bse_triage import procedural_body
+        reason = procedural_body(observation.notice, json.loads(body[1])["pages"])
+    if reason and not item.security.identity_gap and (not item.review_evidence or body and not priority):
         return RoutineItem(item_id=f"routine.{item.event_id}", event_id=item.event_id,
             provenance=item.provenance, security=item.security, lineage_id=item.lineage_id,
             source_record_id=item.source_record_id, attachment=item.attachment,
@@ -110,8 +115,9 @@ def triage_notice(observation):
         if item.provenance.reviewed_at:
             question = "How do the reviewed facts change the thesis after the price response and countercase?"
         else:
-            question = "Which extracted terms are binding and material after checking the source pages and prior expectations?"
-        why = "Documentary evidence requires assessment of incremental economic impact."
+            question = (question or "What binding terms did the filing establish?") + (
+                " Verify the cited passages, conditions and original basis for comparison.")
+        why = why or "Documentary evidence requires assessment of incremental economic impact."
         priority = True
     if not question:
         question = "Which eligible security does this procedural filing concern?"

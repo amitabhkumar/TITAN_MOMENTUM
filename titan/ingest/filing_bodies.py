@@ -8,6 +8,7 @@ import re
 from urllib.parse import urlsplit
 
 from pypdf import PdfReader
+from pypdf.constants import UserAccessPermissions
 
 from titan.common.calendar_gate import IST
 from titan.pipeline.bse_triage import classify_bse_notice
@@ -27,7 +28,7 @@ def document_url(venue, attachment):
     name = attachment.strip()
     if venue == "BSE" and re.fullmatch(r"[\w.-]+\.pdf", name, re.I):
         name = "https://www.bseindia.com/xml-data/corpfiling/AttachLive/" + name
-    hosts = {"NSE": {"nsearchives.nseindia.com", "archives.nseindia.com", "www.nseindia.com"},
+    hosts = {"NSE": {"nsearchives.nseindia.com", "nsearchives.nseindia.in", "archives.nseindia.com", "www.nseindia.com"},
              "BSE": {"www.bseindia.com", "www.bseindia.in"}}
     try:
         url = urlsplit(name)
@@ -55,8 +56,11 @@ def extract(body):
     if not body.startswith(b"%PDF") or len(body) > MAX_PDF:
         raise ValueError("Invalid or oversized PDF")
     doc = PdfReader(BytesIO(body))
-    if doc.is_encrypted or not 1 <= len(doc.pages) <= MAX_PAGES:
-        raise ValueError("Manual review required for encrypted or long document")
+    # Some exchange PDFs allow public reading but restrict copying. Never supply a password.
+    if doc.is_encrypted and not ((doc.user_access_permissions or 0) & UserAccessPermissions.EXTRACT):
+        raise ValueError("Document does not permit text extraction")
+    if not 1 <= len(doc.pages) <= MAX_PAGES:
+        raise ValueError("Manual review required for document length")
     pages = []
     for page in doc.pages:
         text = " ".join((page.extract_text() or "").split())
@@ -75,7 +79,8 @@ def extract(body):
 def eligible(row):
     reason, _, _, priority = classify_bse_notice(row)
     text = " ".join(str(row.get(k) or "") for k in ("HEADLINE", "MORE", "NEWSSUB", "SUBCATNAME"))
-    return not reason and (priority or MATERIAL.search(text))
+    return not reason and (priority or MATERIAL.search(text) or
+            re.search(r"trading window|74\s*\(5\)|investor meet|analyst meet", text, re.I))
 
 
 def verified_cache(folders):
@@ -118,13 +123,18 @@ def acquire(folder, jobs, *, fetch, start, cutoff, clock=lambda: datetime.now(IS
                     (folder / (digest + ".pdf")).write_bytes(body)
                     (folder / (digest + ".json")).write_bytes(text)
                 records[key] = dict(proof, reused=True)
+                seen.setdefault(url, records[key])
                 continue
             except (ValueError, OSError, TypeError, KeyError):
                 pass
+        if published.astimezone(IST).date() != cutoff.astimezone(IST).date():
+            records[key] = {"gap": "Prior-window body missing from verified cache", "url": url}
+            continue
         if url in seen:
             records[key] = seen[url]
             continue
-        if len(seen) >= max_files or budget <= 0 or clock() > cutoff:
+        if (len(seen) >= max_files or budget <= 0 or clock() > cutoff
+                or clock().astimezone(IST).date() != cutoff.astimezone(IST).date()):
             records[key] = {"gap": "Acquisition budget or cutoff reached", "url": url}
             continue
         record = records[key] = seen[url] = {"url": url}
@@ -148,7 +158,8 @@ def acquire(folder, jobs, *, fetch, start, cutoff, clock=lambda: datetime.now(IS
         except Exception as exc:
             # A failed read may have consumed the full allowance.
             budget -= limit
-            record.update(gap=f"Original unavailable for review ({type(exc).__name__})")
+            detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            record.update(gap=f"Original unavailable for review ({detail[:130]})")
     index.write_text(json.dumps(records))
     return sha256(index.read_bytes()).hexdigest()
 
@@ -160,7 +171,8 @@ def verified_body(folder: Path, record, cutoff, expected_url, published):
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("Invalid filing hash")
     retrieved, available = (datetime.fromisoformat(record[k]) for k in ("retrieved_at", "available_at"))
-    if not published or not published <= retrieved <= available <= cutoff:
+    if (not published or not published <= retrieved <= available <= cutoff
+            or retrieved.astimezone(IST).date() != published.astimezone(IST).date()):
         raise ValueError("Filing evidence not available at cutoff")
     raw, text = ((folder / (digest + ext)).read_bytes() for ext in (".pdf", ".json"))
     if sha256(raw).hexdigest() != digest or sha256(text).hexdigest() != record["extracted_sha256"]:
