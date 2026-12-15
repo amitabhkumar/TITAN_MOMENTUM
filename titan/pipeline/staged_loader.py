@@ -29,7 +29,6 @@ from titan.ingest.bse_bhavcopy import (
     populate_universe_from_bse_bhavcopy,
 )
 from titan.ingest.prior_close import checked_price_file
-from titan.ingest.nse_access import reconciled_record_to_access_status
 from titan.ingest.nse_deals import NseDealRow, parse_nse_deals_csv
 from titan.ingest.nse_market_data import (
     NseEquityDeliveryRow,
@@ -42,6 +41,7 @@ from titan.ingest.reference_data import populate_universe_from_equity_l
 from titan.outcomes.recall import MarketMoverEntry
 from titan.pipeline.weekly import PreCutoffBaselineCandidate
 from titan.storage.eod_history import bundle_paths, session_window, verified_eod_members
+from titan.pipeline.listings import bind, index_listings, instant, load_access
 from titan.schemas.momentum import MomentumEvidence
 from titan.schemas.sop_v3_models import AccessStatus, MarketAndSectorContext, PeerReturnWindow, SecurityIdentifier
 
@@ -59,6 +59,12 @@ class StagedSessionData:
     symbol_sector_map: dict[str, str] = field(default_factory=dict)
     etf_symbols: set[str] = field(default_factory=set)
     access_by_symbol_series: dict[tuple[str, str], AccessStatus] = field(default_factory=dict)
+    nse_listings: dict[tuple[str, str], SecurityIdentifier] = field(default_factory=dict)
+    master_isins: dict[tuple[str, str], str] = field(default_factory=dict)
+    conflicts: set[tuple[str, str]] = field(default_factory=set)
+    delivery_sources: list[str] = field(default_factory=list)
+    deal_receipts: dict = field(default_factory=dict)
+    quarantined: set[tuple] = field(default_factory=set)
     nse_deals: list[NseDealRow] = field(default_factory=list)
     bse_announcements: list[dict[str, Any]] = field(default_factory=list)
     ca_events: list[dict[str, str]] = field(default_factory=list)
@@ -129,6 +135,7 @@ class StagedSessionData:
                 )
                 for r in self.nse_equity_rows
                 if r.validation.is_valid
+                and not any(key[:3] == ("NSE", r.symbol, r.series) for key in self.quarantined)
                 and r.prev_close
                 and r.prev_close > 0
                 and r.bar.close is not None
@@ -147,19 +154,14 @@ class StagedSessionData:
         seen_isins: set[str] = set()
 
         nse_by_sym = self.nse_row_by_symbol()
-        # Map NSE symbols -> ISIN/issuer_name from UniverseRegistry
-        sym_to_isin: dict[str, tuple[str, str]] = {}
-        for isin in self.universe._by_isin:  # noqa: SLF001
-            nse_rec = self.universe.get_exchange_record(isin, "NSE")
-            if nse_rec:
-                sym_to_isin[nse_rec.security.ticker] = (isin, nse_rec.security.issuer_name)
-
+        excluded = {key[3] for key in self.quarantined}
+        if not self.nse_listings:
+            index_listings(self)
         for sym, row in nse_by_sym.items():
-            if sym in self.etf_symbols:
+            sec = self.nse_listings.get((sym, row.series))
+            if sec is None or sec.isin in excluded:
                 continue
-            isin, issuer_name = sym_to_isin.get(sym, (f"NSE:{sym}", sym))
-            if isin.startswith("INF"):
-                continue
+            isin, issuer_name = sec.isin, sec.issuer_name
             evidence = self.momentum_by_listing.get(("NSE", row.symbol, row.series, isin, row.bar.session_date))
             prev_close = evidence.previous_close if evidence else row.prev_close
             if not row.validation.is_valid or prev_close is None or prev_close <= 0:
@@ -179,7 +181,14 @@ class StagedSessionData:
             )
 
         for row in self.bse_equity_rows:
+            if row.isin in excluded:
+                continue
+            if ("BSE", row.scrip_code, row.series, row.isin, row.bar.session_date) in self.quarantined:
+                continue
             if not row.isin or row.isin.startswith("INF") or row.isin in seen_isins:
+                continue
+            if not any((r.security.exchange, r.security.ticker, r.security.series)
+                       == ("BSE", row.scrip_code, row.series) for r in self.universe.get_listings_for_isin(row.isin)):
                 continue
             evidence = self.momentum_by_listing.get(("BSE", row.scrip_code, row.series, row.isin, row.bar.session_date))
             prev_close = evidence.previous_close if evidence else row.prev_close
@@ -204,6 +213,10 @@ class StagedSessionData:
     def build_baseline_candidates(self) -> list[PreCutoffBaselineCandidate]:
         """Build PreCutoffBaselineCandidate list for SOP-19 same-cutoff RVOL20 baseline."""
         candidates: list[PreCutoffBaselineCandidate] = []
+        reported = {("NSE", r.symbol, r.series): r.turnover_lacs * 100000
+                    for r in self.nse_equity_rows if r.turnover_lacs is not None}
+        reported.update({("BSE", r.scrip_code, r.series): r.turnover_value
+                         for r in self.bse_equity_rows if r.turnover_value is not None})
         for entry in self.build_market_mover_entries():
             if entry.signal_bar.close is None or entry.prev_close <= 0:
                 continue
@@ -215,7 +228,8 @@ class StagedSessionData:
                     ticker=entry.ticker,
                     series=entry.series,
                     isin=entry.isin,
-                    prior_return_pct=round(ret_pct, 4),
+                    prior_return_pct=ret_pct,
+                    reported_turnover_inr=reported.get((entry.exchange, entry.ticker, entry.series)),
                     rvol20=entry.rvol20,
                 )
             )
@@ -404,6 +418,16 @@ def _load_bse_announcements(
         if receipt is None:
             evidence.update(status="UNVERIFIED_SOURCE", source_rows=None,
                             reason="Legacy staging has no acquisition receipt or confirmed exchange count.")
+        if receipt:
+            start = instant(receipt.get("started_at"))
+            finished = instant(receipt.get("finished_at"))
+            if finished and finished > cutoff:
+                evidence.update(status="UNAVAILABLE", reason="BSE export completed after evidence cutoff")
+                return
+            if start and finished and start <= finished <= cutoff and receipt.get("pagination_stable") is True:
+                evidence["observed_coverage_end"] = start.isoformat()
+            evidence.update(retrieved_at=finished.isoformat() if finished else None,
+                            source_url=receipt.get("source_url"), files=files)
         rows = included
     data.bse_announcements.extend(rows)
     data.loaded_sources.extend(files)
@@ -436,7 +460,11 @@ def _index_bse_announcements(data: StagedSessionData, master: Path | None) -> No
             r.security for r in data.universe.get_listings_for_isin(bse.isin)
             if r.security.exchange == "NSE"
         ]
-        by_code[bse.ticker] = nse[0] if len(nse) == 1 else bse
+        match = nse[0] if len(nse) == 1 else bse
+        if match.exchange == "NSE" and (match.ticker, match.series) in data.conflicts:
+            by_code[bse.ticker] = None
+        else:
+            by_code[bse.ticker] = bind(match, code=bse.ticker, source="BSE scrip and ISIN reference")
 
     for listings in data.universe._by_isin.values():
         for record in listings:
@@ -659,6 +687,11 @@ def load_staged_session_data(
         data.loaded_sources.append(ca_file.name)
 
     # 2. BSE Bhavcopy (load early to know BSE ISINs for dual-listing flags)
+    if disclosure_cutoff and price_cutoff is None and any(
+        (folder / group / "manifest.json").exists()
+        for folder in eod_search_dirs for group in ("nse_market_data", "bse_bhavcopy")
+    ):
+        price_cutoff = disclosure_cutoff
     data.bse_equity_rows = _read_session_prices(
         eod_search_dirs, bundle_paths(day, "BSE")[0], day, parse_bse_udiff_bhavcopy, "BSE bhavcopy", data, price_cutoff,
     )
@@ -697,12 +730,9 @@ def load_staged_session_data(
     access_file = run_dir / "nse_reports" / "security_access_evidence.json"
     if access_file.exists():
         payload = json.loads(access_file.read_text(encoding="utf-8"))
-        for rec in payload.get("records") or []:
-            sym = str(rec.get("symbol") or "").strip().upper()
-            ser = str(rec.get("series") or "").strip().upper()
-            if sym and ser:
-                data.access_by_symbol_series[(sym, ser)] = reconciled_record_to_access_status(rec)
+        load_access(data, payload, str(day), disclosure_cutoff or price_cutoff)
         data.loaded_sources.append(access_file.name)
+    index_listings(data)
 
     # 6. NSE Bulk & Block Deals
     deals_dir = run_dir / "nse_deals"
@@ -716,11 +746,19 @@ def load_staged_session_data(
             req_date = str(ds_entry.get("requested_date") or "").strip()
             if ds_name and req_date:
                 deal_manifest_dates[ds_name] = dt.date.fromisoformat(req_date)
+                data.deal_receipts[ds_name] = dict(ds_entry, validated_at=manifest_payload.get("finished_at"))
 
     for deal_type in ("bulk_deals", "block_deals"):
         deal_files = sorted(deals_dir.glob(f"{deal_type}_*.csv")) if deals_dir.exists() else []
         for deal_file in deal_files:
             raw_bytes = deal_file.read_bytes()
+            proof = data.deal_receipts.get(deal_type)
+            if disclosure_cutoff and proof:
+                stamp = instant(proof.get("validated_at"))
+                if (not stamp or stamp > disclosure_cutoff
+                        or hashlib.sha256(raw_bytes).hexdigest() != proof.get("sha256")):
+                    data.price_load_errors.append(f"{deal_file.name} unverified or unavailable at cutoff")
+                    continue
             non_empty_lines = [
                 ln for ln in raw_bytes.decode("utf-8-sig", errors="replace").splitlines() if ln.strip()
             ]
@@ -750,6 +788,12 @@ def load_staged_session_data(
                     f"beyond session {target_day.isoformat()}"
                 )
 
+            proof = data.deal_receipts.get(deal_type, {})
+            acquired = instant(proof.get("validated_at"))
+            if (proof.get("sha256") and proof["sha256"] != hashlib.sha256(raw_bytes).hexdigest()
+                    or disclosure_cutoff and (deal_day != day or acquired and acquired > disclosure_cutoff)):
+                data.price_load_errors.append(f"Deal file outside session, cutoff or checksum: {deal_file.name}")
+                continue
             parsed_rows = parse_nse_deals_csv(raw_bytes, deal_day, deal_type)
             if not parsed_rows:
                 raise ValueError(

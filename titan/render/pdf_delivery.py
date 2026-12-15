@@ -290,9 +290,9 @@ def render_titan_report_pdf_bytes(
             ev_rows.append(
                 [
                     _p(ev.parent_run_id, body_style),
-                    _p(f"{ev.decision_id} / {ev.event_id}", body_style),
+                    _p(f"{ev.decision_id or ev.pending_id} / {ev.event_id}", body_style),
                     _p(ev.ticker, body_style),
-                    _p(f"{ev.thesis_status.value} / {ev.action_status.value}", body_style),
+                    _p(f"{ev.thesis_status.value if ev.thesis_status else ev.review_state} / {ev.action_status.value if ev.action_status else 'Pending'}", body_style),
                     _p(warn_count + ("; ".join(ev.inherited_open_warnings) or "None"), body_style),
                 ]
             )
@@ -325,7 +325,7 @@ def render_titan_report_pdf_bytes(
             )
             story.append(
                 _p(
-                    f"[{p_item.pending_id} | Decision={p_item.decision_id} | Event={p_item.event_id}] "
+                    f"{_pending_ref(p_item)} "
                     f"{identity}"
                     f"Public={p_item.public_time} | Source={p_item.source} | "
                     f"Question: {p_item.exact_unanswered_question} | Why: {p_item.why_it_matters} | "
@@ -499,14 +499,14 @@ def verify_persisted_pdf(
         if report.evening_parent_statuses:
             yield "parent count", f"Evening Parent Status Table ({len(report.evening_parent_statuses)})"
         for ev in report.evening_parent_statuses:
-            yield f"parent {ev.decision_id}", (
-                f"{ev.parent_run_id}{ev.decision_id} / {ev.event_id}{ev.ticker}"
-                f"{ev.thesis_status.value} / {ev.action_status.value} ({len(ev.inherited_open_warnings)}) "
+            yield f"parent {ev.decision_id or ev.pending_id}", (
+                f"{ev.parent_run_id}{ev.decision_id or ev.pending_id} / {ev.event_id}{ev.ticker}"
+                f"{ev.thesis_status.value if ev.thesis_status else ev.review_state} / {ev.action_status.value if ev.action_status else 'Pending'} ({len(ev.inherited_open_warnings)}) "
                 + ("; ".join(ev.inherited_open_warnings) or "None")
             )
         yield "pending count", f"3. Pending Queue ({len(report.pending_items)} items)"
         for item in report.pending_items:
-            yield item.pending_id, f"[{item.pending_id} | Decision={item.decision_id} | Event={item.event_id}]"
+            yield item.pending_id, _pending_ref(item)
             yield item.pending_id, f"Question: {item.exact_unanswered_question} | Why:"
         for title, field in _DECISION_SECTIONS:
             cards = getattr(report, field)
@@ -688,3 +688,8 @@ def carry_forward_freeze_records(records: list[FreezeRecord]) -> list[str]:
                 seen.add(rec_id)
                 unresolved.append(rec_id)
     return unresolved
+
+
+def _pending_ref(item):
+    old = f" | Decision={item.legacy_reference}" if item.legacy_reference else ""
+    return f"[{item.pending_id}{old} | Event={item.event_id}]"

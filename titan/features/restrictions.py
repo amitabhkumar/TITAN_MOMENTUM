@@ -148,7 +148,7 @@ def evaluate_access_restrictions(
         base_note = "NSE fo_secban active in F&O derivatives only; cash-equity segment has no special constraint."
 
     return AccessStatus(
-        label=AccessLabel.NO_KNOWN_CONSTRAINT,
+        label=AccessLabel.NO_KNOWN_CONSTRAINT, checks_complete=notice_feed_verified and price_band_verified,
         exchange_notice_ref=exchange_notice_ref.strip(),
         effective_date=effective_date.strip(),
         price_band=clean_band or "NORMAL",

@@ -33,6 +33,7 @@ class ParentResolutionResult(BaseModel):
     parent_session_date: str | None = None
     parent_report: TitanRunReport | None = None
     continuity_warning: str = ""
+    parent_sha256: str | None = None
 
 
 def latest_evening_basename(basenames: Iterable[str], earliest: str, latest: str) -> str | None:
@@ -63,9 +64,11 @@ def parent_frozen_by_cutoff(
     ):
         return False
     try:
-        issued = datetime.fromisoformat(report.freeze_record.issued_at_ist)
+        issued = datetime.fromisoformat(record.issued_at_ist)
         verified = datetime.fromisoformat(record.verified_at_ist)
-        return (cutoff.utcoffset() is not None and issued == datetime.fromisoformat(record.issued_at_ist)
+        return (cutoff.utcoffset() is not None and (
+                    (not report.freeze_record.issued_at_ist and issued == verified) or
+                    report.freeze_record.issued_at_ist == record.issued_at_ist)
                 and issued <= verified <= cutoff)
     except (TypeError, ValueError):
         return False
@@ -114,7 +117,8 @@ def resolve_parent_evening_run(
 
     parent_date = report.calendar_gate.session_date
     return ParentResolutionResult(
-        found=True, parent_run_id=report.run_id, parent_session_date=parent_date, parent_report=report,
+        found=True, parent_sha256=hashlib.sha256(raw).hexdigest() if archive_dir else None,
+        parent_run_id=report.run_id, parent_session_date=parent_date, parent_report=report,
         continuity_warning=(
             f"SOP-13 continuity gap: expected evening {expected_parent_date}; last available evening {parent_date}."
             if parent_date < expected_parent_date else ""
@@ -224,7 +228,7 @@ def reconcile_evening_continuity(
 
     for pend in parent_report.pending_items:
         if pend.is_consequential:
-            pair = (pend.decision_id, pend.event_id)
+            pair = (pend.pending_id, pend.event_id)
             if pair not in required_pairs:
                 required_pairs[pair] = (pend.security.ticker, [])
 
@@ -234,7 +238,10 @@ def reconcile_evening_continuity(
             raise ValueError(
                 f"SOP-13: EveningParentStatus parent_run_id '{rev.parent_run_id}' != '{parent_report.run_id}'."
             )
-        review_by_pair[(rev.decision_id, rev.event_id)] = rev
+        pair = (rev.decision_id or rev.pending_id, rev.event_id)
+        if pair in review_by_pair or pair not in required_pairs or required_pairs[pair][0] != rev.ticker:
+            raise ValueError("Duplicate, unmatched or wrong-listing evening parent status")
+        review_by_pair[pair] = rev
 
     missing = set(required_pairs.keys()) - set(review_by_pair.keys())
     if missing:
@@ -246,7 +253,7 @@ def reconcile_evening_continuity(
     warnings_by_pair: dict[tuple[str, str], list[str]] = {}
 
     for rev in evening_reviews:
-        pair = (rev.decision_id, rev.event_id)
+        pair = (rev.decision_id or rev.pending_id, rev.event_id)
         _, parent_warns = required_pairs.get(pair, (rev.ticker, []))
         merged_warns = merge_inherited_warnings(parent_warns, rev.inherited_open_warnings)
         warnings_by_pair[pair] = merged_warns
@@ -264,3 +271,30 @@ def reconcile_evening_continuity(
         )
 
     return enriched_reviews, enriched_morning_cards
+
+
+def carry_evening(parent, triage):
+    """Account for every parent without inventing a thesis, action or morning approval."""
+    by_source = {(p.security.scrip_code, p.source_record_id): p.event_id
+                 for p in triage.pending_items + triage.routine_items if p.security.scrip_code}
+    current = {p.event_id for p in triage.pending_items + triage.routine_items}
+    reviews = []
+    for card in parent.headline_decisions + parent.flagged_decisions:
+        reviews.append(EveningParentStatus(parent_run_id=parent.run_id, decision_id=card.decision_id,
+            event_id=card.event_id, ticker=card.security.ticker, review_state="Awaiting review",
+            current_event_id=card.event_id if card.event_id in current else None))
+    # Older pending records have no scrip field. Use the same unique NEWSID only with an exact ISIN.
+    legacy = {(p.security.isin, p.source_record_id): p.event_id
+              for p in triage.pending_items + triage.routine_items if p.security.isin}
+    for p in parent.pending_items:
+        if not p.is_consequential:
+            continue
+        sec = p.security
+        link = p.event_id if p.event_id in current else None
+        if not link and p.source_record_id:
+            code = sec.scrip_code or (sec.ticker if sec.exchange == "BSE" else None)
+            link = (by_source.get((code, p.source_record_id)) if code else
+                    legacy.get((sec.isin, p.source_record_id)))
+        reviews.append(EveningParentStatus(parent_run_id=parent.run_id, pending_id=p.pending_id,
+            event_id=p.event_id, ticker=sec.ticker, current_event_id=link, review_state="Awaiting review"))
+    return reconcile_evening_continuity(parent_report=parent, evening_reviews=reviews)[0]

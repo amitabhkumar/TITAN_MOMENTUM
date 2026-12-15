@@ -177,7 +177,7 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
         path = folder / "bse_bhavcopy" / f"BhavCopy_BSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv"
         raw = csv_bytes(_source(path, cutoff, root, result, "bse"))
         data = parse_bse_udiff_bhavcopy(raw)
-        # The shared OHLCV parser intentionally defaults a missing group to X. Membership requires raw evidence.
+        # Eligibility requires an explicitly reported exchange group.
         bse_metadata = iter(_csv(raw))
     if not data or any(row.session_date != day.isoformat() for row in data):
         raise ValueError(f"{exchange} empty or mixed-date file")
@@ -484,6 +484,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     transition = [f for event, f in actions[sec.isin] + actions[sec.ticker]
                                   if day < event <= newer_day]
                     if None in transition:
+                        listing.adjustment_verified = False
                         truncated["unverified corporate action"] += 1
                         del active[key]
                         continue
@@ -507,6 +508,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     if not validate_ohlcv_bar(adjusted).is_valid:
                         raise ValueError("invalid adjusted bar")
                 except (OverflowError, ValueError):
+                    listing.adjustment_verified = False
                     truncated["invalid corporate-action factor"] += 1
                     del active[key]
                     continue

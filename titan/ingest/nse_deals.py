@@ -50,7 +50,7 @@ class NseDealRow(BaseModel):
     client_name: str
     side: str
     quantity: int
-    trade_price: float
+    trade_price: Decimal
     remarks: str = ""
 
 
@@ -149,7 +149,7 @@ def parse_nse_deals_csv(body: bytes, target_day: dt.date, deal_type: str) -> lis
                 client_name=row["Client Name"],
                 side=row["Buy / Sell"],
                 quantity=int(Decimal(row["Quantity Traded"].replace(",", ""))),
-                trade_price=float(Decimal(row["Trade Price / Wght. Avg. Price"].replace(",", ""))),
+                trade_price=Decimal(row["Trade Price / Wght. Avg. Price"].replace(",", "")),
                 remarks=row.get("Remarks", ""),
             )
         )
@@ -335,10 +335,11 @@ def run_nse_deals_ingest(
                     "dataset": kind,
                     "url": url,
                     "requested_date": str(day),
-                    "retrieval_time_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "attempt_started_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                 }
                 try:
                     status, body, ctype, via = smart_get(url, page.url)
+                    rec["retrieval_time_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
                     rec.update(
                         http_status=status,
                         via=via,

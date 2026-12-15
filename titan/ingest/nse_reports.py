@@ -501,9 +501,9 @@ def map_reg1_to_access_status(
         )
 
     return AccessStatus(
-        label=AccessLabel.NO_KNOWN_CONSTRAINT,
+        label=AccessLabel.UNKNOWN,
         price_band=price_band,
-        notes="No GSM/ESM/ASM prohibition in REG1 snapshot (subject to dated circulars).",
+        notes="REG1 alone cannot establish cash access.",
     )
 
 

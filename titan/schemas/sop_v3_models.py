@@ -4,6 +4,7 @@ import re
 from enum import Enum
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
+from titan.schemas.research import DealEvidence, InheritedRejection, Provenance, ScanWindow
 from titan.schemas.momentum import MomentumScan
 
 SOP_VERSION_LOCK: Literal["V3.0_Rev1"] = "V3.0_Rev1"
@@ -184,9 +185,21 @@ class SecurityIdentifier(BaseModel):
     issuer_name: str
     exchange: Literal["NSE", "BSE"]
     ticker: str
-    series: str
-    isin: str
-    segment: Literal["Mainboard", "SME", "RecentListing", "BSEOnly", "Restricted"] = "Mainboard"
+    series: str | None
+    isin: str | None
+    segment: Literal["Mainboard", "SME", "RecentListing", "BSEOnly", "Restricted"] | None = None
+    listing_id: str | None = None
+    scrip_code: str | None = None
+    identity_state: Literal["Verified", "Unresolved", "Conflict", "Partial"] = "Verified"
+    identity_gap: str | None = None
+    identity_source: str | None = None
+
+    @model_validator(mode="after")
+    def check_resolution(self):
+        if self.identity_state in ("Unresolved", "Conflict"):
+            if not self.identity_gap or any((self.isin, self.series, self.segment)):
+                raise ValueError("Unresolved security must retain the gap and null listing details")
+        return self
 
 
 class UniqueItemAccounting(BaseModel):
@@ -200,6 +213,8 @@ class UniqueItemAccounting(BaseModel):
     @model_validator(mode="after")
     def validate_reconciliation(self) -> "UniqueItemAccounting":
         expected = self.routine_items + self.assessed_items + self.pending_items
+        if self.raw_items < self.unique_items:
+            raise ValueError("More unique events than raw observations")
         if self.unique_items != expected:
             raise ValueError(
                 f"SOP-06: unique_items ({self.unique_items}) != routine + assessed + pending ({expected})."
@@ -209,6 +224,8 @@ class UniqueItemAccounting(BaseModel):
 
 class RoutineItem(BaseModel):
     item_id: str
+    event_id: str = ""
+    provenance: Provenance | None = None
     lineage_id: str
     security: SecurityIdentifier
     headline: str
@@ -226,7 +243,11 @@ class RoutineItem(BaseModel):
 
 class PendingItem(BaseModel):
     pending_id: str
-    decision_id: str
+    provenance: Provenance | None = None
+    deal: DealEvidence | None = None
+    review_evidence: dict = Field(default_factory=dict)
+    # The old ID is used solely to verify historical PDF text.
+    legacy_reference: str | None = Field(default=None, validation_alias="decision_id", exclude=True)
     event_id: str
     security: SecurityIdentifier
     event_summary: str
@@ -300,6 +321,20 @@ class ExtensionReview(BaseModel):
 
 class AccessStatus(BaseModel):
     label: AccessLabel
+    checks_complete: bool = False
+    permission_claim: bool = False
+
+    @model_validator(mode="after")
+    def enforce_permission(self):
+        if not self.checks_complete and self.label == AccessLabel.NO_KNOWN_CONSTRAINT:
+            self.label = AccessLabel.UNKNOWN
+        if self.label in (AccessLabel.UNKNOWN, AccessLabel.UNAVAILABLE):
+            self.permission_claim = False
+        if self.label == AccessLabel.UNKNOWN:
+            self.checks_complete = False
+            if any(t in self.notes.lower() for t in ('no known special constraint', 'permitted', 'unrestricted')):
+                self.notes = 'Cash permissions unverified.'
+        return self
     exchange_notice_ref: str = ""
     effective_date: str = ""
     price_band: str = ""
@@ -311,7 +346,26 @@ class AccessStatus(BaseModel):
     notes: str = ""
 
 
+class ResearchCandidate(BaseModel):
+    candidate_id: str
+    security: SecurityIdentifier
+    event_ids: list[str] = Field(min_length=1)
+    context_event_ids: list[str] = Field(default_factory=list)
+    route: SetupType
+    what_changed: str
+    access_status: AccessStatus
+    prior_rise_pct: float | None
+    requires_extension_review: bool
+    open_questions: list[str]
+    warnings: list[str]
+    sector_status: Literal["Partial", "Missing"]
+    peer_status: Literal["Missing"] = "Missing"
+
+
 class AssessedDecision(BaseModel):
+    decided_at: str | None = None
+    invalidated_premise: str = ""
+    rejection_evidence_ids: list[str] = Field(default_factory=list)
     decision_id: str
     event_id: str
     lineage_id: str
@@ -337,7 +391,7 @@ class AssessedDecision(BaseModel):
     ranking_tradeoff_and_displacement: str
     rejection_reason: str = ""
     inherited_open_warnings: list[str] = Field(default_factory=list)
-    cohort: CohortType = CohortType.PRE_OPEN_ISSUED
+    cohort: CohortType = CohortType.FROZEN_UNISSUED
     anchor_price_q: float | None = None
 
     @model_validator(mode="after")
@@ -353,6 +407,13 @@ class AssessedDecision(BaseModel):
             if not val or not val.strip():
                 raise ValueError(f"SOP-08/09: '{field_name}' cannot be empty.")
 
+        if self.bucket in (DecisionBucket.HEADLINE, DecisionBucket.FLAGGED):
+            if self.access_status.label == AccessLabel.UNAVAILABLE:
+                raise ValueError("Unavailable cash equity cannot be ranked")
+            if self.access_status.label == AccessLabel.UNKNOWN:
+                warning = "Access Unknown. Cash trading permission is unverified."
+                if warning not in self.inherited_open_warnings:
+                    self.inherited_open_warnings.append(warning)
         if self.bucket == DecisionBucket.HEADLINE and self.direction == Direction.UNCERTAIN:
             raise ValueError("SOP-12: Headline bucket requires Bullish or Bearish direction.")
 
@@ -367,16 +428,25 @@ class AssessedDecision(BaseModel):
 
 class EveningParentStatus(BaseModel):
     parent_run_id: str
-    decision_id: str
+    decision_id: str | None = None
+    pending_id: str | None = None
+    current_event_id: str | None = None
+    review_state: Literal["Awaiting review", "Reviewed"] = "Reviewed"
     event_id: str
     ticker: str
-    thesis_status: EveningThesisStatus
-    action_status: EveningActionStatus
+    thesis_status: EveningThesisStatus | None = None
+    action_status: EveningActionStatus | None = None
     inherited_open_warnings: list[str] = Field(default_factory=list)
     addition_classification: MorningAdditionClass | None = None
 
     @model_validator(mode="after")
     def validate_cancel_rule(self) -> "EveningParentStatus":
+        if bool(self.decision_id) == bool(self.pending_id):
+            raise ValueError("Reference exactly one parent decision or pending item")
+        if self.review_state == "Reviewed" and not (self.thesis_status and self.action_status):
+            raise ValueError("A reviewed status needs explicit thesis and action")
+        if self.review_state != "Reviewed" and (self.thesis_status or self.action_status):
+            raise ValueError("An unreviewed item cannot have a qualitative status")
         if (
             self.action_status == EveningActionStatus.CANCEL
             and self.thesis_status != EveningThesisStatus.CONTRADICTED
@@ -430,6 +500,9 @@ class TitanRunReport(BaseModel):
     routes_coverage: list[RouteCoverage] = Field(min_length=9, max_length=9)
     completeness: ReportCompleteness
     accounting: UniqueItemAccounting
+    scan_window: ScanWindow | None = None
+    prior_rejected_theses: list[InheritedRejection] = Field(default_factory=list)
+    candidates: list[ResearchCandidate] = Field(default_factory=list)
     momentum_scan: MomentumScan | None = None
     routine_items: list[RoutineItem] = Field(default_factory=list)
     pending_items: list[PendingItem] = Field(default_factory=list)
@@ -455,7 +528,7 @@ class TitanRunReport(BaseModel):
         any_route_incomplete = any(r.status != RouteStatus.DONE for r in self.routes_coverage)
         any_consequential_pending = any(p.is_consequential for p in self.pending_items)
         if self.completeness == ReportCompleteness.COMPLETE and (
-            any_route_incomplete or any_consequential_pending
+            any_route_incomplete or any_consequential_pending or (self.scan_window and self.scan_window.gap)
         ):
             raise ValueError(
                 "SOP-04: COMPLETE status forbidden when any route is Partial/Unavailable or consequential pending exists."
