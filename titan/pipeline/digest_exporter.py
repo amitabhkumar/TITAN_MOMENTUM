@@ -251,6 +251,11 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
         turnover_cr = nse_m.get("turnover_cr")
         if turnover_cr is None and vol is not None:
             turnover_cr = round((float(close) * float(vol)) / 1e7, 2)
+        evidence = getattr(staged, "momentum_by_listing", {}).get(
+            (entry.exchange, sym, entry.series, isin, entry.signal_bar.session_date)
+        )
+        confirmed = evidence if evidence and evidence.adjustment_verified else None
+        access = staged.access_by_symbol_series.get((sym, entry.series)) if entry.exchange == "NSE" else None
         by_isin[isin] = {
             "symbol": sym,
             "issuer_name": entry.issuer_name,
@@ -263,10 +268,16 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
             "return_pct": round(((float(close) - float(prev)) / float(prev)) * 100.0, 2),
             "volume": int(vol) if vol is not None else None,
             "turnover_cr": turnover_cr,
-            "delivery_pct": nse_m.get("delivery_pct"),
+            "delivery_pct": (evidence.delivery_pct if evidence and evidence.delivery_pct is not None
+                             else nse_m.get("delivery_pct")),
+            "ma50": confirmed.ma50 if confirmed else None,
+            "prior_sessions": evidence.prior_sessions if evidence else None,
+            "breakout_20d": confirmed.breakout_20d if confirmed else None,
+            "breakout_50d": confirmed.breakout_50d if confirmed else None,
+            "delivery_vs_20d_mean_ratio": confirmed.delivery_vs_20d_mean_ratio if confirmed else None,
             "rvol20": round(float(entry.rvol20), 2) if entry.rvol20 is not None else None,
             "sector": staged.symbol_sector_map.get(sym, "Unmapped"),
-            "access_label": _access_label_str(_lookup_access(staged, sym)),
+            "access_label": _access_label_str(access),
         }
 
     all_movers = list(by_isin.values())

@@ -365,7 +365,8 @@ def reconciled_record_to_access_status(
     )
 
     if (
-        "MASTER_DELETED" in master_blockers
+        str(rec.get("trading_access", "")).strip().lower() == "blocked"
+        or "MASTER_DELETED" in master_blockers
         or "MASTER_NORMAL_MARKET_SUSPENDED" in master_blockers
         or "MASTER_NORMAL_MARKET_NOT_ELIGIBLE" in master_blockers
         or "SUSPENDED" in reg1_blockers
@@ -378,7 +379,16 @@ def reconciled_record_to_access_status(
             tft_gross_delivery=tft,
             fno_ban_only=in_fno_ban,
             price_band=band_raw,
-            notes=f"Blocked by master/REG1 snapshot: {', '.join(all_b)}.",
+            notes="Blocked by master/REG1 snapshot: " + (", ".join(all_b) or "explicit prohibition") + ".",
+        )
+
+    # A complete-looking band cannot override unresolved dated permissions.
+    if (str(rec.get("trading_access", "")).strip().lower() in {"unknown", "unavailable"}
+            or rec.get("pending_checks") or rec.get("band_effective_status") == "UNKNOWN"):
+        return AccessStatus(
+            label=AccessLabel.UNKNOWN, asm_gsm_esm_stage="; ".join(stages),
+            tft_gross_delivery=tft, fno_ban_only=in_fno_ban, price_band=band_raw,
+            notes="Unresolved session permissions. See dated access evidence and pending checks.",
         )
 
     if stages or tft or "OUTSIDE_GSM_WEEKLY_SESSION" in reg1_blockers:
