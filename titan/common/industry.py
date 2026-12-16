@@ -138,6 +138,9 @@ def validate_cache(raw, proof, day, cutoff):
     from titan.common.industry_extract import checked_extract
     for batch in obj.get("extracts", []):
         checked_extract(batch, saved)
+    if "reference" in obj:
+        from titan.common.industry_reference import checked
+        checked(obj["reference"], saved)
     return obj
 
 
@@ -158,4 +161,7 @@ def resolve(obj, cutoff):
         result[isin] = {key: row[key] for key in (*FIELDS, "url", "observed")}
     from titan.common.industry_extract import merge_extracts
     merge_extracts(obj, result, conflicts, cutoff)
+    if "reference" in obj:
+        from titan.common.industry_reference import merge
+        merge(obj["reference"], result, conflicts, cutoff)
     return result, conflicts

@@ -61,6 +61,7 @@ class StagedSessionData:
     classifications: dict[str, dict] = field(default_factory=dict)
     classification_gaps: list[str] = field(default_factory=list)
     classification_conflicts: set[str] = field(default_factory=set)
+    classification_review: dict[str, str] = field(default_factory=dict)
     classification_blob: bytes | None = None
     classification_time: str | None = None
     access_gaps: dict = field(default_factory=dict)

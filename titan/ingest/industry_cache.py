@@ -38,6 +38,10 @@ def previous(folder, cutoff):
             return not prior or datetime.fromisoformat(item["observed"]) > datetime.fromisoformat(prior["observed"])
         if obj.get("nifty") and newer(obj["nifty"], result.get("nifty")):
             result["nifty"] = obj["nifty"]
+        if "reference" in obj:
+            old = result.get("reference")
+            if not old or datetime.fromisoformat(obj["reference"]["available"]) > datetime.fromisoformat(old["available"]):
+                result["reference"] = obj["reference"]
         for isin, row in obj["profiles"].items():
             if newer(row, result["profiles"].get(isin)):
                 result["profiles"][isin] = row

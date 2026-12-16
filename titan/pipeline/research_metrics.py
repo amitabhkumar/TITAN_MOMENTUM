@@ -81,12 +81,17 @@ def compare_peers(data, metrics, securities):
         amount = metrics[k]["values"].get("reported_turnover_inr")
         return log(amount) if number(amount) and amount > 0 else None
 
+    def issuer(k):
+        # Indian corporate ISINs share the issuer component across equity classes.
+        isin = securities[k].isin
+        return isin[:7] if isin and len(isin) == 12 and isin.startswith("INE") else isin
+
     for (_, _, basic), group in buckets.items():
         for key in group:
             row = metrics[key]
             peers = {}
             for other in sorted(group):
-                if key == other:
+                if issuer(key) == issuer(other):
                     continue
                 values = []
                 for n in (1, 3, 5, 20):
@@ -101,14 +106,23 @@ def compare_peers(data, metrics, securities):
                                        gap=None if excess is not None else "Comparable closes missing"))
                 if any(v["excess_pp"] is not None for v in values):
                     peers[other] = values
-            chosen = list(peers)
+            def aligned(k):
+                return sum(v["excess_pp"] is not None for v in peers[k][:3])
+
+            chosen = sorted(peers, key=lambda k: (-aligned(k), k))
             if len(chosen) > 3:
                 own = turnover(key)
                 if own is None:
                     continue
                 chosen = sorted((k for k in chosen if turnover(k) is not None),
-                                key=lambda k: (abs(turnover(k)-own), k))[:3]
+                                key=lambda k: (-aligned(k), abs(turnover(k)-own), k))
+            represented = set()
             for other in chosen:
+                if issuer(other) in represented:
+                    continue
+                represented.add(issuer(other))
+                if len(represented) > 3:
+                    break
                 peer = securities[other]
                 row["comparisons"].append(dict(kind="Peer", name=f"{basic} / {peer.ticker} {peer.series}",
                     peer_listing_id=other, evidence_ids=["market-history", "sector-map"],

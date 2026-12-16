@@ -84,8 +84,14 @@ def enrich(obj, candidates, page, clock, deadline, limit=8):
     prior = obj["profiles"]
     due = clock() - timedelta(days=30)
     from itertools import zip_longest
-    due_keys = sorted((k for k in candidates if k not in prior or
-                    datetime.fromisoformat(prior[k]["observed"]) < due),
+    cached = obj.get("reference", {}).get("rows", {})
+    def needs_profile(key):
+        row = cached.get(key, {})
+        if row.get("state") == "Reference" and datetime.fromisoformat(row["observed"]) >= due:
+            return False
+        return key not in prior or datetime.fromisoformat(prior[key]["observed"]) < due
+
+    due_keys = sorted((k for k in candidates if needs_profile(k)),
                    key=lambda k: (last.get(k, ""), k))
     # Give both exchanges a chance, including NSE-only issuers, on each refresh.
     queues = [[k for k in due_keys if candidates[k][0] == venue] for venue in ("BSE", "NSE")]
@@ -143,7 +149,7 @@ def acquire(folder, cutoff, *, clock=lambda: datetime.now(IST), get=requests.get
                         enrich(obj, candidates, browser.new_page(), clock, end, limit)
         except Exception as exc:
             errors.append(["profiles", type(exc).__name__])
-    if not (obj.get("profiles") or obj.get("nifty") or obj.get("extracts")):
+    if not (obj.get("profiles") or obj.get("nifty") or obj.get("extracts") or obj.get("reference")):
         return {"status": "Unavailable", "gaps": errors or [["master", "No verified source"]]}
     raw = encode(obj)
     path = folder/"reference_data"/MASTER

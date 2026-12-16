@@ -18,6 +18,17 @@ BENCHMARK = {
 }
 
 
+# Require an observed closing series. These names were absent from earlier daily files.
+ADDITIONAL_SECTORS = {
+    "Capital Goods": "Nifty Capital Goods",
+    "Construction": "Nifty Construction",
+    "Consumer Services": "Nifty Consumer Services",
+    "Power": "Nifty Power",
+    "Services": "Nifty Commercial & Transport Services",
+    "Telecommunication": "Nifty Telecommunications",
+}
+
+
 def load_master(data, cutoff):
     path = data.staging_dir / "reference_data" / MASTER
     if not path.is_file():
@@ -38,13 +49,19 @@ def load_master(data, cutoff):
             data.classification_gaps.append("Expired or conflicting company profiles excluded")
         for key, entry in profiles.items():
             previous = data.classifications.get(key)
-            if previous and previous["sector"] != entry["sector"]:
+            if previous and any(previous[k] != entry[k] for k in ("macro", "sector", "industry", "basic_industry")
+                                if previous.get(k) and entry.get(k)):
                 conflicts.append(key)
             else:
                 data.classifications[key] = entry
         for key in set(conflicts) | data.classification_conflicts:
             data.classifications.pop(key, None)
             data.classification_gaps.append(f"{key} conflicting classification")
+        data.classification_conflicts.update(conflicts)
+        if obj.get("reference"):
+            evidence = obj["reference"]["rows"]
+            data.classification_review = {i: r["state"] for i,r in evidence.items()
+                                          if r["state"] in {"Provisional", "Conflict"}}
         if obj["gaps"]:
             data.classification_gaps.append(f"{len(obj['gaps'])} source gaps in issuer master")
         data.loaded_sources.append(MASTER)
@@ -54,14 +71,19 @@ def load_master(data, cutoff):
                              if row.get("basic_industry") and row.get("industry")}
 
 
-def benchmark(info):
+def benchmark(info, closes=None):
     if info.get("industry") == "Banks":
         return "Nifty Bank"
-    return BENCHMARK.get(info.get("sector"))
+    sector = info.get("sector")
+    if sector in ADDITIONAL_SECTORS:
+        name = ADDITIONAL_SECTORS[sector]
+        return name if (closes or {}).get(name.upper()) else None
+    return BENCHMARK.get(sector)
 
 
 def context(info):
-    return {k: info[k] for k in ("macro", "industry", "basic_industry", "observed", "url", "source", "effective") if k in info}
+    return {k: info[k] for k in ("macro", "industry", "basic_industry", "observed", "url", "source", "effective",
+                                     "basic_code", "classification_state", "locator", "source_sha256") if k in info}
 
 
 def enrich_metrics(data, metrics, securities):
@@ -78,7 +100,7 @@ def enrich_metrics(data, metrics, securities):
         row["sector_status"] = "Partial" if info else "Missing"
         if info:
             row["evidence_ids"].append("sector-map")
-            indices[key] = benchmark(info)
+            indices[key] = benchmark(info, data.index_history.get(row.get("signal_session"), {}))
     comparisons(data, metrics.values(), indices)
     if data.industry_by_isin:
         compare_peers(data, metrics, securities)

@@ -68,7 +68,14 @@ def build(root, doc, audit, report, data, recall):
         info = data.classifications.get(sec["isin"]) if sec["identity_state"] == "Verified" else None
         if info:
             group.update(classification=context(info), classification_ref=ref("sector-map"),
-                         sector=info["sector"], sector_status="Partial", benchmark=benchmark(info))
+                         sector=info["sector"], sector_status="Partial", benchmark=benchmark(
+                             info, getattr(data, "index_history", {}).get(metric.get("signal_session"), {})))
+        isin = sec.get("isin")
+        review = getattr(data, "classification_review", {}).get(isin)
+        if isin in getattr(data, "classification_conflicts", set()) or review == "Conflict":
+            group["warnings"].append("Conflicting industry evidence. Sector and peers withheld.")
+        elif review == "Provisional" and not (info or {}).get("basic_industry"):
+            group["warnings"].append("Provisional industry. No peer selection from that source.")
         if metric:
             peers = [c for c in metric["comparisons"] if c["kind"] == "Peer"]
             if peers:

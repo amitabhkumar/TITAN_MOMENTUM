@@ -131,9 +131,11 @@ def comparisons(data, metrics, sector_indices=None):
             last = data.index_history.get(end, {}).get(name.upper())
             for n in (1, 3, 5, 20):
                 first = data.index_history.get(sessions[n], {}).get(name.upper())
-                pct = 100 * (last / first - 1) if first and last else None
+                valid = all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in (first, last))
+                pct = 100 * (last / first - 1) if valid else None
                 stock = record["values"].get(f"return_{n}_pct")
-                excess = stock - pct if stock is not None and pct is not None else None
+                excess = (stock - pct if pct is not None and type(stock) in (int, float)
+                          and math.isfinite(stock) else None)
                 values.append(dict(sessions=n, start_session=sessions[n], end_session=end,
                     comparator_pct=pct, excess_pp=excess, gap=None if excess is not None else "Comparable closes missing"))
             if any(v["excess_pp"] is not None for v in values):
