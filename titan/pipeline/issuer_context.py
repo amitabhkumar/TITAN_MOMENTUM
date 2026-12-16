@@ -67,6 +67,8 @@ def load_master(data, cutoff):
                                           if r["state"] in {"Provisional", "Conflict"}}
             data.industry_observations = observations(obj["reference"], data.classifications,
                                                       data.classification_conflicts, cutoff)
+            from titan.common.industry_reconciliation import review_records
+            _, data.industry_reviews = review_records(obj["reference"], cutoff)
         if obj["gaps"]:
             data.classification_gaps.append(f"{len(obj['gaps'])} source gaps in issuer master")
         data.loaded_sources.append(MASTER)

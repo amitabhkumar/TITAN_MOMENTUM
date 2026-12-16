@@ -78,6 +78,9 @@ def checked(reference, cutoff):
                     link.query.split("&")[0] == "page=" + code, "Invalid Industry Watch row")
     from titan.common.industry_support import check_support
     check_support(reference)
+    if "review" in reference:
+        from titan.common.industry_reconciliation import review_records
+        review_records(reference, cutoff)
     return rows
 
 
@@ -86,6 +89,15 @@ def merge(reference, result, conflicts, cutoff):
     from titan.common.industry_support import supported_levels
     rows = checked(reference, cutoff)
     blocked = set(conflicts)
+    if "review" in reference:
+        from titan.common.industry_reconciliation import review_records
+        matches, _ = review_records(reference, cutoff)
+        for isin, matched in matches.items():
+            prior = result.get(isin, {})
+            if any(k in prior and normalize(prior[k]) != normalize(matched[k]) for k in FIELDS):
+                blocked.add(isin)
+            elif "basic_industry" not in prior and isin not in blocked:
+                result[isin] = matched
     for isin, r in rows.items():
         state = r["state"]
         if state == "Conflict":

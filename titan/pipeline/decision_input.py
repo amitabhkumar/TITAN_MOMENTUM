@@ -76,6 +76,9 @@ def build(root, doc, audit, report, data, recall):
         review = getattr(data, "classification_review", {}).get(isin)
         if isin in getattr(data, "classification_conflicts", set()) or review == "Conflict":
             group["warnings"].append("Conflicting industry evidence. Sector and peers withheld.")
+            note = getattr(data, "industry_reviews", {}).get(isin)
+            if note and sec["identity_state"] == "Verified" and "sector-map" in proof:
+                group.update(industry_review=note, classification_ref=ref("sector-map"))
         elif review == "Provisional" and not (info or {}).get("basic_industry"):
             group["warnings"].append("Provisional industry. No peer selection from that source.")
             lead = getattr(data, "industry_observations", {}).get(isin)
