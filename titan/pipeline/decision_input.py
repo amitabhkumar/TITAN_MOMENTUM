@@ -70,12 +70,17 @@ def build(root, doc, audit, report, data, recall):
             group.update(classification=context(info), classification_ref=ref("sector-map"),
                          sector=info["sector"], sector_status="Partial", benchmark=benchmark(
                              info, getattr(data, "index_history", {}).get(metric.get("signal_session"), {})))
+            if info.get("profile_notice") == "SDD Non-Compliant":
+                group["warnings"].append("BSE profile displays SDD Non-Compliant. Check trading access separately.")
         isin = sec.get("isin")
         review = getattr(data, "classification_review", {}).get(isin)
         if isin in getattr(data, "classification_conflicts", set()) or review == "Conflict":
             group["warnings"].append("Conflicting industry evidence. Sector and peers withheld.")
         elif review == "Provisional" and not (info or {}).get("basic_industry"):
             group["warnings"].append("Provisional industry. No peer selection from that source.")
+            lead = getattr(data, "industry_observations", {}).get(isin)
+            if lead and sec["identity_state"] == "Verified" and "sector-map" in proof:
+                group.update(industry_observation=lead, classification_ref=ref("sector-map"))
         if metric:
             peers = [c for c in metric["comparisons"] if c["kind"] == "Peer"]
             if peers:

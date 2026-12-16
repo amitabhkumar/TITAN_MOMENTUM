@@ -32,6 +32,8 @@ def sector_name(value):
     label = " ".join(value.split())
     if label == "Oil Gas & Consumable Fuels":
         label = "Oil, Gas & Consumable Fuels"
+    if label == "Media Entertainment & Publication":
+        label = "Media, Entertainment & Publication"
     if label not in SECTORS:
         raise ValueError("Unrecognised sector")
     return label
@@ -77,10 +79,18 @@ def validate_url(venue, code, url):
     raise ValueError("Issuer or exchange does not match profile URL")
 
 
+def bse_profile_heading(code, isin):
+    """Only the observed compliance suffix can follow the exact code and ISIN."""
+    return re.compile(
+        r"^\s*\([^|()\n]+\|\s*" + re.escape(code) + r"\s*\|\s*" + re.escape(isin) +
+        r"(?:\s*\|\s*SDD Non-Compliant\s*\|\s*Details of Compliance Officer)?\s*\)\s*$"
+    )
+
+
 def profile(venue, code, isin, url, identity, cells, observed):
     validate_url(venue, code, url)
     verify_isin(isin)
-    if (venue == "BSE" and not re.search(r"\|\s*" + code + r"\s*\|\s*" + isin + r"\s*\)", identity)
+    if (venue == "BSE" and not bse_profile_heading(code, isin).fullmatch(identity)
             or venue == "NSE" and not identity.strip().endswith("(" + isin + ")")):
         raise ValueError("Displayed ISIN or scrip mismatch")
     if venue == "BSE" and not any(f"({code})" in c for row in cells for c in row):
@@ -159,6 +169,8 @@ def resolve(obj, cutoff):
             del result[isin]
             continue
         result[isin] = {key: row[key] for key in (*FIELDS, "url", "observed")}
+        if row.get("venue") == "BSE" and "| SDD Non-Compliant" in row.get("identity", ""):
+            result[isin]["profile_notice"] = "SDD Non-Compliant"
     from titan.common.industry_extract import merge_extracts
     merge_extracts(obj, result, conflicts, cutoff)
     if "reference" in obj:

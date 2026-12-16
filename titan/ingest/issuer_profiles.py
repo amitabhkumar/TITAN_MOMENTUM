@@ -9,7 +9,7 @@ import requests
 
 from titan.common.calendar_gate import IST
 from titan.ingest.industry_cache import previous
-from titan.common.industry import (MASTER, NIFTY, ERRORS, constituents, encode, profile,
+from titan.common.industry import (MASTER, NIFTY, ERRORS, bse_profile_heading, constituents, encode, profile,
                                    validate_cache, validate_url, verify_isin)
 
 
@@ -55,22 +55,22 @@ def read_page(page, venue, code, isin, url, clock, deadline):
         left = int((deadline-clock()).total_seconds()*1000)
         if left < 1:
             raise TimeoutError("Profile budget exhausted")
-        return min(10000, left)
+        return min(16000 if venue == "NSE" else 10000, left)
 
     response = page.goto(url, timeout=ms(), wait_until="domcontentloaded")
     if not response or response.status != 200:
         raise ValueError(f"HTTP {response.status if response else 'unavailable'}")
     validate_url(venue, code, page.url)
     if venue == "BSE":
-        identity = page.get_by_text(re.compile(r"\|\s*" + code + r"\s*\|\s*" + isin + r"\s*\)"))
-        button = "Click here to know about Basic Industry"
+        identity = page.get_by_text(bse_profile_heading(code, isin))
+        trigger = page.get_by_role("button", name="Click here to know about Basic Industry", exact=True)
         name = "Macro-Economic Indicator"
     else:
-        identity = page.get_by_role("heading", name=re.compile(r"\(" + isin + r"\)"))
-        button = "More information about Industry Classification"
+        identity = page.get_by_text(re.compile(r"\(" + isin + r"\)\s*$"))
+        trigger = page.locator('span[title="More information about Industry Classification"]:visible')
         name = "Macro-Economic Sector"
     heading = identity.inner_text(timeout=ms())
-    page.get_by_role("button", name=button, exact=True).click(timeout=ms())
+    trigger.click(timeout=ms())
     table = page.locator("table:visible").filter(has=page.get_by_text(re.compile(r"^" + name + r"\s*:?$")))
     table.wait_for(state="visible", timeout=ms())
     cells = table.locator("tr").evaluate_all(

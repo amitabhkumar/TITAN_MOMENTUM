@@ -76,11 +76,14 @@ def checked(reference, cutoff):
                     r["url"].split("?")[0].lower() == WATCH and
                     re.fullmatch(r"\d{6}", r["scrip"]) and
                     link.query.split("&")[0] == "page=" + code, "Invalid Industry Watch row")
+    from titan.common.industry_support import check_support
+    check_support(reference)
     return rows
 
 
 def merge(reference, result, conflicts, cutoff):
     """A fresh corroborated path may coexist with a provisional observation. Never infer from the latter."""
+    from titan.common.industry_support import supported_levels
     rows = checked(reference, cutoff)
     blocked = set(conflicts)
     for isin, r in rows.items():
@@ -97,10 +100,13 @@ def merge(reference, result, conflicts, cutoff):
         info = dict(zip(FIELDS, path[1::2], strict=True))
         info["sector"] = sector_name(info["sector"])
         prior = result.get(isin, {})
-        if any(k in prior and prior[k] != value for k, value in info.items()):
+        if any(k in prior and normalize(prior[k]) != normalize(value) for k, value in info.items()):
             blocked.add(isin)
             continue
         if state == "Provisional":
+            supported = supported_levels(reference, isin, cutoff)
+            if supported and "basic_industry" not in prior:
+                result[isin] = supported
             continue
         if "basic_industry" in prior and timestamp(prior["observed"]) > observed:
             continue

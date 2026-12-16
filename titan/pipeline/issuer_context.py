@@ -1,5 +1,8 @@
 """Join company classifications by ISIN and choose explicit return comparators separately."""
 import json
+from datetime import timedelta
+
+from titan.common.industry_reference import timestamp
 from titan.common.industry import ERRORS, MASTER, resolve, validate_cache
 
 # Broad Indian sector indices with matching scope. A thematic holding does not define a sector.
@@ -62,6 +65,8 @@ def load_master(data, cutoff):
             evidence = obj["reference"]["rows"]
             data.classification_review = {i: r["state"] for i,r in evidence.items()
                                           if r["state"] in {"Provisional", "Conflict"}}
+            data.industry_observations = observations(obj["reference"], data.classifications,
+                                                      data.classification_conflicts, cutoff)
         if obj["gaps"]:
             data.classification_gaps.append(f"{len(obj['gaps'])} source gaps in issuer master")
         data.loaded_sources.append(MASTER)
@@ -69,6 +74,23 @@ def load_master(data, cutoff):
         data.classification_gaps.append(f"Unverified issuer master ({type(exc).__name__})")
     data.industry_by_isin = {k: row["basic_industry"] for k, row in data.classifications.items()
                              if row.get("basic_industry") and row.get("industry")}
+
+
+def observations(reference, accepted, conflicts, cutoff):
+    """Only for an already verified seed. Separate observed labels from peer selection."""
+    result = {}
+    for isin, row in reference["rows"].items():
+        if (row["state"] != "Provisional" or isin in conflicts or
+                accepted.get(isin, {}).get("basic_industry")):
+            continue
+        if not cutoff - timedelta(days=90) <= timestamp(row["observed"]) <= cutoff:
+            continue
+        path = reference["taxonomy"][row["basic_code"]]
+        result[isin] = dict(state="Provisional", eligible_for_peer_selection=False,
+                            macro=path[1], sector=path[3], industry=path[5], basic_industry=path[7],
+                            basic_code=row["basic_code"], observed=row["observed"], url=row["url"],
+                            locator=row["locator"], source_sha256=row["source_sha256"])
+    return result
 
 
 def benchmark(info, closes=None):
@@ -83,7 +105,9 @@ def benchmark(info, closes=None):
 
 def context(info):
     return {k: info[k] for k in ("macro", "industry", "basic_industry", "observed", "url", "source", "effective",
-                                     "basic_code", "classification_state", "locator", "source_sha256") if k in info}
+                                     "basic_code", "classification_state", "locator", "source_sha256",
+                                     "corroboration_url", "corroboration_as_of", "corroboration_cells",
+                                     "corroboration_sha256", "profile_notice") if k in info}
 
 
 def enrich_metrics(data, metrics, securities):

@@ -101,7 +101,7 @@ def records(report, data, route_keys, pins, day, target, prepared, movers, direc
         source_url=None, source_date=day, read_level="Unavailable", locator="history_inventory",
         retrieved_at=None, available_at=None, archive_ref=pins["source_receipts"],
         gap="See per-session checksums and receipt times"))
-    if data.classifications:
+    if data.classifications or getattr(data, "industry_observations", {}):
         evidence.append(dict(evidence_id="sector-map", watermark_id=route_keys[7],
             source_name="Issuer classification by ISIN", source_record_id="issuer_industry_master" if data.classification_blob else "sector_map",
             source_url=None, source_date=data.session_date,
