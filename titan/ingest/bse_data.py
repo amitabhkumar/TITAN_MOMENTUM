@@ -1025,6 +1025,101 @@ def extract_reference_files(dest: Path, files: list[dict[str, Any]]) -> list[dic
     return result
 
 
+SCRIP_URL = ROOT + "/downloads/Help/file/scrip.zip"
+
+
+def regulatory_tables(body: bytes, target: str) -> list[tuple[str, list[str], list[dict[str, str]]]]:
+    """Check all four report editions before exporting any. Index and settlement dates differ."""
+    day = date.fromisoformat(target)
+    required = {
+        "BSE_EQ_SCRIP_": ("%d%m%Y", ["FinInstrmId", "ISIN"]),
+        "REG1_IND": ("%d%m%y", ["ScripCode", "ESM", "GSM", "Status"]),
+        "REG_IND": ("%d%m%y", ["ScripCode", "ESM", "GSM", "Status"]),
+        "BannedSecurities_": ("%d%m%Y", ["Date", "ISIN", "Scrip Code"]),
+    }
+    tables = []
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        members = {}
+        for entry in archive.infolist():
+            if entry.is_dir():
+                continue
+            path = Path(entry.filename)
+            key = path.name.casefold()
+            if (path.is_absolute() or ".." in path.parts or "\\" in entry.filename
+                    or key in members or not re.fullmatch(r"[A-Za-z0-9_.-]+", path.name)):
+                raise ValueError("Ambiguous or unsafe SCRIP member")
+            members[key] = entry
+        for stem, (fmt, columns) in required.items():
+            expected = stem + day.strftime(fmt) + ".csv"
+            found = [k for k in members if k.startswith(stem.casefold()) and k.endswith(".csv")]
+            if found != [expected.casefold()]:
+                raise ValueError(f"Expected only {expected}, found {found[:3]}")
+            raw = archive.read(members[found[0]])
+            text, _ = decode_reference(raw)
+            reader = csv.DictReader(io.StringIO(text, newline=""), strict=True)
+            fields = reader.fieldnames or []
+            names = [x.strip().casefold() for x in fields]
+            if (not set(columns) <= set(fields) or "" in names or len(set(names)) != len(fields)):
+                raise ValueError("Invalid regulatory header in " + expected)
+            # A source edition is not permission for the next trading session.
+            date_fields = [h for h in fields if re.sub("[^a-z]", "", h.casefold()) in
+                           {"date", "reportdate", "effectivedate", "effectivedt", "effectivefrom"}]
+            code = columns[0] if stem != "BannedSecurities_" else "Scrip Code"
+            seen = set()
+            rows = []
+            for row in reader:
+                if None in row or None in row.values():
+                    raise ValueError("Incorrect row width in " + expected)
+                identity = row[code].strip()
+                if (not re.fullmatch(r"[0-9]{6}", identity) or identity in seen
+                        or not all(row[h].strip() for h in columns)):
+                    raise ValueError("Missing field or invalid/duplicate scrip in " + expected)
+                seen.add(identity)
+                for field in date_fields:
+                    if parse_source_date(row[field]) != day:
+                        raise ValueError(f"Inconsistent {field} in {expected}")
+                rows.append(row)
+            if not rows and stem != "BannedSecurities_":
+                raise ValueError("Empty required regulatory table " + expected)
+            tables.append((found[0], columns, rows))
+    return tables
+
+
+def collect_regulatory(page: Any, dest: Path, snap: dict[str, Any], target: str, result: dict[str, Any]) -> None:
+    """One native browser transfer. Keep failed editions out of current exports and watermarks."""
+    urls = [u for u in file_candidates(snap, [], "regulatory_files") if u == SCRIP_URL]
+    result.update(status="PARTIAL", download_candidates=urls, downloads=[], download_errors=[],
+                  archive_members=[], exports=[], record_dates_match=False, trading_access="Unknown",
+                  coverage="Pending dated BSE SCRIP validation")
+    if not urls:
+        result["publication_gap"] = "No official SCRIP.ZIP link on the BSE members page"
+        return
+    try:
+        receipt = download_dated_report(page, dest, SCRIP_URL, "regulatory_files", target)
+        result["downloads"].append(receipt)
+        tables = regulatory_tables((dest / receipt["file"]).read_bytes(), target)
+        members = extract_reference_files(dest, [receipt])
+        lookup = {Path(m["member"]).name.casefold(): m for m in members}
+        exports = []
+        for filename, columns, rows in tables:
+            member = lookup[filename]
+            member["report_date"] = target
+            if not rows:
+                result.setdefault("empty_members", []).append(
+                    dict(member=member["member"], status="EMPTY_SCHEMA_VALID", rows=0))
+                continue
+            exports.append(export_rows(dest, Path(member["file"]).stem + "_records", rows, columns,
+                                       SCRIP_URL, "Raw dated BSE reference records"))
+        result.update(status="VALIDATED_DATED_RECORDS", record_dates_match=True, report_date=target,
+                      archive_members=members, exports=exports,
+                      coverage="Four dated SCRIP tables checked. Trading-session applicability unverified.")
+    except Exception as exc:
+        # Playwright's detailed request log can include cookies. Keep only the first line.
+        message = str(exc).partition("\n")[0][:300] or type(exc).__name__
+        result["download_errors"].append(dict(url=SCRIP_URL, error=message))
+        result["coverage"] = "SCRIP unavailable or quarantined. No dated regulatory exports accepted."
+
+
 def adapt(
     context: Any,
     page: Any,
@@ -1250,7 +1345,9 @@ def adapt(
             status="VALIDATED_SNAPSHOT",
             coverage="Both high and low arrays, all returned groups; may include non-ordinary instruments",
         )
-    elif key in ["asm", "gsm", "var_margin", "regulatory_files", "delivery"]:
+    elif key == "regulatory_files":
+        collect_regulatory(page, dest, snap, target, result)
+    elif key in ["asm", "gsm", "var_margin", "delivery"]:
         if key == "asm":
             files, errors = download_asm_lists(page, dest, target)
             urls = [item["source_url"] for item in files] + [item["url"] for item in errors]
@@ -1298,7 +1395,7 @@ def adapt(
                     )
                 )
             result.update(status="VALIDATED_DATED_RECORDS" if valid else "PARTIAL", record_dates_match=valid)
-        if key in ["regulatory_files", "var_margin", "delivery"]:
+        if key in ["var_margin", "delivery"]:
             result["archive_members"] = extract_reference_files(dest, files)
             if key == "delivery":
                 for member in result["archive_members"]:
@@ -1336,37 +1433,6 @@ def adapt(
                         )
                     )
                 result.update(status="VALIDATED_SNAPSHOT" if result["exports"] else "PARTIAL")
-            if key == "regulatory_files":
-                for member in result["archive_members"]:
-                    if re.search(r"(REG1?_IND|BSE_EQ_SCRIP|BannedSecurities)", member["member"]):
-                        text, _enc = decode_reference((dest / member["file"]).read_bytes())
-                        reader = csv.DictReader(io.StringIO(text))
-                        rows = list(reader)
-                        keys = (
-                            ["FinInstrmId", "ISIN"]
-                            if "BSE_EQ_SCRIP" in member["member"]
-                            else ["ScripCode", "ESM"]
-                            if "REG" in member["member"]
-                            else ["Date", "ISIN"]
-                        )
-                        if not rows:
-                            if not set(keys) <= set(reader.fieldnames or []):
-                                raise ValueError("Empty reference has invalid header")
-                            result.setdefault("empty_members", []).append(
-                                {"member": member["member"], "status": "EMPTY_SCHEMA_VALID", "rows": 0}
-                            )
-                            continue
-                        result["exports"].append(
-                            export_rows(
-                                dest,
-                                Path(member["file"]).stem + "_records",
-                                rows,
-                                keys,
-                                files[0]["source_url"],
-                                "Raw dated BSE reference records",
-                            )
-                        )
-                result["status"] = "VALIDATED_SNAPSHOT" if result["exports"] else "PARTIAL"
     elif key == "calendar":
         tables = page.locator("table").evaluate_all(
             """ts=>ts.map(t=>({caption:t.caption?.innerText||'',rows:[...t.rows].map(r=>[...r.cells].map(c=>c.innerText))}))"""
