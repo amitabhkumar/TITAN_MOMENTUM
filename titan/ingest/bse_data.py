@@ -784,6 +784,44 @@ def file_candidates(snapshot: dict[str, Any], objects: list[Any], key: str) -> l
     return list({u.lower(): u for u in reversed(urls)}.values())
 
 
+def dated_bse_links(
+    key: str, target: str, snap: dict[str, Any], relevant: list[dict[str, Any]],
+    dest: Path, result: dict[str, Any],
+) -> list[str]:
+    """Select one published report. Never fetch a constructed or stale link."""
+    d = date.fromisoformat(target)
+    if key == "delivery":
+        report_path = f"/BSEDATA/gross/{d:%Y}/SCBSEALL{d:%d%m}.zip"
+        endpoints = {"/bseindiaapi/api/grossposns/w", "/bseindiaapi/api/grossshortpos/w"}
+    elif key == "gsm":
+        report_path = f"/downloads1/List_of_GSM_Securities_{d:%d%m%Y}.CSV"
+        endpoints = {"/bseindiaapi/api/mkt_eqt_eq_report_graded_serveil_gsm_ng/w"}
+    else:
+        raise ValueError("Unsupported dated BSE report")
+
+    objects = []
+    excluded: list[str] = []
+    result["excluded_capture_files"] = excluded
+    for rec in relevant:
+        u = urlparse(rec["url"])
+        name = rec.get("file", "")
+        if (u.hostname != "api.bseindia.com" or u.scheme != "https"
+                or u.path.rstrip("/").lower() not in endpoints):
+            if rec.get("capture_error"):
+                excluded.append(name)
+            continue
+        # Never treat a malformed report response as an ancillary script.
+        if rec.get("capture_error") or rec.get("http_status") != 200 or not name.endswith(".json"):
+            raise ValueError(f"Invalid {key} report capture: {name}")
+        objects.append(safe_json_bytes((dest / name).read_bytes()))
+
+    for link in file_candidates(snap, objects, key):
+        if link == ROOT + report_path:
+            return [link]
+    result["publication_gap"] = f"No matching published {key} link for {target}"
+    return []
+
+
 def inspect_download(body: bytes, name: str) -> dict[str, Any]:
     if body.lstrip().lower().startswith((b"<!doctype html", b"<html")):
         raise ValueError("HTML returned instead of file")
@@ -807,6 +845,52 @@ def inspect_download(body: bytes, name: str) -> dict[str, Any]:
     raise ValueError("Unsupported or invalid file format")
 
 
+def download_dated_report(page: Any, dest: Path, url: str, key: str, target: str) -> dict[str, Any]:
+    """Use the browser's download handler once for a previously selected BSE link."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    if not official(page.url) or not url.startswith(ROOT + "/"):
+        raise ValueError("Unexpected BSE report origin")
+    with page.expect_download(timeout=40000) as event:
+        try:
+            response = page.goto(url, referer=page.url, wait_until="commit", timeout=30000)
+        except PlaywrightError as exc:
+            # Chromium aborts document navigation when a download begins.
+            if "Download is starting" not in str(exc) and "ERR_ABORTED" not in str(exc):
+                raise
+        else:
+            if response is not None:
+                raise ValueError(f"Expected a browser download, received HTTP {response.status}")
+    download = event.value
+    if download.url != url or download.failure():
+        raise ValueError("BSE download failed or returned an unexpected source")
+    path = download.path()
+    if path is None or not 0 < path.stat().st_size <= MAX_BYTES:
+        raise ValueError("Empty, missing or oversized BSE report")
+    name = "00_" + Path(urlparse(url).path).name
+    body = path.read_bytes()
+    check = inspect_download(body, name)
+    if key == "delivery":
+        expected = f"SCBSEALL{date.fromisoformat(target):%d%m}.TXT"
+        if [Path(m["name"]).name.upper() for m in check["members"]] != [expected]:
+            raise ValueError("Unexpected delivery ZIP content")
+    elif key == "gsm":
+        rows = list(csv.DictReader(io.StringIO(body.decode("utf-8-sig"))))
+        require_rows(rows, ["Scrip Code", "ISIN", "GSM Stage"])
+        codes = {r["Scrip Code"].strip() for r in rows}
+        if len(codes) != len(rows) or not all(
+            re.fullmatch(r"[0-9]{6}", r["Scrip Code"].strip())
+            and re.fullmatch(r"IN[A-Z0-9]{9}[0-9]", r["ISIN"].strip())
+            and r["GSM Stage"].strip()
+            for r in rows
+        ):
+            raise ValueError("Invalid GSM identity, stage or duplicate scrip code")
+    meta = write_blob(dest, name, body)
+    if fingerprint((dest / name).read_bytes()) != fingerprint(body):
+        raise ValueError("BSE report readback mismatch")
+    return dict(source_url=url, retrieved_at=now(), method="browser_download", validation=check, **meta)
+
+
 def download_asm_lists(page: Any, dest: Path, target: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     files, errors = [], []
     for term in ("Short", "Long"):
@@ -818,7 +902,9 @@ def download_asm_lists(page: Any, dest: Path, target: str) -> tuple[list[dict[st
                 page.get_by_role("button", name=f"{term} Term ASM Framework", exact=True).click()
             link.wait_for(state="visible")
             if urljoin(page.url, link.get_attribute("href") or "") != url:
-                raise ValueError("Published ASM link does not match the requested list and session")
+                errors.append({"url": url, "error": "Published ASM link does not match the requested list and session"})
+                # A stale short-term list must not suppress a separate, dated long-term list.
+                continue
             with page.expect_download(timeout=30000) as event:
                 link.click()
             download = event.value
@@ -1168,6 +1254,14 @@ def adapt(
         if key == "asm":
             files, errors = download_asm_lists(page, dest, target)
             urls = [item["source_url"] for item in files] + [item["url"] for item in errors]
+        elif key in ("delivery", "gsm"):
+            urls = dated_bse_links(key, target, snap, relevant, dest, result)
+            files, errors = [], []
+            if urls:
+                try:
+                    files.append(download_dated_report(page, dest, urls[0], key, target))
+                except Exception as exc:
+                    errors.append({"url": urls[0], "error": str(exc).partition("\n")[0] or type(exc).__name__})
         else:
             objects = [
                 safe_json_bytes((dest / r["file"]).read_bytes())
@@ -1175,10 +1269,6 @@ def adapt(
                 if r.get("file", "").endswith(".json")
             ]
             urls = file_candidates(snap, objects, key)
-            if key == "delivery":
-                urls = [u for u in urls if urlparse(u).hostname == "www.bseindia.com"]
-            if key == "gsm":
-                urls = [u for u in urls if "/downloads1/" in u.lower() and "list_of_" in u.lower() and u.lower().endswith(".csv")]
             files, errors = download_files(context, dest, urls)
         result["download_candidates"] = urls
         result.update(downloads=files, download_errors=errors)
