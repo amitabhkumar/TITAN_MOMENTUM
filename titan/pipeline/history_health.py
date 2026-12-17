@@ -9,6 +9,7 @@ from zipfile import BadZipFile
 from titan.common.calendar_gate import IST
 from titan.ingest.nse_market_data import parse_indices_close_csv, validate
 from titan.ingest.prior_close import checked_price_file
+from titan.ingest import sector_closes
 from titan.storage.eod_history import bundle_paths, session_window, verified_eod_members
 from titan.storage.eod_support import delivery_rows, staged_supplement
 
@@ -112,6 +113,7 @@ def inventory(data, signal, cutoff):
         sessions=list(rows), confirmed_calendar_sessions=len(days), gaps=gaps,
         counts={key: len(days)-len(value) for key, value in gaps.items()},
         core_files_verified=len(days) == 60 and not any(gaps.values()), receipts=rows)
+    sector_closes.include(data, root.parent / "issuer_reference" / sector_closes.FILE, cutoff)
 
 
 def comparisons(data, metrics, sector_indices=None):

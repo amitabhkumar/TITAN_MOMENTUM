@@ -1,5 +1,6 @@
 """Bounded, incremental official profile reads. Never run from formal or replay jobs."""
 import csv
+from collections import Counter
 from datetime import datetime, timedelta
 from hashlib import sha256
 import re
@@ -13,7 +14,7 @@ from titan.common.industry import (MASTER, NIFTY, ERRORS, bse_profile_heading, c
                                    validate_cache, validate_url, verify_isin)
 
 
-def universe(folder):
+def universe(folder, gaps=None):
     """URLs only locate evidence. The rendered profile must independently confirm the ISIN."""
     bse, nse = {}, {}
     bad = set()
@@ -24,7 +25,7 @@ def universe(folder):
         if not path.is_file():
             continue
         with path.open(encoding="utf-8-sig", newline="") as src:
-            for raw in csv.DictReader(src):
+            for line, raw in enumerate(csv.DictReader(src), 2):
                 try:
                     r = {k.strip(): v.strip() for k, v in raw.items()}
                     if venue == "BSE":
@@ -42,8 +43,12 @@ def universe(folder):
                     if isin in result and result[isin][1] != code:
                         bad.add(isin)
                     result[isin] = (venue, code, url)
-                except ERRORS:
-                    continue
+                except ERRORS as exc:
+                    if gaps is not None:
+                        gaps.append([f"{venue} master line {line}", str(exc)[:90] if isinstance(exc, ValueError)
+                                     else type(exc).__name__])
+    if gaps is not None:
+        gaps.extend([key, "Ambiguous listing codes"] for key in sorted(bad))
     return {k: v for k, v in (nse | bse).items() if k not in bad}
 
 
@@ -96,24 +101,36 @@ def enrich(obj, candidates, page, clock, deadline, limit=8):
     # Give both exchanges a chance, including NSE-only issuers, on each refresh.
     queues = [[k for k in due_keys if candidates[k][0] == venue] for venue in ("BSE", "NSE")]
     queue = (k for pair in zip_longest(*queues) for k in pair if k)
-    stopped = set()
+    stopped = {}
+    audit = obj["profile_run"] = dict(due=len(due_keys), cached=len(candidates)-len(due_keys),
+                                      attempts={}, deferred={}, deadline=deadline.isoformat())
+    deferred = audit["deferred"]
     for i in queue:
-        if limit <= 0 or clock() >= deadline:
-            break
         venue, code, url = candidates[i]
-        if venue in stopped:
+        if venue in stopped or limit <= 0 or clock() >= deadline:
+            reason = stopped.get(venue) or ("Limit" if limit <= 0 else "Deadline")
+            deferred.setdefault(venue+" "+reason, []).append(i)
             continue
         limit -= 1
+        record = audit["attempts"][i] = dict(venue=venue, code=code, url=url, started=clock().isoformat())
         try:
             row = read_page(page, venue, code, i, url, clock, deadline)
-            if clock() <= deadline:
-                prior[i] = row
+            if clock() > deadline:
+                raise ValueError("Late profile withheld")
+            prior[i] = row
+            record.update(status="Retrieved", sha256=sha256(encode(row)).hexdigest())
         except Exception as exc:
-            msg = str(exc)
-            if msg.startswith(("HTTP 403", "HTTP 401", "HTTP 429")):
-                stopped.add(venue)
-            obj["gaps"].append([i, msg[:90] if isinstance(exc, ValueError) else type(exc).__name__])
-        last[i] = clock().isoformat()
+            msg = str(exc)[:90] if isinstance(exc, ValueError) else type(exc).__name__
+            if msg in {"HTTP 403", "HTTP 401", "HTTP 429"}:
+                stopped[venue] = msg
+            record.update(status="Failed", reason=msg)
+            obj["gaps"].append([i, msg])
+        record["completed"] = last[i] = clock().isoformat()
+    audit["counts"] = dict(Counter(t["status"] for t in audit["attempts"].values()))
+    audit["counts"]["Deferred"] = sum(map(len, deferred.values()))
+    if sum(audit["counts"].values()) != len(due_keys):
+        raise ValueError("Unreconciled profile attempts")
+    return audit
 
 
 def acquire(folder, cutoff, *, clock=lambda: datetime.now(IST), get=requests.get, limit=8):
@@ -136,28 +153,35 @@ def acquire(folder, cutoff, *, clock=lambda: datetime.now(IST), get=requests.get
                 if clock() <= cutoff:
                     obj["nifty"] = dict(url=NIFTY, observed=clock().isoformat(),
                                         sha256=sha256(raw).hexdigest(), sectors=sectors)
+                else:
+                    errors.append(["nifty", "Late constituent file withheld"])
         except Exception as exc:
             errors.append(["nifty", str(exc)[:90] if isinstance(exc, ValueError) else type(exc).__name__])
     end = min(cutoff-timedelta(seconds=20), clock()+timedelta(seconds=60))
     if folder.parent.name == "ingest-eod" and limit and clock() < end:
         try:
             from playwright.sync_api import sync_playwright
-            candidates = universe(folder)
+            candidates = universe(folder, errors)
             if candidates:
                 with sync_playwright() as pw:
                     with pw.chromium.launch(headless=True, timeout=10000) as browser:
                         enrich(obj, candidates, browser.new_page(), clock, end, limit)
         except Exception as exc:
             errors.append(["profiles", type(exc).__name__])
+    run = obj.get("profile_run")
+    if run:
+        stats = {k: run[k] for k in ("due", "counts", "cached", "deadline")}
+    else:
+        stats = {"status": "Not attempted", "reason": "Outside EOD, disabled, no budget or no usable listings"}
     if not (obj.get("profiles") or obj.get("nifty") or obj.get("extracts") or obj.get("reference")):
-        return {"status": "Unavailable", "gaps": errors or [["master", "No verified source"]]}
+        return {"status": "Unavailable", "gaps": errors or [["master", "No verified source"]], "profile_run": run or stats}
     raw = encode(obj)
     path = folder/"reference_data"/MASTER
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
     temp.write_bytes(raw)
     proof = dict(status="Partial", file=MASTER, sha256=sha256(raw).hexdigest(),
-                 completed=clock().isoformat(), profiles=len(obj["profiles"]), gaps=errors)
+                 completed=clock().isoformat(), profiles=len(obj["profiles"]), gaps=errors, profile_run=stats)
     validate_cache(temp.read_bytes(), proof, folder.name, cutoff)
     temp.replace(path)
     return proof

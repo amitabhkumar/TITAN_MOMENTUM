@@ -103,6 +103,7 @@ def test_exchange_dispute_is_never_an_automatic_assignment():
     active, notes = review_records(ref,NOW)
     assert active == {} and notes[isin]["automatic_peer_eligible"] is False
     assert set(notes[isin]["exchange_basic_codes"]) == {"NSE", "BSE"}
+    assert notes[isin]["shared_for_review"] == dict(macro="Utilities", sector="Power", industry="Power")
     assert review_records(ref,NOW+timedelta(days=91)) == ({},{})
     profiles["BSE"]["record"]["isin"] = KEY
     profiles["BSE"]["sha256"] = digest(profiles["BSE"]["record"])

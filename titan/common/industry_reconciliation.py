@@ -91,7 +91,14 @@ def review_records(ref, cutoff):
                                  r"www\.srf\.com|www\.wpil\.co\.in|www\.kamaholdings\.com)/[^\s]+", url),
                     "Invalid company evidence URL")
         if min(timestamp(v["record"]["observed"]) for v in both.values()) >= cutoff - timedelta(days=90):
-            notes[isin] = dict(business=item["business"], basis=item["basis"], limitation=item["limitation"],
+            nse, bse = (ref["taxonomy"][paths[v]] for v in ("NSE", "BSE"))
+            shared = {}
+            for level, field in enumerate(FIELDS):
+                pos = level * 2
+                if nse[pos:pos+2] != bse[pos:pos+2]:
+                    break
+                shared[field] = nse[pos+1]
+            notes[isin] = dict(shared_for_review=shared, business=item["business"], basis=item["basis"], limitation=item["limitation"],
                                exchange_basic_codes=paths, evidence=item["evidence"], observed=item["observed"],
                                automatic_peer_eligible=False, review_sha256=digest(item))
     return answers, notes
