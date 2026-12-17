@@ -453,6 +453,14 @@ class GoogleDriveStateSync:
                     continue
                 files_to_pull.append((subdir, matches[-1]))
 
+            # Keep the optional CA feed with the matching dated listing master.
+            if not indices_only and "reference_data" in subfolders:
+                ca_name = date.fromisoformat(session_name).strftime("ca_feed_%d%m%Y.csv")
+                refs = files_cache.get(subfolders["reference_data"], [])
+                feeds = [f for f in refs if f.get("name") == ca_name]
+                if len(feeds) == 1:
+                    files_to_pull.append(("reference_data", feeds[0]))
+
             if not indices_only and "bse_data" in subfolders:
                 master_dir = self._find_child_folder_id(subfolders["bse_data"], "security_master")
                 if master_dir is not None:
