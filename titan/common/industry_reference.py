@@ -84,6 +84,33 @@ def checked(reference, cutoff):
     return rows
 
 
+def _align_peer_labels(taxonomy, result, blocked):
+    """Use the pinned spelling only for a unique, already accepted four-level path."""
+    def key(labels):
+        return tuple(" ".join(label.replace(",", " ").split()).casefold() for label in labels)
+
+    paths = {}
+    for code, path in taxonomy.items():
+        labels = list(path[1::2])
+        labels[1] = sector_name(labels[1])
+        index = key(labels)
+        require(index not in paths, "Ambiguous industry path in pinned taxonomy")
+        paths[index] = (code, labels)
+
+    for isin, info in result.items():
+        if isin in blocked or not all(info.get(f) for f in FIELDS):
+            continue
+        match = paths.get(key(info[f] for f in FIELDS))
+        if match is None:
+            continue
+        code, labels = match
+        if info.get("basic_code", code) != code:
+            blocked.add(isin)
+            continue
+        # Never rewrite a receipt or the exchange's original profile cells.
+        result[isin] = {**info, **dict(zip(FIELDS, labels, strict=True)), "basic_code": code}
+
+
 def merge(reference, result, conflicts, cutoff):
     """A fresh corroborated path may coexist with a provisional observation. Never infer from the latter."""
     from titan.common.industry_support import supported_levels
@@ -125,6 +152,7 @@ def merge(reference, result, conflicts, cutoff):
         result[isin] = dict(info, basic_code=r["basic_code"], observed=r["observed"], url=r["url"],
                             source="NSE Stock Screener", locator=r["locator"],
                             source_sha256=r["source_sha256"], classification_state="Reference")
+    _align_peer_labels(reference["taxonomy"], result, blocked)
     for isin in blocked:
         result.pop(isin, None)
     conflicts[:] = sorted(blocked)

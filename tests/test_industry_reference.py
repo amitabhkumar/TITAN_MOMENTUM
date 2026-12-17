@@ -159,3 +159,46 @@ def test_share_classes_not_independent_peers():
     compare_peers(data, rows, sec)
     assert all(len(r["comparisons"]) == 1 and r["comparisons"][0]["peer_listing_id"][:7] != i[:7]
                for i,r in rows.items())
+
+
+def test_comma_variant_resolves_to_same_peer_without_modifying_source(evidence):
+    path = evidence["taxonomy"][CODE]
+    path[5], path[7] = "Tools, Equipment", "Parts, Accessories"
+    original = dict(macro="Industrials", sector="Capital Goods", industry="Tools Equipment",
+                    basic_industry="Parts Accessories", observed=NOW.isoformat())
+    records = {B:original, A:dict(original, industry=path[5], basic_industry=path[7])}
+    ref._align_peer_labels(evidence["taxonomy"], records, set())
+    assert records[A] == records[B]
+    assert records[B]["basic_code"] == CODE
+    assert original["basic_industry"] == "Parts Accessories" and "basic_code" not in original
+    data = NS(classifications=records, industry_by_isin={i:r["basic_industry"] for i,r in records.items()},
+              history_health=dict(sessions=list(range(21))))
+    sec = {i:NS(isin=i, identity_state="Verified", ticker=i, series="EQ") for i in records}
+    rows = {i:dict(sector="Capital Goods", adjustment_status="Verified", comparisons=[],
+                   values=dict(return_1_pct=v)) for i,v in [(A,5), (B,3)]}
+    compare_peers(data, rows, sec)
+    assert rows[A]["comparisons"][0]["returns"][0]["excess_pp"] == 2
+
+
+def test_peer_spelling_does_not_promote_partial_or_cross_industries(evidence):
+    partial = dict(macro="Industrials", sector="Capital Goods", industry="Equipment")
+    other = dict(partial, industry="Unrelated", basic_industry="Parts")
+    records = {A:partial, B:other}
+    ref._align_peer_labels(evidence["taxonomy"], records, set())
+    assert records == {A:partial, B:other}
+    assert "basic_industry" not in records[A] and "basic_code" not in records[B]
+
+
+def test_peer_spelling_keeps_conflicting_codes_blocked(evidence):
+    records = {B:dict(macro="Industrials", sector="Capital Goods", industry="Equipment",
+                      basic_industry="Parts", basic_code="IN070205002")}
+    blocked = []
+    ref.merge(evidence, records, blocked, NOW)
+    assert B in blocked and B not in records
+
+
+def test_ambiguous_peer_taxonomy_fails_closed(evidence):
+    tax = evidence["taxonomy"]
+    tax["IN070205002"] = tax[CODE][:-2]+["IN070205002","Parts,"]
+    with pytest.raises(ValueError, match="Ambiguous industry path"):
+        ref._align_peer_labels(tax, {}, set())
