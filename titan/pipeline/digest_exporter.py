@@ -773,6 +773,8 @@ def export_sop_v3_processed_artifacts(
         restored = _matching_eod_restore(staging_dir, report)
         if restored is not None:
             digest_payload["eod_history_restore"] = restored
+    if getattr(staged_data, "route8_summary", None):
+        digest_payload["route8"] = staged_data.route8_summary
     digest_path = processed_dir / DIGEST_FILENAME
     _atomic_write_json(digest_path, digest_payload)
 

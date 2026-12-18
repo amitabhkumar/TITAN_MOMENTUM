@@ -566,9 +566,18 @@ class GoogleDriveStateSync:
         processed_dir.mkdir(parents=True, exist_ok=True)
         processed_pulled = 0
         processed_folder_id = self.client.ensure_folder("processed")
-        for item in self.client.list_files(processed_folder_id):
+        processed_items = list(self.client.list_files(processed_folder_id))
+        for item in processed_items:
             name = str(item.get("name", ""))
-            if name.endswith(".json"):
+            if name.startswith("sop_v3_route8_"):
+                if sum(it["name"] == name for it in processed_items) != 1:
+                    continue
+                try:
+                    if datetime.fromisoformat(item["modifiedTime"]) > clock:
+                        continue
+                except (KeyError, ValueError, TypeError):
+                    continue
+            if name.endswith(".json") and Path(name).name == name:
                 raw = self.client.download_bytes(str(item["id"]))
                 (processed_dir / name).write_bytes(raw)
                 processed_pulled += 1
@@ -741,7 +750,9 @@ class GoogleDriveStateSync:
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
             for p in sorted(processed_dir.glob("*.json")):
-                if p.name.startswith(".") or p.name.endswith(".tmp") or p.name == "sop_v3_bse_filing_reviews.json":
+                if p.name.startswith(".") or p.name.endswith(".tmp") or p.name in {
+                    "sop_v3_bse_filing_reviews.json", "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json"
+                }:
                     continue
                 self.client.upsert_bytes(
                     processed_folder_id,

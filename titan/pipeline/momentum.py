@@ -75,7 +75,9 @@ def scan_momentum(
     observed_at = observed_at or datetime.now(timezone.utc)
     if observed_at.utcoffset() is None or cutoff.utcoffset() is None:
         raise ValueError("Momentum observation and cutoff require timezone-aware datetimes")
+    from titan.pipeline.route8_state import collect_returns, prepare
     history = read_momentum_history(staged, cutoff=cutoff)
+    route8_dates = prepare(staged, history.signal_session, cutoff)
     verified = dict.fromkeys(_METRICS, 0)
     provisional = dict.fromkeys(_METRICS, 0)
     listings = []
@@ -88,6 +90,7 @@ def scan_momentum(
             skipped += 1
             continue
         listings.append(row)
+        collect_returns(staged, listing, row, route8_dates)
         counts = verified if row.adjustment_verified else provisional
         for name, field in _METRICS.items():
             if getattr(row, field) is not None:
