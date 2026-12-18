@@ -97,6 +97,23 @@ def index_closes(data, sessions, cutoff, feed, gaps):
                 values.update(data.index_history.get(day, {}))
                 proofs.append(proof)
         else:
+            support = processed(data).parent / "eod_history" / "support"
+            if (support / day).is_dir():
+                try:
+                    import json
+                    at = (support / "available_at").read_text()
+                    name = dt.strftime("ind_close_all_%d%m%Y.csv")
+                    ref = json.loads((support / "sources.json").read_bytes())[day+"/"+name]
+                    body = (support / day / name).read_bytes()
+                    if (not close <= stamp(at) <= cutoff or digest(body) != ref["sha256"] or
+                            ref["url"] != "https://nsearchives.nseindia.com/content/indices/"+name):
+                        raise ValueError("Unverified archive")
+                    from titan.ingest.nse_market_data import validate
+                    validate(body, "indices", dt)
+                    values = {k: r.close_value for k, r in parse_indices_close_csv(body).items()}
+                    proofs.append(dict(sha256=ref["sha256"], available_at=at))
+                except EXCEPTIONS:
+                    gaps.append(f"Unverified index archive on {day}")
             folders = [data.staging_dir.parent.parent/"ingest-eod"/day,
                        processed(data).parent/"eod_history"/"NSE"/day]
             if not offset:
@@ -291,8 +308,8 @@ def current_paths(data, day, feed, cutoff, gaps):
         try:
             if (getattr(data, "classification_blob", None) and
                     [v[k] for k in ("macro", "sector", "industry", "basic_industry")] == path[1::2]
-                    and stamp(v["observed"]) <= stamp(data.classification_time) <= cutoff
-                    and v.get("classification_state") not in ("Conflict", "Provisional", "Historical only")):
+                    and stamp(day+"T00:00:00+05:30") <= stamp(v["observed"]) <= stamp(data.classification_time) <= cutoff
+                    and v.get("classification_state") in ("Verified", "Accepted")):
                 current[i] = dict(master_sha256=blob_sha, observed=v["observed"])
         except EXCEPTIONS:
             continue
@@ -336,6 +353,7 @@ def run(data, triage, scheduled, cutoff):
         except EXCEPTIONS:
             gaps.append("Prior output failed integrity check. Independent current inputs used.")
     feed = inputs(folder, day, cutoff, gaps)
+    prior = set(data.route8_ref)
     current = current_paths(data, day, feed, cutoff, gaps)
     prices, evidence = index_closes(data, sessions, cutoff, feed, gaps)
     idx = index_windows(prices, sessions)
@@ -365,6 +383,13 @@ def run(data, triage, scheduled, cutoff):
     if short:
         gaps.append(f"{len(short)} incomplete 20-session comparisons")
     participants = {s.isin for s in scan.listings}
+    conflicts = (prior - data.route8_ref.keys()) | {
+        e.split()[0] for e in data.route8_errors if e.endswith(" conflicting industry evidence")}
+    path_review = {
+        "changed_or_conflicting": sorted(participants & conflicts),
+        "outside_reference": sorted(participants - data.route8_ref.keys() - conflicts),
+        "awaiting_confirmation": sorted((participants & data.route8_ref.keys()) - current.keys()),
+    }
     unconfirmed = participants - current.keys()
     if unconfirmed:
         gaps.append(f"{len(unconfirmed)} listings without current classification confirmation. Historical screens only.")
@@ -404,7 +429,8 @@ def run(data, triage, scheduled, cutoff):
                    market=broad, breadth=breadth, sector_changes_1d=changes, reference=REFERENCE_SHA,
                    reference_day=data.route8_ref_day, reference_scope=data.route8_scope,
                    reference_available=data.route8_ref_time)
-    payload = dict(summary, classification_receipts=current, engine=version, indices=idx, evidence=evidence, rows=rows, cues=cues,
+    summary["classification_review_counts"] = {k: len(v) for k, v in path_review.items()}
+    payload = dict(summary, classification_review=path_review, classification_receipts=current, engine=version, indices=idx, evidence=evidence, rows=rows, cues=cues,
                    reviews=reviews, required_isins=sorted(required), missing_isins=missing, pending_isins=pending, short_20=short,
                    sessions=sessions[:21], use="Price screens only unless separately reviewed. No trading permission.")
     sha = write(path, payload)

@@ -750,6 +750,8 @@ class GoogleDriveStateSync:
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
             for p in sorted(processed_dir.glob("*.json")):
+                if p.name.startswith("sop_v3_route8_delivery_"):
+                    continue
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name in {
                     "sop_v3_bse_filing_reviews.json", "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json"
                 }:
