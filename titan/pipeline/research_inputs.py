@@ -64,16 +64,23 @@ def disclosures(staged, detected, cutoff, reviews):
 
 
 def deals(staged, detected):
+    yield from venue_deals(staged, detected, "NSE", staged.nse_deals)
+    yield from venue_deals(staged, detected, "BSE", getattr(staged, "bse_deals", []))
+
+
+def venue_deals(staged, detected, venue, rows):
     # The validated parser keeps the decimal as published, including fractional paise.
     records = [NseDeal(d.deal_date, d.deal_type, d.symbol, d.client_name, d.side,
                        d.quantity, d.trade_price, security_name=d.security_name, remarks=d.remarks)
-               for d in staged.nse_deals]
-    for d, key in zip(staged.nse_deals, nse_deals(records), strict=True):
-        proof = staged.deal_receipts.get(d.deal_type, {})
+               for d in rows]
+    for d, key in zip(rows, nse_deals(records, venue=venue), strict=True):
+        proof = staged.deal_receipts.get(("BSE_" if venue == "BSE" else "") + d.deal_type, {})
         # Historical retrieval_time_utc was the attempt start. Never upgrade it to a completed retrieval.
         retrieved = instant(proof.get("retrieval_time_utc")) if proof.get("attempt_started_utc") else None
         validated = instant(proof.get("validated_at"))
-        sec = deal_security(staged, d.symbol, d.security_name)
+        sec = (deal_security(staged, d.symbol, d.security_name) if venue == "NSE" else
+               staged.bse_announcement_listings.get(d.symbol) or unresolved(
+                   "BSE", d.symbol, d.security_name, "BSE trade without verified dated listing"))
         with localcontext() as ctx:
             ctx.prec = len(d.trade_price.as_tuple().digits) + len(str(d.quantity)) + 1
             amount = format(d.trade_price * d.quantity, "f")
@@ -86,7 +93,7 @@ def deals(staged, detected):
             question += " Which dated series and ISIN match the trade?"
         yield Observation(PendingItem(
             pending_id=f"pending.{key.event_id}", event_id=key.event_id, lineage_id=key.lineage_id,
-            security=sec, source="NSE_BULK_BLOCK_DEALS", source_record_id=key.source_identity,
+            security=sec, source=venue+"_BULK_BLOCK_DEALS", source_record_id=key.source_identity,
             public_time=f"Trade date {d.deal_date}. Publication time unverified.",
             event_summary=f"{kind} {d.symbol} {d.client_name} {d.side} {d.quantity:,} shares @ {d.trade_price}",
             provenance=Provenance(source_identity=key.source_identity, version_id=key.version_id,

@@ -15,6 +15,7 @@ from titan.ingest.prior_close import checked_price_file
 from titan.pipeline.route8_state import (
     CONTEXT, EXCEPTIONS, FEED, REFERENCE_SHA, WINDOWS, digest, encode, processed, read, stamp, write,
 )
+from titan.pipeline.peer_selection import characteristics, choose, issuer
 from titan.schemas.sop_v3_models import RouteStatus
 from titan.storage.eod_history import session_window
 
@@ -75,7 +76,7 @@ def inputs(folder, day, cutoff, errors):
         d = read(folder / FEED)
         if d["day"] != day or stamp(d["as_of"]) > cutoff or d["retrospective_only"] is not False:
             raise ValueError("Wrong day, future or retrospective evidence")
-        if not all(isinstance(d.get(k, {}), dict) for k in ("indices", "reviews", "cues", "classifications")):
+        if not all(isinstance(d.get(k, {}), dict) for k in ("indices", "reviews", "cues", "classifications", "peer_profiles")):
             raise ValueError("Invalid Route 8 feed")
         return d
     except EXCEPTIONS as exc:
@@ -173,10 +174,6 @@ def sector(path, indices):
     return ALTERNATIVES.get(path[3], name)
 
 
-def issuer(isin):
-    return isin[:7] if isin.startswith("INE") else isin
-
-
 def amounts(data, day):
     result = {}
     for r in data.nse_equity_rows:
@@ -189,21 +186,15 @@ def amounts(data, day):
 
 
 def nearby(stock, names, universe):
-    eligible = sorted(p for p in names if issuer(p) != issuer(stock))
-    if len(eligible) > 3:
-        own = universe[stock]["amount"]
-        if not positive(own):
-            return []
-        eligible = sorted((p for p in eligible if positive(universe[p]["amount"])),
-                          key=lambda p: abs(math.log(universe[p]["amount"]) - math.log(own)))
-    seen, chosen = set(), []
-    for p in eligible:
-        if issuer(p) not in seen:
-            seen.add(issuer(p))
-            chosen.append(p)
-        if len(chosen) == 3:
-            break
-    return chosen
+    return list(choose(stock, names, universe))
+
+
+def required_windows(row):
+    if not row or not 1 <= len(row["peers"]) <= 3:
+        return False
+    return all(all(number(v.get(k)) for k in W[:3]) for v in
+               [row["sector_excess_pp"], row["nifty50_excess_pp"],
+                *(peer["excess_pp"] for peer in row["peers"].values())])
 
 
 def excess(stock, other):
@@ -224,7 +215,8 @@ def comparisons(data, scan, sessions, indices):
             continue
         pct = {k: v for k, v in pct.items() if number(v)}
         path = data.route8_ref[i]
-        universe[i] = dict(listing=list(key), pct=pct, path=path, amount=traded.get(key))
+        universe[i] = dict(listing=list(key), pct=pct, path=path, amount=traded.get(key),
+                           facts=getattr(data, 'peer_facts', {}).get(i, {}))
         basic[path[6]].append(i)
         if path[3] == "Forest Materials":
             forest.append(i)
@@ -234,21 +226,22 @@ def comparisons(data, scan, sessions, indices):
         path, stock = own["path"], own["pct"]
         name = sector(path, indices)
         benchmark = indices.get(name.upper(), {}).get("pct")
-        peers = {p: universe[p] for p in nearby(i, basic[path[6]], universe)}
+        selection = choose(i, basic[path[6]], universe)
+        peers = {p: universe[p] for p in selection}
         controls = {}
         if path[3] == "Forest Materials":
             others = {issuer(p): p for p in sorted(forest) if issuer(p) != issuer(i)}
             if len(others) >= 3:
                 controls = {p: universe[p]["pct"] for p in others.values()}
                 name = "Forest Materials, other issuers' median (not an index)"
-        key = digest(encode([day, i, own, name, benchmark, broad, peers, controls]))
+        key = digest(encode([day, i, own, name, benchmark, broad, peers, controls, selection, "peer-selection-r25"]))
         if controls:
             benchmark = {k: median(v[k] for v in controls.values()) for k in W
                          if all(k in v for v in controls.values())}
         result[i] = dict(key=key, day=day, listing=own["listing"], path=path, stock=stock,
                          sector=name, sector_pct=benchmark, sector_excess_pp=excess(stock, benchmark),
                          group_isins=list(controls), nifty50_pct=broad, nifty50_excess_pp=excess(stock, broad),
-                         peers={p: dict(listing=v["listing"], pct=v["pct"], excess_pp=excess(stock, v["pct"]))
+                         selection=selection, peers={p: dict(listing=v["listing"], pct=v["pct"], excess_pp=excess(stock, v["pct"]))
                                 for p, v in peers.items()})
     return result
 
@@ -342,7 +335,7 @@ def run(data, triage, scheduled, cutoff):
         raise ValueError("Unverified signal day or scan cutoff")
     folder, gaps = processed(data), list(data.route8_errors)
     path = folder / CONTEXT
-    version = digest(Path(__file__).read_bytes())
+    version = digest(Path(__file__).read_bytes() + Path(__file__).with_name("peer_selection.py").read_bytes())
     if day < data.route8_ref_day:
         raise ValueError("Reference postdates price session")
     if path.exists():
@@ -357,6 +350,7 @@ def run(data, triage, scheduled, cutoff):
     current = current_paths(data, day, feed, cutoff, gaps)
     prices, evidence = index_closes(data, sessions, cutoff, feed, gaps)
     idx = index_windows(prices, sessions)
+    characteristics(data, day, cutoff, feed, gaps, valid_receipt)
     rows = comparisons(data, scan, sessions, idx)
     work = dict(price_date=day, listings=scan.listing_count, indices=len(idx), comparisons=len(rows))
     required = {r.evidence.isin for r in scan.observations}
@@ -374,14 +368,11 @@ def run(data, triage, scheduled, cutoff):
                 required.add(p.security.isin)
             else:
                 unresolved += 1
-    missing = sorted(i for i in required if not rows.get(i, {}).get("sector_excess_pp")
-                     or not rows[i]["peers"] or not rows[i]["nifty50_excess_pp"])
+    missing = sorted(i for i in required if not required_windows(rows.get(i)))
     short = sorted(i for i in required - set(missing)
                    if any("20" not in values for values in
                           [rows[i]["sector_excess_pp"], rows[i]["nifty50_excess_pp"],
                            *(v["excess_pp"] for v in rows[i]["peers"].values())]))
-    if short:
-        gaps.append(f"{len(short)} incomplete 20-session comparisons")
     participants = {s.isin for s in scan.listings}
     conflicts = (prior - data.route8_ref.keys()) | {
         e.split()[0] for e in data.route8_errors if e.endswith(" conflicting industry evidence")}
@@ -429,9 +420,13 @@ def run(data, triage, scheduled, cutoff):
                    market=broad, breadth=breadth, sector_changes_1d=changes, reference=REFERENCE_SHA,
                    reference_day=data.route8_ref_day, reference_scope=data.route8_scope,
                    reference_available=data.route8_ref_time)
+    summary["incomplete_optional_20"] = len(short)
+    summary["comparison_coverage_135"] = len(required) - len(missing)
+    summary["peer_basis"] = dict(Counter(sel["scale"] for i in required if i in rows
+                                         for sel in rows[i]["selection"].values()))
     summary["classification_review_counts"] = {k: len(v) for k, v in path_review.items()}
     payload = dict(summary, classification_review=path_review, classification_receipts=current, engine=version, indices=idx, evidence=evidence, rows=rows, cues=cues,
-                   reviews=reviews, required_isins=sorted(required), missing_isins=missing, pending_isins=pending, short_20=short,
+                   peer_sources=data.peer_sources, reviews=reviews, required_isins=sorted(required), missing_isins=missing, pending_isins=pending, short_20=short,
                    sessions=sessions[:21], use="Price screens only unless separately reviewed. No trading permission.")
     sha = write(path, payload)
     if read(path) != payload:

@@ -63,6 +63,7 @@ class FrozenHistory(BaseModel):
     pdf_recovery: dict[str, str] = Field(default_factory=dict)
     freeze_records: list[FreezeRecord] = Field(default_factory=list)
     target_decisions: list[AssessedDecision] = Field(default_factory=list)
+    published_preopen: dict[str, list[AssessedDecision]] = Field(default_factory=dict)
     missing_target: list[str] = Field(default_factory=list)
     unindexed: list[str] = Field(default_factory=list)
     unknown_pdf: list[str] = Field(default_factory=list)
@@ -502,5 +503,13 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
                 result.missing_target.append(stem)
             else:
                 result.target_decisions.extend(cards_by_name.get(stem, []))
+                if header.publication and "_MORNING_SCAN_" in stem and not header.unverified_link_claim:
+                    at = header.publication.published_at
+                    start = datetime.fromisoformat(target+"T00:00:00+05:30")
+                    opening = datetime.fromisoformat(target+"T09:15:00+05:30")
+                    if start <= at < opening and record.durably_frozen and record.verified_at_ist:
+                        freeze = datetime.fromisoformat(record.verified_at_ist)
+                        if freeze.tzinfo and freeze <= at:
+                            result.published_preopen[stem] = cards_by_name.get(stem, [])
     _atomic_write(frozen_dir / _LOCAL, result.model_dump_json().encode())
     return pulled

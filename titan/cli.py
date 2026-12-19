@@ -509,15 +509,14 @@ def _run_formal_pipeline_job(
             )
             history_notes.append(recall_unavailable_reason)
         elif market_entries:
-            assessed_today = history.target_decisions if history is not None else [
-                d for r in _load_prior_frozen_reports(frozen_storage.base_dir)
-                if r.calendar_gate.session_date == session_date
-                for d in (r.headline_decisions + r.flagged_decisions)
-            ]
+            published = getattr(history, "published_preopen", {})
+            confirmed = len(published) == 1
+            assessed_today = next(iter(published.values())) if confirmed else []
             recall_rep = evaluate_missed_mover_recall(
                 session_date=session_date,
                 market_entries=market_entries,
                 assessed_decisions=assessed_today,
+                publication_verified=confirmed,
             )
             out_dir = staging_dir / "pipeline-postmarket" / session_date
             out_dir.mkdir(parents=True, exist_ok=True)

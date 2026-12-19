@@ -148,12 +148,14 @@ class NseDeal:
     remarks: str = ""
 
 
-def nse_deals(rows: Iterable[NseDeal]) -> list[EventIdentity]:
+def nse_deals(rows: Iterable[NseDeal], *, venue: str = "NSE") -> list[EventIdentity]:
     """One official file per call. Preserve row alignment and duplicate multiplicity.
 
     Anonymous identical rows are indistinguishable. Only their ID multiset is
     meaningful. A supplied exchange record key must never be a CSV row offset.
     """
+    if venue not in ("BSE", "NSE"):
+        raise ValueError("Unknown deal venue")
     copies: Counter[str] = Counter()
     identities = []
     for row in rows:
@@ -166,12 +168,12 @@ def nse_deals(rows: Iterable[NseDeal]) -> list[EventIdentity]:
                  _text(row.client_name), side, quantity, _number(row.trade_price))
         detail = (row.security_name.strip(), row.remarks.strip())
         if row.source_record is None:
-            fingerprint = _id("nse-row", facts, detail)
+            fingerprint = _id(venue.lower()+"-row", facts, detail)
             discriminator = ("anonymous", fingerprint, copies[fingerprint])
             copies[fingerprint] += 1
         else:
             discriminator = ("official", _text(row.source_record))
-        source = _id("source", "NSE", facts, discriminator)
+        source = _id("source", venue, facts, discriminator)
         identities.append(_event(source, (facts, detail)))
     return identities
 

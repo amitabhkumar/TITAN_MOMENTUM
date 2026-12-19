@@ -92,6 +92,7 @@ class MissedMoverRecallReport(BaseModel):
     """SOP-17: Complete post-market missed-mover recall & secondary diagnostic report."""
 
     session_date: str
+    publication_verified: bool | None = None
     eligible_unique_issuers: int
     top20_gainers_recall: RecallMetricSummary
     top20_losers_recall: RecallMetricSummary
@@ -207,6 +208,7 @@ def evaluate_missed_mover_recall(
     session_date: str,
     market_entries: list[MarketMoverEntry],
     assessed_decisions: list[AssessedDecision],
+    publication_verified: bool | None = None,
     pending_items: list[PendingItem] | None = None,
     list_issued_at_ist: str | None = None,
     market_open_hhmm: str = NSE_BSE_REGULAR_OPEN_HHMM,
@@ -216,6 +218,8 @@ def evaluate_missed_mover_recall(
     and secondary diagnostics (|move| >= 5%, RVOL20 >= 3).
     """
     eligible = _build_deduplicated_movers(market_entries)
+    if publication_verified is False:
+        assessed_decisions, pending_items = [], []
 
     # Index pre-open eligible decisions by ISIN
     headline_bullish_isins: dict[str, list[str]] = {}
@@ -322,6 +326,9 @@ def evaluate_missed_mover_recall(
         e_hits = sum(1 for x in items if x.captured_expanded)
         h_pct, h_disp = _format_recall(h_hits, denom)
         e_pct, e_disp = _format_recall(e_hits, denom)
+        if publication_verified is False:
+            h_pct = e_pct = None
+            h_disp = e_disp = "N/A (no unique verified pre-open publication)"
         return RecallMetricSummary(
             label=label,
             denominator=denom,
@@ -398,7 +405,10 @@ def evaluate_missed_mover_recall(
             f"SOP-17: {late_excluded} late-issued decision(s) excluded from pre-open recall credit (early cutoff alone never qualifies a late-issued list)."
         )
 
+    if publication_verified is False:
+        notes.append("Independent movers retained. No published-list performance or missed-call attribution.")
     return MissedMoverRecallReport(
+        publication_verified=publication_verified,
         session_date=session_date,
         eligible_unique_issuers=len(eligible),
         top20_gainers_recall=top20_g_sum,
@@ -409,8 +419,8 @@ def evaluate_missed_mover_recall(
         secondary_rvol20_ge_3_negative=sec_neg_rvol,
         top20_gainers=top20_gainers,
         top20_losers=top20_losers,
-        missed_top20_gainers=missed_gainers,
-        missed_top20_losers=missed_losers,
+        missed_top20_gainers=[] if publication_verified is False else missed_gainers,
+        missed_top20_losers=[] if publication_verified is False else missed_losers,
         late_issued_excluded_count=late_excluded,
         notes=notes,
     )

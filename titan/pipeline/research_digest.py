@@ -47,7 +47,7 @@ def coverage(report, data, requested, actual, receipt):
         measured = scan.metric_counts if scan else {}
         count = {1: len(data.momentum_by_listing), 2: measured.get("rvol20"), 3: measured.get("delivery_pct"),
                  4: max((measured.get(k, 0) for k in ("range20", "ma20", "ma50")), default=0),
-                 5: len(data.bse_announcements) + len(data.nse_announcements), 6: len(data.nse_deals),
+                 5: len(data.bse_announcements) + len(data.nse_announcements), 6: len(data.nse_deals) + len(getattr(data, "bse_deals", [])),
                  8: len(mapped), 9: len(data.ca_events)}.get(route.route_id)
         if count and status == "Unavailable":
             status = "Partial"

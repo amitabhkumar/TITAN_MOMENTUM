@@ -34,10 +34,19 @@ def unresolved(exchange, key, name, gap, conflict=False):
     )
 
 
+def access_target(data):
+    from titan.common.calendar_gate import next_trading_day
+    folder = getattr(data, "staging_dir", None)
+    if folder and folder.parent.name == "ingest-eod":
+        return next_trading_day(data.session_date)
+    return data.session_date
+
+
 def load_access(data, payload, signal, cutoff):
+    target = access_target(data)
     master = payload.get("master") or {}
     retrieved = instant(master.get("retrieved_at"))
-    valid = (payload.get("target_date") == data.session_date and payload.get("report_date") == signal
+    valid = (payload.get("target_date") == target and payload.get("report_date") == signal
              and master.get("status") == "VALIDATED_DOWNLOAD" and master.get("file_date") == signal
              and retrieved and (cutoff is None or retrieved <= cutoff))
     proofs = defaultdict(set)
@@ -45,7 +54,7 @@ def load_access(data, payload, signal, cutoff):
         key = row.get("symbol"), row.get("series")
         if not all(key):
             continue
-        current = valid and row.get("target_date") == data.session_date
+        current = valid and row.get("target_date") == target
         snapshot = row.get("master_snapshot") or {}
         exact = (current and key == (snapshot.get("symbol"), snapshot.get("series"))
                  and (snapshot.get("raw_codes") or {}).get("DelFlg") == "N")
@@ -109,6 +118,6 @@ def deal_security(data, symbol, name=""):
 def cash_access(data, sec):
     if sec.exchange == "NSE" and sec.identity_state == "Verified":
         access = data.access_by_symbol_series.get((sec.ticker, sec.series))
-        if access and (not access.effective_date or access.effective_date == data.session_date):
+        if access and (not access.effective_date or access.effective_date == access_target(data)):
             return AccessStatus.model_validate(access.model_dump())
     return AccessStatus(label="Unknown", notes="No verified cash market access evidence for this listing")

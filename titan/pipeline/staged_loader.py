@@ -88,6 +88,8 @@ class StagedSessionData:
     history_health: dict = field(default_factory=dict)
     verified_delivery: dict = field(default_factory=dict)
     index_history: dict = field(default_factory=dict)
+    bse_deals: list[NseDealRow] = field(default_factory=list)
+    bse_deal_gap: str = ""
     nse_deals: list[NseDealRow] = field(default_factory=list)
     bse_announcements: list[dict[str, Any]] = field(default_factory=list)
     ca_events: list[dict[str, str]] = field(default_factory=list)
@@ -163,6 +165,27 @@ class StagedSessionData:
         """
         entries: list[MarketMoverEntry] = []
         seen_isins: set[str] = set()
+
+        if self.history_health and (self.momentum_by_listing or self.quarantined):
+            # When a price scan exists, use that exact primary listing and adjustment basis.
+            # A next-session security master must never expand the signal-day cohort.
+            for rows, venue in ((self.nse_equity_rows, "NSE"), (self.bse_equity_rows, "BSE")):
+                by_key = {(m.ticker, m.series, m.signal_session): m
+                          for m in self.momentum_by_listing.values() if m.exchange == venue}
+                for r in rows:
+                    ticker = r.symbol if venue == "NSE" else r.scrip_code
+                    obs = by_key.get((ticker, r.series, r.bar.session_date))
+                    if not obs or obs.isin in seen_isins or not r.validation.is_valid:
+                        continue
+                    if venue == "BSE" and obs.isin != r.isin:
+                        continue
+                    if not obs.previous_close or obs.previous_close <= 0 or not obs.adjustment_verified:
+                        continue
+                    seen_isins.add(obs.isin)
+                    entries.append(MarketMoverEntry(issuer_name=obs.issuer_name, exchange=venue, ticker=ticker,
+                        series=r.series, isin=obs.isin, prev_close=obs.previous_close,
+                        signal_bar=r.bar, rvol20=obs.rvol20))
+            return entries
 
         nse_by_sym = self.nse_row_by_symbol()
         excluded = {key[3] for key in self.quarantined}
@@ -460,6 +483,7 @@ def _announcement_public_time(row: dict) -> dt.datetime | None:
 
 def _index_bse_announcements(data: StagedSessionData, master: Path | None) -> None:
     codes = {str(a.get("SCRIP_CD") or "").strip() for a in data.bse_announcements} - {""}
+    codes.update(d.symbol for d in data.bse_deals)
     if not codes:
         return
     by_code = data.bse_announcement_listings
@@ -825,6 +849,8 @@ def load_staged_session_data(
         for bse_root_name in ("bse_data", "bse_postmarket_snapshots"):
             _load_bse_announcements(run_dir / bse_root_name / "announcements", data)
 
+    from titan.pipeline.bse_deals import attach as attach_bse_deals
+    attach_bse_deals(data, str(day), disclosure_cutoff or price_cutoff)
     master = _first_match_in_dirs(eod_search_dirs, "bse_data/security_master", "security_master.csv")
     _index_bse_announcements(data, master)
     if disclosure_cutoff:

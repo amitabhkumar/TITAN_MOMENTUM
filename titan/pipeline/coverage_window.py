@@ -30,9 +30,11 @@ def research_window(gate, staged, routes, cutoff, prepared):
             route.window = gap
             if route.status == RouteStatus.DONE:
                 route.status = RouteStatus.PARTIAL
-        elif route.route_id == 6 and staged.nse_deals:
+        elif route.route_id == 6 and (staged.nse_deals or getattr(staged,"bse_deals", [])):
             route.status = RouteStatus.PARTIAL
-            route.source = "NSE bulk and block records. Other ownership coverage unverified."
+            route.source = (f"NSE transactions {len(staged.nse_deals)}, BSE transactions "
+                            f"{len(getattr(staged, 'bse_deals', []))}. Other ownership coverage unverified. "
+                            + getattr(staged, "bse_deal_gap", ""))
         elif route.route_id == 9 and staged.ca_events:
             route.status = RouteStatus.PARTIAL
             route.source = "Corporate actions staged. Index changes, structural events and listings unverified."

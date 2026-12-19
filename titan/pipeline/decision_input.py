@@ -82,6 +82,7 @@ def build(root, doc, audit, report, data, recall):
                 if packet.get("retrospective_only") or sec["isin"] not in packet.get("classification_receipts", {}):
                     group["warnings"].append("Historical research comparison only. Check current classification.")
                 group.update(route8_ref=ref("route8"), four_layer=row["path"], benchmark=row["sector"],
+                             peer_selection=row.get("selection", {}),
                              operating_review=packet["reviews"].get(sec["isin"], {}).get("decision", "Pending"))
         isin = sec.get("isin")
         review = getattr(data, "classification_review", {}).get(isin)
@@ -105,7 +106,7 @@ def build(root, doc, audit, report, data, recall):
                                        results=c["peer_results_status"]) for c in peers]
         if not metric:
             group["metric_gap"] = "No verified snapshot for this listing. Do not borrow other series."
-        ids, trades = set(), []
+        ids, trades = set(), defaultdict(list)
         for case in candidates:
             candidate = cases[case["candidate_id"]]
             counts[case["route"]] += 1
@@ -123,7 +124,7 @@ def build(root, doc, audit, report, data, recall):
             if not sources:
                 raise ValueError("Review case without evidence")
             if item.deal:
-                trades.append((ref(key), item.deal))
+                trades[item.source.split("_")[0]].append((ref(key), item.deal))
             entry = dict(event=ref(key), source_id=item.source_record_id if not item.deal else None,
                          source=item.source, public=event["earliest_public_at"] or event["public_time_state"],
                          evidence=[ref(e["evidence_id"]) for e in sources], read_level=sources[0]["read_level"],
@@ -137,7 +138,10 @@ def build(root, doc, audit, report, data, recall):
                 entry["facts"] = item.review_evidence
             group["events"].append(entry)
         if trades:
-            group["deals"] = transactions(trades, values)
+            for venue, entries in trades.items():
+                key = "deals" if venue == "NSE" else "bse_deals"
+                group[key] = transactions(entries, values if venue == sec["exchange"] else {})
+                group[key]["venue"] = venue
         # Page by issuer hash. All issuer evidence is kept together, including conflicts.
         page = "page-%02d" % (int(sha256((sec["isin"] or lid).encode()).hexdigest()[:8], 16) % 32)
         pages[page].append(group)
@@ -166,7 +170,7 @@ def build(root, doc, audit, report, data, recall):
                    trades=["event_ref", "date", "type", "client", "side", "shares", "price_inr", "value_inr"],
                    relative="Excess in percentage points by horizon. Omitted values unavailable.",
                    index_context="Basic-industry scope is a selection rule, not membership. Observed lists are partial and dated. Additional comparisons never change the primary benchmark.",
-                   peers="Up to three same-basic-industry issuers. When more qualify, use comparable reported turnover proximity. Review business fit and results.",
+                   peers="One to three distinct issuers. Prefer documented product and business model fit, then comparable sales, market size or turnover. Industry proxies are screens only. Check peer results and attribution.",
                    lookup="Resolve short references through the pinned retrieval map before freezing a decision.",
                    review="All groups require review. Handle all pages before qualitative comparison. No implicit permission."),
         groups=groups)

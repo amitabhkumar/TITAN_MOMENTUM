@@ -761,7 +761,8 @@ def export_sop_v3_processed_artifacts(
     pending_postmarket = report.mode == RunMode.POST_MARKET_REVIEW and not closed_daily and recall_report is None
     if recall_report is not None:
         latest_recall_block: dict[str, Any] | None = recall_report.model_dump()
-        recall_status = "AVAILABLE"
+        recall_status = ("MOVERS_ONLY_NO_VERIFIED_PUBLICATION" if recall_report.publication_verified is False
+                         else "AVAILABLE")
     elif closed_daily or pending_postmarket or recall_unavailable_reason:
         previous = prior_recall_doc.get("latest_postmarket_recall")
         prior_date = str(previous.get("session_date") or "") if isinstance(previous, dict) else ""
