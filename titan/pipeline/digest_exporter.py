@@ -14,6 +14,9 @@ from titan.outcomes.failures import FailureLedger, summarize_failures_by_categor
 from titan.outcomes.recall import MissedMoverRecallReport
 from titan.outcomes.reconcile import OutcomeLedger, OutcomeRecord, summarize_cohort_performance
 from titan.pipeline.staged_loader import StagedSessionData
+from titan.pipeline.listings import cash_access, deal_security
+from titan.pipeline.research_digest import publish_research
+from titan.schemas.sop_v3_models import AccessLabel
 from titan.render.pdf_delivery import is_delivery_link
 from titan.schemas.sop_v3_models import FreezeRecord, PdfDeliveryState, RunMode, SOP_VERSION_LOCK, TitanRunReport
 from titan.storage.eod_history import session_window
@@ -29,7 +32,7 @@ RECALL_SCHEMA_VERSION = "TITAN_SOP_V3_RECALL_1.0"
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     tmp.replace(path)
 
 
@@ -37,58 +40,12 @@ def _access_label_str(access_obj: Any) -> str:
     if access_obj is None:
         return "Unknown"
     lbl = getattr(access_obj, "label", access_obj)
-    return str(lbl.value if hasattr(lbl, "value") else lbl)
-
-
-def _lookup_access(staged: StagedSessionData, symbol: str) -> Any:
-    sym = symbol.strip().upper()
-    if not sym:
-        return None
-    for series in ("EQ", "BE", "BZ", "SM", "ST"):
-        hit = staged.access_by_symbol_series.get((sym, series))
-        if hit is not None:
-            return hit
-    for (s, _ser), val in staged.access_by_symbol_series.items():
-        if s == sym:
-            return val
-    return None
-
-
-def _norm_company_name(name: str) -> str:
-    """Normalize issuer names safely (e.g., 'Infosys Ltd.' == 'INFOSYS LIMITED')."""
-    s = name.upper().replace("&", " AND ")
-    s = re.sub(r"[^A-Z0-9\s]", " ", s)
-    tokens = s.split()
-    if tokens and tokens[-1] == "LIMITED":
-        tokens[-1] = "LTD"
-    return " ".join(tokens)
-
-
-def _build_name_to_nse(staged: StagedSessionData) -> dict[str, str | None]:
-    """Retain the existing name fallback for announcements with no official code match."""
-    name_to_nse: dict[str, str | None] = {}
-
-    by_isin = getattr(staged.universe, "_by_isin", {})
-    for listings in by_isin.values():
-        if not isinstance(listings, list):
-            listings = [listings]
-        secs = [getattr(x, "security", x) for x in listings]
-        nse_sec = next((s for s in secs if getattr(s, "exchange", "") == "NSE"), None)
-        bse_secs = [s for s in secs if getattr(s, "exchange", "") == "BSE"]
-
-        if nse_sec is not None:
-            nse_sym = str(getattr(nse_sec, "ticker", "") or "").strip().upper()
-            if nse_sym:
-                for sec in [nse_sec, *bse_secs]:
-                    norm = _norm_company_name(str(getattr(sec, "issuer_name", "") or ""))
-                    if not norm:
-                        continue
-                    if norm not in name_to_nse:
-                        name_to_nse[norm] = nse_sym
-                    elif name_to_nse[norm] != nse_sym:
-                        name_to_nse[norm] = None  # ambiguous: never guess
-
-    return name_to_nse
+    label = str(getattr(lbl, "value", lbl))
+    if label not in {value.value for value in AccessLabel}:
+        return "Unknown"
+    if label == AccessLabel.NO_KNOWN_CONSTRAINT and not getattr(access_obj, "checks_complete", False):
+        return "Unknown"
+    return label
 
 
 def _load_price_band_changes(staging_dir: Path) -> dict[str, Any]:
@@ -201,32 +158,9 @@ def _extract_nse_delivery_metrics(staged: StagedSessionData) -> dict[str, dict[s
         series = row.series.strip().upper()
         if not sym:
             continue
-        if sym in by_sym and series != "EQ":
-            continue
-        close = row.bar.close
-        volume = row.bar.volume
-        prev_close = row.prev_close
-
-        turnover_cr: float | None = None
-        if row.turnover_lacs is not None:
-            turnover_cr = float(row.turnover_lacs) / 100.0
-        elif close is not None and volume is not None:
-            turnover_cr = (float(close) * float(volume)) / 1e7
-
-        ret_pct = (
-            round(((float(close) - float(prev_close)) / float(prev_close)) * 100.0, 2)
-            if close is not None and prev_close is not None and float(prev_close) > 0
-            else None
-        )
-        by_sym[sym] = {
-            "symbol": sym,
-            "series": series,
-            "close": round(float(close), 2) if close is not None else None,
-            "prev_close": round(float(prev_close), 2) if prev_close is not None else None,
-            "return_pct": ret_pct,
-            "volume": int(volume) if volume is not None else None,
-            "turnover_cr": round(float(turnover_cr), 2) if turnover_cr is not None else None,
-            "delivery_pct": round(float(row.delivery_pct), 2) if row.delivery_pct is not None else None,
+        by_sym[sym, series] = {
+            "turnover_cr": row.turnover_lacs / 100 if row.turnover_lacs is not None else None,
+            "delivery_pct": row.delivery_pct,
         }
     return by_sym
 
@@ -246,11 +180,15 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
         if isin in by_isin and by_isin[isin]["exchange"] == "NSE" and entry.exchange != "NSE":
             continue
         sym = entry.ticker.strip().upper()
-        nse_m = nse_metrics.get(sym, {}) if entry.exchange == "NSE" else {}
+        nse_m = nse_metrics.get((sym, entry.series), {}) if entry.exchange == "NSE" else {}
         vol = entry.signal_bar.volume
         turnover_cr = nse_m.get("turnover_cr")
-        if turnover_cr is None and vol is not None:
-            turnover_cr = round((float(close) * float(vol)) / 1e7, 2)
+        proxy_turnover_cr = float(close) * vol / 1e7 if turnover_cr is None and vol is not None else None
+        evidence = getattr(staged, "momentum_by_listing", {}).get(
+            (entry.exchange, sym, entry.series, isin, entry.signal_bar.session_date)
+        )
+        confirmed = evidence if evidence and evidence.adjustment_verified else None
+        access = staged.access_by_symbol_series.get((sym, entry.series)) if entry.exchange == "NSE" else None
         by_isin[isin] = {
             "symbol": sym,
             "issuer_name": entry.issuer_name,
@@ -262,16 +200,24 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
             "close": round(float(close), 2),
             "return_pct": round(((float(close) - float(prev)) / float(prev)) * 100.0, 2),
             "volume": int(vol) if vol is not None else None,
-            "turnover_cr": turnover_cr,
-            "delivery_pct": nse_m.get("delivery_pct"),
+            "turnover_cr": turnover_cr, "proxy_turnover_cr": proxy_turnover_cr,
+            "ma20": confirmed.ma20 if confirmed else None,
+            "delivery_pct": (evidence.delivery_pct if evidence and evidence.delivery_pct is not None
+                             else nse_m.get("delivery_pct")),
+            "ma50": confirmed.ma50 if confirmed else None,
+            "prior_sessions": evidence.prior_sessions if evidence else None,
+            "breakout_20d": confirmed.breakout_20d if confirmed else None,
+            "breakout_50d": confirmed.breakout_50d if confirmed else None,
+            "delivery_vs_20d_mean_ratio": confirmed.delivery_vs_20d_mean_ratio if confirmed else None,
             "rvol20": round(float(entry.rvol20), 2) if entry.rvol20 is not None else None,
-            "sector": staged.symbol_sector_map.get(sym, "Unmapped"),
-            "access_label": _access_label_str(_lookup_access(staged, sym)),
+            "sector": staged.classifications.get(isin, {}).get("sector", "Unmapped"),
+            "index_membership": staged.symbol_sector_map.get(sym) if entry.exchange == "NSE" else None,
+            "access_label": _access_label_str(access),
         }
 
     all_movers = list(by_isin.values())
-    top_gainers = sorted([m for m in all_movers if m["return_pct"] > 0], key=lambda x: x["return_pct"], reverse=True)[:30]
-    top_losers = sorted([m for m in all_movers if m["return_pct"] < 0], key=lambda x: x["return_pct"])[:30]
+    top_gainers = sorted([m for m in all_movers if m["return_pct"] > 0], key=lambda x: x["return_pct"], reverse=True)
+    top_losers = sorted([m for m in all_movers if m["return_pct"] < 0], key=lambda x: x["return_pct"])
     high_delivery = sorted(
         [
             m
@@ -280,7 +226,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
         ],
         key=lambda x: abs(x["return_pct"]),
         reverse=True,
-    )[:30]
+    )
     high_turnover = sorted(
         [
             m
@@ -289,7 +235,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
         ],
         key=lambda x: float(x["turnover_cr"] or 0.0),
         reverse=True,
-    )[:30]
+    )
 
     mover_symbols = {
         m["symbol"] for m in (top_gainers + top_losers + high_delivery + high_turnover) if m.get("symbol")
@@ -414,7 +360,7 @@ def export_sop_v3_processed_artifacts(
     outstanding_pdfs: list[FreezeRecord] | None = None,
 ) -> tuple[Path, Path]:
     """
-    Build and atomically write the two compact ChatGPT-ready SOP V3.0 JSONs:
+    Export the full decision evidence, recall and compatibility records:
       1. processed/sop_v3_latest_session_digest.json
       2. processed/sop_v3_recall_summary.json
     """
@@ -426,10 +372,14 @@ def export_sop_v3_processed_artifacts(
 
     # --- 1. Sector map honest coverage (Gate 4) ---
     universe_equities = len(getattr(staged_data.universe, "_by_isin", {})) if staged_data else 0
-    mapped_symbols = len(staged_data.symbol_sector_map) if staged_data else 0
+    eligible = {r.security.ticker for group in staged_data.universe._by_isin.values()
+                for r in group if r.security.exchange == "NSE"} if staged_data else set()
+    verified_symbols = len(eligible.intersection(staged_data.symbol_sector_map)) if staged_data else 0
+    legacy_symbols = len(eligible.intersection(staged_data.unverified_sector_symbols)) if staged_data else 0
+    mapped_symbols = verified_symbols + legacy_symbols
     if universe_equities > 0 and mapped_symbols > 0:
         cov_pct: float | None = round(100.0 * mapped_symbols / universe_equities, 2)
-        cov_status = "COMPLETE" if cov_pct >= 95.0 else "PARTIAL"
+        cov_status = "PARTIAL"
     elif mapped_symbols > 0:
         cov_pct = None
         cov_status = "PARTIAL"
@@ -437,14 +387,18 @@ def export_sop_v3_processed_artifacts(
         cov_pct = 0.0 if universe_equities > 0 else None
         cov_status = "UNAVAILABLE"
 
+    classified = set(staged_data.universe._by_isin).intersection(staged_data.classifications) if staged_data else set()
     sector_map_coverage = {
+        "classified_isins": len(classified), "membership_scope": "NSE constituent inventory only",
         "status": cov_status,
+        "sector_status": "Partial" if classified else "Missing", "peer_status": "Missing",
+        "verified_symbols": verified_symbols, "unverified_symbols": legacy_symbols,
         "mapped_symbols": mapped_symbols,
         "universe_equities": universe_equities,
         "coverage_pct": cov_pct,
         "note": (
             f"NSE sector constituents map covers {mapped_symbols}/{universe_equities} "
-            f"({cov_pct:.2f}%)."
+            f"({cov_pct:.2f}%). {legacy_symbols} lack receipts and are excluded from comparisons."
             if cov_pct is not None and universe_equities > 0
             else "Sector constituent mapping unavailable or unhydrated in this run."
         ),
@@ -486,17 +440,19 @@ def export_sop_v3_processed_artifacts(
             val_cr = round((float(d.quantity) * float(d.trade_price)) / 1e7, 2)
             sym = d.symbol.strip().upper()
             active_symbols.add(sym)
+            security = deal_security(staged_data, sym, d.security_name)
             row = {
+                "security": security.model_dump(),
                 "deal_date": d.deal_date,
                 "symbol": sym,
                 "security_name": d.security_name,
                 "client_name": d.client_name,
                 "side": d.side,
                 "quantity": d.quantity,
-                "trade_price": round(float(d.trade_price), 2),
+                "trade_price": format(d.trade_price, "f"),
                 "value_cr": val_cr,
-                "sector": staged_data.symbol_sector_map.get(sym, "Unmapped"),
-                "access_label": _access_label_str(_lookup_access(staged_data, sym)),
+                "sector": staged_data.classifications.get(security.isin, {}).get("sector", "Unmapped"),
+                "access_label": _access_label_str(cash_access(staged_data, security)),
                 "remarks": d.remarks,
             }
             if d.deal_type == "block_deals":
@@ -533,49 +489,46 @@ def export_sop_v3_processed_artifacts(
         if rec.get("symbol"):
             active_symbols.add(rec["symbol"])
 
-    # Deduplicated compact BSE announcements with ISIN + unambiguous company-name NSE symbol resolution
+    # BSE announcements resolved by scrip and verified ISIN only.
     ann_items: list[dict[str, Any]] = []
     seen_ann_keys: set[tuple[str, str, str]] = set()
     raw_ann_count = len(staged_data.bse_announcements) if staged_data else 0
     if staged_data is not None:
-        name_to_nse = _build_name_to_nse(staged_data)
         for ann in staged_data.bse_announcements:
             scrip = str(ann.get("SCRIP_CD") or "").strip()
             comp_name = str(ann.get("SLONGNAME") or "").strip()
             subj = str(ann.get("NEWSSUB") or ann.get("HEADLINE") or "").strip()
             news_dt = str(ann.get("DissemDT") or ann.get("NEWS_DT") or ann.get("DT_TM") or "").strip()
             news_id = str(ann.get("NEWSID") or "").strip()
-            dedup_key = (news_id, "", "") if news_id else (scrip, subj.lower(), news_dt)
+            dedup_key = (news_id, scrip, "") if news_id else (scrip, subj.lower(), news_dt)
             if dedup_key in seen_ann_keys:
                 continue
             seen_ann_keys.add(dedup_key)
 
             sec = staged_data.bse_announcement_listings.get(scrip)
             sym = sec.ticker if sec and sec.exchange == "NSE" else ""
-            if scrip not in staged_data.bse_announcement_listings:
-                sym = name_to_nse.get(_norm_company_name(comp_name)) or ""
-            access = None
             if sym:
                 active_symbols.add(sym)
-                access = (staged_data.access_by_symbol_series.get((sym, sec.series))
-                          if sec else _lookup_access(staged_data, sym))
+            access = cash_access(staged_data, sec) if sec else None
             ann_items.append(
                 {
                     "news_id": news_id,
                     "scrip_code": scrip,
                     "symbol": sym,
-                    "symbol_match": ("ISIN" if sec else "company_name") if sym else "",
+                    "symbol_match": "ISIN" if sym else "",
                     "exchange": sec.exchange if sec else "",
                     "ticker": sec.ticker if sec else "",
-                    "series": sec.series if sec else "",
-                    "isin": sec.isin if sec else "",
+                    "series": sec.series if sec else None,
+                    "identity_state": sec.identity_state if sec else "Unresolved",
+                    "identity_gap": None if sec else "No unambiguous eligible BSE listing",
+                    "isin": sec.isin if sec else None,
                     "company_name": comp_name or (sec.issuer_name if sec else ""),
                     "news_dt": news_dt,
                     "category": str(ann.get("CATEGORYNAME") or "").strip(),
                     "subject": subj,
                     "exchange_summary": str(ann.get("MORE") or ann.get("HEADLINE") or "").strip(),
                     "attachment": str(ann.get("ATTACHMENTNAME") or "").strip(),
-                    "sector": staged_data.symbol_sector_map.get(sym, "Unmapped") if sym else "Unmapped",
+                    "sector": staged_data.classifications.get(sec.isin, {}).get("sector", "Unmapped") if sec else "Unmapped",
                     "access_label": _access_label_str(access),
                 }
             )
@@ -589,7 +542,7 @@ def export_sop_v3_processed_artifacts(
         for (sym, ser), acc in sorted(staged_data.access_by_symbol_series.items()):
             lbl = _access_label_str(acc)
             counts_by_label[lbl] = counts_by_label.get(lbl, 0) + 1
-            if lbl not in ("No known special constraint", "Full"):
+            if lbl != "No known special constraint":
                 non_full_total += 1
                 if sym in active_symbols:
                     active_restrictions.append(
@@ -625,7 +578,7 @@ def export_sop_v3_processed_artifacts(
         "canonical_categories": list(failure_counts.keys()),
         "cumulative_counts_by_category": failure_counts,
         "total_recorded_failures": len(all_failures),
-        "recent_failures": [rec.model_dump() for rec in all_failures[-25:]],
+        "recent_failures": [rec.model_dump() for rec in all_failures],
         "investigation_template": {
             "subject_type": "MissedTop20Mover | DirectionalMiss | DataOrReportingDefect",
             "ticker": "",
@@ -650,7 +603,13 @@ def export_sop_v3_processed_artifacts(
             "completeness": report.completeness.value,
             "artifact_basename": report.freeze_record.artifact_basename,
             "is_trading_day": report.calendar_gate.is_trading_day,
-            "cutoff_time_ist": report.calendar_gate.cutoff_time_ist,
+            "cutoff_time_ist": report.scan_window.evidence_cutoff.isoformat() if report.scan_window else report.calendar_gate.cutoff_time_ist,
+            "scheduled_cutoff": report.calendar_gate.cutoff_time_ist,
+            "observed_coverage_end": (report.scan_window.observed_coverage_end.isoformat()
+                                      if report.scan_window and report.scan_window.observed_coverage_end else None),
+            "coverage_gap": report.scan_window.gap if report.scan_window else None,
+            "issued_at_ist": report.freeze_record.issued_at_ist or None,
+            "scan_window": report.scan_window.model_dump(mode="json") if report.scan_window else None,
             "completion_time_ist": report.calendar_gate.completion_time_ist,
             "calendar_notes": report.calendar_gate.notes,
             "loaded_sources": list(staged_data.loaded_sources) if staged_data else [],
@@ -684,7 +643,11 @@ def export_sop_v3_processed_artifacts(
                 "rows": ann_items,
             },
         },
+        "evening_parent_statuses": [r.model_dump(mode="json") for r in report.evening_parent_statuses],
+        "coverage_gaps": [r.source for r in report.routes_coverage if r.status.value != "Done"],
         "triage_summary": {
+            "prior_rejected_theses": [x.model_dump(mode="json") for x in report.prior_rejected_theses],
+            "candidates": [c.model_dump(mode="json") for c in report.candidates],
             "accounting": report.accounting.model_dump(),
             "headline_decisions": [d.model_dump() for d in report.headline_decisions],
             "flagged_decisions": [d.model_dump() for d in report.flagged_decisions],
@@ -692,8 +655,8 @@ def export_sop_v3_processed_artifacts(
             "rejected_thesis_items": [d.model_dump() for d in report.rejected_thesis_items],
             "routine_items_count": len(report.routine_items),
             "pending_items_count": len(report.pending_items),
-            "routine_items": [r.model_dump() for r in report.routine_items],
-            "pending_items": [p.model_dump() for p in report.pending_items],
+            "routine_items": [r.model_dump(mode="json") for r in report.routine_items],
+            "pending_items": [p.model_dump(mode="json") for p in report.pending_items],
         },
         "failure_investigation_templates": failure_templates,
     }
@@ -773,8 +736,9 @@ def export_sop_v3_processed_artifacts(
         restored = _matching_eod_restore(staging_dir, report)
         if restored is not None:
             digest_payload["eod_history_restore"] = restored
+    if getattr(staged_data, "route8_summary", None):
+        digest_payload["route8"] = staged_data.route8_summary
     digest_path = processed_dir / DIGEST_FILENAME
-    _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
     recall_path = processed_dir / RECALL_SUMMARY_FILENAME
@@ -785,12 +749,20 @@ def export_sop_v3_processed_artifacts(
         except Exception:
             prior_recall_doc = {}
 
+    # A standalone export of a frozen report can be regenerated later. Enforce the
+    # acquisition cutoff on the staged research run which can introduce new evidence.
+    if (staged_data is not None and report.mode == RunMode.MORNING_SCAN and report.scan_window
+            and recall_report is None and not closed_daily):
+        from titan.pipeline.learning_inputs import prior_recall
+        prior_recall_doc["latest_postmarket_recall"] = prior_recall(
+            staging_dir, session_date, report.scan_window.evidence_cutoff, prior_recall_doc)
     if closed_daily:
         recall_report = None
     pending_postmarket = report.mode == RunMode.POST_MARKET_REVIEW and not closed_daily and recall_report is None
     if recall_report is not None:
         latest_recall_block: dict[str, Any] | None = recall_report.model_dump()
-        recall_status = "AVAILABLE"
+        recall_status = ("MOVERS_ONLY_NO_VERIFIED_PUBLICATION" if recall_report.publication_verified is False
+                         else "AVAILABLE")
     elif closed_daily or pending_postmarket or recall_unavailable_reason:
         previous = prior_recall_doc.get("latest_postmarket_recall")
         prior_date = str(previous.get("session_date") or "") if isinstance(previous, dict) else ""
@@ -839,6 +811,7 @@ def export_sop_v3_processed_artifacts(
         "recall_status": recall_status,
         "latest_postmarket_recall": latest_recall_block,
         "cohort_performance": _build_cohort_performance(outcome_ledger),
+        "run_id": report.run_id, "investigations": [rec.model_dump(mode="json") for rec in all_failures],
         "failure_category_counts": failure_counts,
         "rolling_sessions_history": rolling_history,
     }
@@ -846,4 +819,7 @@ def export_sop_v3_processed_artifacts(
         recall_payload["current_session_recall_unavailable_reason"] = recall_unavailable_reason
     _atomic_write_json(recall_path, recall_payload)
 
+    if report.scan_window and staged_data:
+        publish_research(processed_dir, report, staged_data, digest_payload, recall_path, _atomic_write_json)
+    _atomic_write_json(digest_path, digest_payload)
     return digest_path, recall_path

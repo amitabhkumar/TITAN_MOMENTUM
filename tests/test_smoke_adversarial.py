@@ -14,11 +14,10 @@ from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.staged_loader import load_staged_session_data
 from titan.pipeline.weekly import WeeklyReviewLedger
 from tests.pdf_storage import DriveLinkPdfStorage
-from titan.schemas.sop_v3_models import AccessLabel, DecisionBucket, ReportCompleteness, RouteStatus, TitanRunReport
+from titan.schemas.sop_v3_models import AccessLabel, ReportCompleteness, RouteStatus, TitanRunReport
 
 
-def test_smoke_sop12_overflow_displacement_and_sop11_restriction_routing(tmp_path: Path) -> None:
-    """14 active bullish catalysts + 2 restricted stocks -> 5 Headline, 5 Flagged, 4 Rejected, 2 Developing/Restriction."""
+def test_all_deals_survive_without_automatic_slots_or_directions(tmp_path: Path) -> None:
     staging = tmp_path / "staging"
     run_dir = staging / "ingest-eod" / "2026-12-04"
     (run_dir / "reference_data").mkdir(parents=True)
@@ -82,25 +81,26 @@ def test_smoke_sop12_overflow_displacement_and_sop11_restriction_routing(tmp_pat
     staged = load_staged_session_data(staging_root=staging, ingest_job="ingest-eod", session_date="2026-12-04")
     res = run_discovery_triage(staged, session_date="2026-12-04", run_id="RUN_OVERFLOW")
 
-    assert len(res.headline_decisions) == 5
-    assert len(res.flagged_decisions) == 5
-    assert len(res.rejected_thesis_items) == 4
-    assert len(res.developing_restriction_items) == 2
-    assert res.accounting.unique_items == 16
-    assert res.accounting.assessed_items == 16
-    assert all(d.bucket == DecisionBucket.REJECTED_THESIS and d.rejection_reason for d in res.rejected_thesis_items)
-    assert all(
-        d.access_status.label in (AccessLabel.CONSTRAINED, AccessLabel.UNAVAILABLE)
-        for d in res.developing_restriction_items
-    )
+    assert not (res.headline_decisions or res.flagged_decisions or res.rejected_thesis_items)
+    assert not res.developing_restriction_items
+    assert res.accounting.unique_items == res.accounting.pending_items == 16
+    assert res.accounting.assessed_items == 0
+    assert len(res.candidates) == 16
+    assert all(c.access_status.label == AccessLabel.UNKNOWN for c in res.candidates)
+    assert all(p.direction == "Pending" and p.deal.side == "BUY" for p in res.pending_items)
 
 
 def test_smoke_quarantined_ohlcv_and_malformed_announcements_fail_closed(tmp_path: Path) -> None:
-    """Corrupted OHLCV bars (high < low, close <= 0) must be excluded from movers; blank announcements skipped."""
+    """Corrupted OHLCV bars (high < low, close <= 0) must be excluded from movers; blank announcements need review."""
     staging = tmp_path / "staging"
     run_dir = staging / "ingest-eod" / "2026-12-04"
     (run_dir / "nse_market_data").mkdir(parents=True)
     (run_dir / "bse_data" / "announcements").mkdir(parents=True)
+    (run_dir / "reference_data").mkdir()
+    (run_dir / "reference_data/EQUITY_L.csv").write_text(
+        "SYMBOL,NAME OF COMPANY,SERIES,DATE OF LISTING,PAID UP VALUE,MARKET LOT,ISIN NUMBER,FACE VALUE\n"
+        + "".join(f"{sym},Company {i},EQ,01-JAN-2015,10,1,INE{i:03d}A01018,10\n"
+                  for i, sym in enumerate(("GOODSTK", "BADHIGH", "ZEROCLS"))))
 
     (run_dir / "nse_market_data" / "sec_bhavdata_full_04122026.csv").write_text(
         "SYMBOL,SERIES,DATE1,PREV_CLOSE,OPEN_PRICE,HIGH_PRICE,LOW_PRICE,CLOSE_PRICE,TTL_TRD_QNTY,TURNOVER_LACS,NO_OF_TRADES,DELIV_QTY,DELIV_PER\n"
@@ -119,8 +119,8 @@ def test_smoke_quarantined_ohlcv_and_malformed_announcements_fail_closed(tmp_pat
     assert [m.ticker for m in movers] == ["GOODSTK"]
 
     res = run_discovery_triage(staged, session_date="2026-12-04", run_id="RUN_BAD")
-    assert res.accounting.raw_items == 0
-    assert res.accounting.unique_items == 0
+    assert res.accounting.raw_items == res.accounting.unique_items == res.accounting.pending_items == 1
+    assert res.pending_items[0].source_record_id == "EMPTY_1"
 
 
 def test_smoke_weekend_and_holiday_fail_closed_in_pipeline_evening(tmp_path: Path) -> None:

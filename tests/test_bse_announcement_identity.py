@@ -69,7 +69,9 @@ def test_discovery_uses_exact_listing_price_and_keeps_known_unpriced_names_pendi
     bse = pending["550001"]
     assert (bse.exchange, bse.isin, bse.series, bse.segment) == ("BSE", "INE111A01018", "XT", "Restricted")
     for code in ("550002", "599999"):
-        assert pending[code].isin == f"UNRESOLVED:{code}"
+        sec = pending[code]
+        assert sec.identity_state == "Unresolved" and sec.identity_gap
+        assert sec.isin is sec.series is sec.segment is None
 
 
 def test_compact_digest_exports_the_same_exact_identities(staged, tmp_path):
@@ -150,7 +152,8 @@ def test_results_and_orders_keep_their_own_filing_identity_despite_routine_wordi
     staged.bse_announcements = [results, order, dict(order, NEWSID="O1_COPY")]
     triage = run_discovery_triage(staged, session_date=DAY, run_id="RUN1")
     assert triage.accounting.raw_items == 3
-    assert triage.accounting.unique_items == triage.accounting.pending_items == 2
+    assert triage.accounting.unique_items == triage.accounting.pending_items == 3
+    assert len({p.event_id for p in triage.pending_items}) == 3
     assert triage.accounting.assessed_items == triage.accounting.routine_items == 0
     pending = {item.attachment: item for item in triage.pending_items}
     assert set(pending) == {"results.pdf", "order.pdf"}

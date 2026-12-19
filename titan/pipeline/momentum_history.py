@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from zipfile import BadZipFile
 
 from titan.common.calendar_gate import IST, _load_calendar_year_metadata, load_exchange_calendar, previous_trading_day
+from titan.common.nse_sources import corporate_action_source
 from titan.features.market_metrics import DailyOhlcvBar, _adjusted_bar, validate_ohlcv_bar
 from titan.features.universe import classify_equity_segment, is_ordinary_equity
 from titan.ingest.bse_bhavcopy import csv_bytes, parse_bse_udiff_bhavcopy
@@ -23,6 +24,8 @@ from titan.ingest.nse_market_data import parse_equity_delivery_csv
 from titan.ingest.reference_data import populate_universe_from_equity_l
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.sop_v3_models import SecurityIdentifier
+from titan.storage.eod_history import session_window
+from titan.storage.eod_support import delivery_rows, staged_supplement
 from titan.storage.nse_historical_identity import identity_master, udiff_name
 
 
@@ -82,7 +85,6 @@ def _verified_copy(raw_dir: Path, archived_dir: Path | None, result: MomentumHis
             raise ValueError("conflicting verified copies at the same acquisition time")
     result.sources.extend(evidence.sources)
     result.gaps.extend(evidence.gaps)
-    result.gaps.extend(failures)
     return value
 
 
@@ -175,7 +177,7 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
         path = folder / "bse_bhavcopy" / f"BhavCopy_BSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv"
         raw = csv_bytes(_source(path, cutoff, root, result, "bse"))
         data = parse_bse_udiff_bhavcopy(raw)
-        # The shared OHLCV parser intentionally defaults a missing group to X. Membership requires raw evidence.
+        # Eligibility requires an explicitly reported exchange group.
         bse_metadata = iter(_csv(raw))
     if not data or any(row.session_date != day.isoformat() for row in data):
         raise ValueError(f"{exchange} empty or mixed-date file")
@@ -232,10 +234,9 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
     events = defaultdict(list)
     raw = _source(path, cutoff, root, result, "ca_feed")
     rec = _json(reference / "fetch_reference_data_summary.json")["fetches"]["ca_feed"]
-    source = urlparse(rec["source_url"])
-    if source.hostname != "www.nseindia.com" or source.path != "/api/corporates-corporateActions":
+    if not corporate_action_source(rec["source_url"]):
         raise ValueError("unverified corporate-action source")
-    query = parse_qs(source.query)
+    query = parse_qs(urlparse(rec["source_url"]).query)
     start, end = [datetime.strptime(query[k][0], "%d-%m-%Y").date() for k in ("from_date", "to_date")]
     reader = _csv(raw)
     needed = {"symbol", "isin", "ca_type", "ex_date", "price_factor", "needs_manual_review"}
@@ -255,8 +256,8 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
         key = row["isin"].strip().upper() or row["symbol"].strip().upper()
         events[key].append((ex, factor))
     result.gaps.append(
-        "Adjustment evidence is limited to the dated NSE equity corporate-action feed; "
-        "BSE-only issuers and capital actions outside that feed lack full adjustment coverage."
+        "NSE adjustments cover the dated equity feed only. BSE-only comparisons require an independently "
+        "verified action-free window. Other actions require review."
     )
     return start, end, events
 
@@ -275,6 +276,88 @@ def _restore_conflicts(archive: Path, staged: StagedSessionData, cutoff: datetim
         for day, issues in receipt["window"].get("conflicts", {}).items()
         for exchange, timestamp in issues.items()
     }
+
+
+def _bse_actions(staged, signal, cutoff, result):
+    """Only prove absence of actions. Never guess an adjustment factor from free text."""
+    run = _json(staged.staging_dir / "ingest_summary.json")
+    if run["date_tag"] != staged.session_date:
+        raise ValueError("wrong BSE action snapshot")
+    records = run["steps"]["bse_data"]["manifest"]["datasets"]
+    rec, = [r for r in records if r["dataset"] == "corporate_actions"]
+    req, = rec["requests"]
+    export, = rec["exports"]
+    item, = [f for f in export["files"] if f["file"] == "corporate_actions.csv"]
+    stamp = datetime.fromisoformat(rec["finished_at"])
+    source = urlparse(req["url"])
+    fields = parse_qs(source.query)
+    start, end = [datetime.strptime(fields[k][0], "%Y%m%d").date() for k in ("Fdate", "TDate")]
+    if (stamp.utcoffset() is None or stamp > cutoff or stamp.astimezone(IST).date().isoformat() != staged.session_date
+            or source.scheme != "https" or source.hostname != "api.bseindia.com"
+            or source.path != "/BseIndiaAPI/api/DefaultData/w" or fields.get("ddlcategorys") != ["E"]
+            or fields.get("scripcode") or fields.get("Purposecode") or fields.get("ddlindustrys")
+            or req["http_status"] != 200 or export["source_url"] != req["url"]
+            or rec["status"] != "VALIDATED_DATED_RECORDS" or rec["window_dates_match"] is not True
+            or rec["requested_report_date"] != staged.session_date or not start <= signal <= end):
+        raise ValueError("incomplete BSE action source")
+    raw = (staged.staging_dir / "bse_data/corporate_actions/corporate_actions.csv").read_bytes()
+    rows = list(_csv(raw))
+    if not rows or len(rows) != export["rows"] or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+        raise ValueError("BSE action checksum or row count mismatch")
+    affected = set()
+    oldest = session_window(signal, 51)[-1]
+    for row in rows:
+        code = row["scrip_code"].strip()
+        ex = datetime.strptime(row["exdate"], "%Y%m%d").date()
+        if not re.fullmatch(r"\d{6}", code) or not row["Purpose"].strip() or not start <= ex <= end:
+            raise ValueError("unidentified BSE action")
+        if oldest < ex <= signal:
+            affected.add(code)
+    result.sources.append("BSE corporate_actions.csv sha256=" + item["sha256"])
+    return start, affected
+
+
+def _bridge_matches(specials, day, newer_day, key, older_close, expected):
+    """Check each leg of an intervening special session without counting its price or volume."""
+    between = sorted(d for d in specials if day < d < newer_day)
+    if not between or not expected:
+        return False
+    close = older_close
+    for d in between:
+        row = specials[d].get(key)
+        if not row or not row[2] or not math.isclose(row[2], close, rel_tol=1e-7, abs_tol=.005):
+            return False
+        close = row[1].close
+    return math.isclose(expected, close, rel_tol=1e-7, abs_tol=.005)
+
+
+def _read_support(archive, signal_day, cutoff, root, result, specials):
+    folder = archive / "support"
+    bridges = {}
+    if not (folder / "available_at").is_file():
+        return None, bridges
+    try:
+        if datetime.fromisoformat((folder / "available_at").read_text()) > cutoff:
+            return None, bridges
+    except (OSError, ValueError, TypeError):
+        result.gaps.append("Invalid supplement cutoff")
+        return None, bridges
+    for text in sorted(specials):
+        special = date.fromisoformat(text)
+        path = folder / text
+        if special >= signal_day or not path.is_dir():
+            continue
+        bridges[special] = {}
+        isins = set()
+        for exchange in ("NSE", "BSE"):
+            try:
+                proof = _Evidence()
+                rows, isins = _daily(path, special, exchange, cutoff, root, proof, isins)
+                bridges[special].update(rows)
+                result.sources.extend(proof.sources)
+            except _READ_ERRORS as exc:
+                result.gaps.append(f"{special} {exchange} special-session evidence unavailable: {exc}")
+    return folder, bridges
 
 
 def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> MomentumHistory:
@@ -310,6 +393,13 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
     except _READ_ERRORS as exc:
         result.gaps.append(f"NSE corporate-action coverage unavailable at cutoff; raw comparisons unverified ({exc})")
         start, end, actions = None, None, defaultdict(list)
+    bse_start, affected = None, set()
+    if (staged.staging_dir / "bse_data/corporate_actions/corporate_actions.csv").is_file():
+        try:
+            bse_start, affected = _bse_actions(staged, signal_day, cutoff, result)
+        except _READ_ERRORS as exc:
+            result.gaps.append(f"BSE action snapshot unavailable: {exc}")
+    support, bridges = _read_support(archive, signal_day, cutoff, root, result, specials)
     open_exchanges = {"NSE", "BSE"}
     active = {}
     newer_close = {}
@@ -324,11 +414,42 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
             if exchange not in open_exchanges:
                 continue
             try:
+                gap = staged.history_health.get("receipts", {}).get(str(day), {}).get(exchange, {}).get("gap")
+                if gap:
+                    raise ValueError(gap)
                 rows, nse_isins = _verified_copy(
                     eod / str(day), archive / exchange / str(day), result,
                     lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence, nse_isins),
                     conflict_at=conflicts.get((str(day), exchange)),
                 )
+                if exchange == "BSE" and (
+                        str(day) in staged.verified_delivery or support or (eod / str(day) / "bse_data/delivery").is_dir()):
+                    name = day.strftime("SCBSEALL%d%m.zip")
+                    try:
+                        health = staged.history_health.get("receipts", {}).get(str(day), {}).get("delivery")
+                        if health and health.get("gap"):
+                            raise ValueError(health["gap"])
+                        if str(day) in staged.verified_delivery:
+                            raw = staged.verified_delivery[str(day)]
+                        elif support and (support / str(day) / name).is_file():
+                            raw = (support / str(day) / name).read_bytes()
+                        else:
+                            raw = staged_supplement(eod / str(day), cutoff)[name]
+                        if health and health["sha256"] != hashlib.sha256(raw).hexdigest():
+                            raise ValueError("BSE delivery evidence changed")
+                        delivery = delivery_rows(raw, day)
+                        result.sources.append(f"{name} sha256={hashlib.sha256(raw).hexdigest()}")
+                        missing = 0
+                        for k, (security, bar, prev) in rows.items():
+                            item = delivery.get(security.ticker)
+                            if item is not None and item[0] == bar.volume:
+                                rows[k] = security, bar.model_copy(update={"deliverable_qty": item[1]}), prev
+                            else:
+                                missing += 1
+                        if missing:
+                            result.gaps.append(f"{day} BSE delivery missing or volume mismatch: {missing}")
+                    except _READ_ERRORS as exc:
+                        result.gaps.append(f"{day} BSE delivery unavailable: {exc}")
                 daily.update(rows)
             except _READ_ERRORS as exc:
                 result.gaps.append(f"{day} {exchange}: {exc}")
@@ -345,7 +466,9 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     continue
                 key = candidates[0]
                 sec, bar, prev = daily[key]
-                verified = bool(start and start <= day <= end and isin in nse_isins)
+                bse_clear = (sec.exchange == "BSE" and start and bse_start and bse_start <= start
+                             and sec.ticker not in affected)
+                verified = bool(start and start <= day <= end and (isin in nse_isins or bse_clear))
                 prev = prev if prev and math.isfinite(prev) and prev > 0 else None
                 listing = MomentumListing(sec, bar, [], prev, verified)
                 if any(ex == day for ex, _ in actions[isin] + actions[sec.ticker]):
@@ -371,14 +494,17 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     transition = [f for event, f in actions[sec.isin] + actions[sec.ticker]
                                   if day < event <= newer_day]
                     if None in transition:
+                        listing.adjustment_verified = False
                         truncated["unverified corporate action"] += 1
                         del active[key]
                         continue
                     factor = math.prod(transition)
                 expected = newer_close[key]
                 # Exchanges can report the previous close on its own basis or restate it on ex-date.
-                if not expected or not any(math.isclose(expected, c, rel_tol=1e-7, abs_tol=.005)
-                                           for c in (bar.close, bar.close * factor)):
+                same_basis = expected and any(math.isclose(expected, c, rel_tol=1e-7, abs_tol=.005)
+                                              for c in (bar.close, bar.close * factor))
+                if not same_basis and not (factor == 1 and _bridge_matches(
+                        bridges, day, newer_day, key, bar.close, expected)):
                     truncated["previous-close basis mismatch"] += 1
                     if not listing.prior:
                         listing.prev_close = None
@@ -392,6 +518,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     if not validate_ohlcv_bar(adjusted).is_valid:
                         raise ValueError("invalid adjusted bar")
                 except (OverflowError, ValueError):
+                    listing.adjustment_verified = False
                     truncated["invalid corporate-action factor"] += 1
                     del active[key]
                     continue

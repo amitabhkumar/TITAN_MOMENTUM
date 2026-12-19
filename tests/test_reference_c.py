@@ -172,7 +172,7 @@ def _sample_decision(
             extension_assessment=extension_assessment,
         ),
         access_status=AccessStatus(
-            label=AccessLabel.NO_KNOWN_CONSTRAINT,
+            label=AccessLabel.NO_KNOWN_CONSTRAINT, checks_complete=True,
             price_band="20%",
             instrument_scope="CASH_EQUITY",
         ),

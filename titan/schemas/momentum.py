@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from titan.schemas.research import MetricIssue
 
 
 class MomentumEvidence(BaseModel):
@@ -16,6 +17,20 @@ class MomentumEvidence(BaseModel):
     history_start: str | None
     history_end: str | None
     adjustment_verified: bool
+    adjustment_status: Literal["Verified", "Provisional", "Unknown"] = "Unknown"
+    issues: list[MetricIssue] = Field(default_factory=list)
+    ma20: float | None = None
+    prior_rise_pct: float | None = None
+    returns: dict[str, float] = Field(default_factory=dict)
+    open: float | None = None
+    high: float | None = None
+    low: float | None = None
+    delivery_shares: int | None = None
+    prior_delivery_sessions: int | None = None
+    mean_volume: float | None = None
+    mean_delivery: float | None = None
+    close_location: float | None = None
+    giveback_pct: float | None = None
     close: float
     previous_close: float | None
     volume: int
@@ -40,6 +55,9 @@ class MomentumEvidence(BaseModel):
 
 class MomentumObservation(BaseModel):
     signal_id: str
+    source_identity: str = ""
+    lineage_id: str = ""
+    version_id: str = ""
     triggers: list[str]
     evidence: MomentumEvidence
 

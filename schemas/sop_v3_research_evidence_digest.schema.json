@@ -1,0 +1,4891 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:titan:sop:v3.0:r1:research_evidence_digest:1.1.0",
+  "title": "sop_v3_research_evidence_digest.json",
+  "$comment": "Phase 2 design for approval. Standalone schema. Apply the semantic checks in TITAN_SOP_V3_Phase_2.html as well as Draft 2020-12 with format validation.",
+  "description": "SOP V3.0 Rev 1 · pp. 1–4, 6–9 · Python evidence snapshot. No new decisions or scores. Every link is local to this digest or pinned by ID and SHA-256.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record_type",
+    "digest_id",
+    "prepared_at",
+    "schema_version",
+    "sop_version",
+    "sop_revision",
+    "run",
+    "continuity",
+    "coverage",
+    "accounting",
+    "completeness",
+    "consequential_pending_event_ids",
+    "recall",
+    "baseline",
+    "warnings",
+    "scheduled_checks",
+    "outstanding_pdfs",
+    "watermarks",
+    "archive",
+    "market_context",
+    "securities",
+    "access",
+    "evidence",
+    "events",
+    "metrics",
+    "candidates",
+    "prior_rejected_theses",
+    "market_movers",
+    "timed_observations",
+    "recall_findings"
+  ],
+  "properties": {
+    "record_type": {
+      "const": "ResearchEvidenceDigest"
+    },
+    "digest_id": {
+      "$ref": "#/$defs/ID"
+    },
+    "prepared_at": {
+      "$ref": "#/$defs/Instant"
+    },
+    "schema_version": {
+      "const": "1.1.0"
+    },
+    "sop_version": {
+      "const": "3.0"
+    },
+    "sop_revision": {
+      "const": 1
+    },
+    "run": {
+      "$ref": "#/$defs/Run"
+    },
+    "continuity": {
+      "$ref": "#/$defs/Continuity"
+    },
+    "coverage": {
+      "$ref": "#/$defs/Coverage"
+    },
+    "accounting": {
+      "$ref": "#/$defs/Counts"
+    },
+    "completeness": {
+      "enum": [
+        "COMPLETE",
+        "PRELIMINARY"
+      ]
+    },
+    "consequential_pending_event_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ID"
+      },
+      "uniqueItems": true
+    },
+    "recall": {
+      "$ref": "#/$defs/RecallLink"
+    },
+    "baseline": {
+      "$ref": "#/$defs/Baseline"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Warning"
+      }
+    },
+    "scheduled_checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ScheduledCheck"
+      }
+    },
+    "outstanding_pdfs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PDFCarry"
+      }
+    },
+    "watermarks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Watermark"
+      },
+      "minItems": 1
+    },
+    "archive": {
+      "$ref": "#/$defs/Archive"
+    },
+    "market_context": {
+      "$ref": "#/$defs/MarketContext"
+    },
+    "securities": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Security"
+      }
+    },
+    "access": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Access"
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Evidence"
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Event"
+      }
+    },
+    "metrics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Metrics"
+      }
+    },
+    "candidates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Candidate"
+      }
+    },
+    "prior_rejected_theses": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/InheritedRejection"
+      }
+    },
+    "market_movers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MarketMover"
+      }
+    },
+    "timed_observations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Observation"
+      }
+    },
+    "recall_findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Fact"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "completeness"
+        ],
+        "properties": {
+          "completeness": {
+            "const": "COMPLETE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "coverage": {
+            "properties": {
+              "eligible": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "valid": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "screened": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gaps": {
+                "maxItems": 0
+              },
+              "routes": {
+                "properties": {
+                  "price_movers": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  },
+                  "unusual_volume": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  },
+                  "delivery_behaviour": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  },
+                  "price_structure": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  },
+                  "company_events": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  },
+                  "ownership_bulk_block": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  },
+                  "broker_research": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  },
+                  "sector_global_cues": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  },
+                  "structural_events": {
+                    "properties": {
+                      "status": {
+                        "const": "Done"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "accounting": {
+            "properties": {
+              "consequential_pending": {
+                "const": 0
+              }
+            }
+          },
+          "consequential_pending_event_ids": {
+            "maxItems": 0
+          },
+          "continuity": {
+            "properties": {
+              "kind": {
+                "not": {
+                  "const": "Gap"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "completeness"
+        ],
+        "properties": {
+          "completeness": {
+            "const": "COMPLETE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "events": {
+            "not": {
+              "contains": {
+                "properties": {
+                  "triage": {
+                    "required": [
+                      "consequential"
+                    ],
+                    "properties": {
+                      "consequential": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "run"
+        ],
+        "properties": {
+          "run": {
+            "properties": {
+              "mode": {
+                "const": "MORNING"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "continuity": {
+            "properties": {
+              "kind": {
+                "not": {
+                  "const": "Independent"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "completeness"
+        ],
+        "properties": {
+          "completeness": {
+            "const": "COMPLETE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "run": {
+            "properties": {
+              "calendar": {
+                "properties": {
+                  "state": {
+                    "const": "Verified"
+                  }
+                }
+              },
+              "universe_snapshot": {
+                "properties": {
+                  "state": {
+                    "const": "Verified"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "ID": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 6 · Opaque, case-sensitive ID in its own namespace. Identity derivation is reserved for Phase 3.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+~-]*$"
+    },
+    "Instant": {
+      "description": "SOP V3.0 Rev 1 · pp. 1–3, 6 · Actual time normalized to IST. Retain original source precision and zone in the audit data.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?\\+05:30$"
+    },
+    "Session": {
+      "description": "SOP V3.0 Rev 1 · pp. 1, 8 · Calendar date in India. Trading-session validity is checked with the dated calendar.",
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "FilePin": {
+      "description": "SOP V3.0 Rev 1 · p. 6 · Persistent immutable object or retrievable revision and lowercase SHA-256 of its exact saved bytes. Never use a mutable latest name as an ID.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "revision_id",
+        "sha256"
+      ],
+      "properties": {
+        "file_id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "revision_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "Dependency": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 5–7 · Material used by this run. A missing or inapplicable input has no fictional file or coverage time.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "file",
+        "as_of",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "Verified",
+            "Missing",
+            "Not applicable"
+          ]
+        },
+        "file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilePin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "as_of": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "const": "Verified"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "file": {
+                "$ref": "#/$defs/FilePin"
+              },
+              "as_of": {
+                "$ref": "#/$defs/Instant"
+              },
+              "reason": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "file": {
+                "type": "null"
+              },
+              "as_of": {
+                "type": "null"
+              },
+              "reason": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Window": {
+      "description": "SOP V3.0 Rev 1 · p. 2 · Inclusive information interval. Overlap is intentional and duplicate observations must be accounted for.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "through"
+      ],
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/Instant"
+        },
+        "through": {
+          "$ref": "#/$defs/Instant"
+        }
+      }
+    },
+    "Run": {
+      "description": "SOP V3.0 Rev 1 · pp. 1, 2, 4, 6–9 · One research run. Freeze after review may occur later. cutoff is the evidence boundary. Scheduled time is never a proxy for observation or publication.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "mode",
+        "purpose",
+        "run_date",
+        "started_at",
+        "cutoff",
+        "window",
+        "target_session",
+        "last_completed_session",
+        "price_session",
+        "session_kind",
+        "calendar",
+        "universe_scope",
+        "universe_snapshot",
+        "prior_run_id",
+        "price_inputs",
+        "cutoff_policy"
+      ],
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "mode": {
+          "enum": [
+            "EVENING",
+            "MORNING",
+            "POST_MARKET",
+            "WEEKLY",
+            "UPDATE",
+            "RECONCILIATION",
+            "SUPPLEMENT"
+          ]
+        },
+        "purpose": {
+          "enum": [
+            "Prospective",
+            "Retrospective"
+          ]
+        },
+        "run_date": {
+          "$ref": "#/$defs/Session"
+        },
+        "started_at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "cutoff": {
+          "$ref": "#/$defs/Instant"
+        },
+        "window": {
+          "$ref": "#/$defs/Window"
+        },
+        "target_session": {
+          "$ref": "#/$defs/Session"
+        },
+        "last_completed_session": {
+          "$ref": "#/$defs/Session"
+        },
+        "price_session": {
+          "$ref": "#/$defs/Session"
+        },
+        "session_kind": {
+          "enum": [
+            "Normal",
+            "Closure",
+            "Special",
+            "Shortened"
+          ]
+        },
+        "calendar": {
+          "$ref": "#/$defs/Dependency",
+          "properties": {
+            "state": {
+              "enum": [
+                "Verified",
+                "Missing"
+              ]
+            }
+          }
+        },
+        "universe_scope": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "universe_snapshot": {
+          "$ref": "#/$defs/Dependency",
+          "properties": {
+            "state": {
+              "enum": [
+                "Verified",
+                "Missing"
+              ]
+            }
+          }
+        },
+        "prior_run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ID"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "price_inputs": {
+          "$ref": "#/$defs/PriceInputs"
+        },
+        "cutoff_policy": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "PriceInputs": {
+      "description": "SOP V3.0 Rev 1 · pp. 1, 4, 8 · Retain per-feed observed dates. No inclusion of the open target session in pre-open signals.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nse_equity",
+        "nse_indices",
+        "bse_equity",
+        "bse_delivery"
+      ],
+      "properties": {
+        "nse_equity": {
+          "$ref": "#/$defs/PriceFeed"
+        },
+        "nse_indices": {
+          "$ref": "#/$defs/PriceFeed"
+        },
+        "bse_equity": {
+          "$ref": "#/$defs/PriceFeed"
+        },
+        "bse_delivery": {
+          "$ref": "#/$defs/PriceFeed"
+        }
+      }
+    },
+    "PriceFeed": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 8 · Official dated feed and receipt. A missing or mismatched feed cannot contribute verified comparisons.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "session",
+        "state",
+        "available_at",
+        "file",
+        "reason"
+      ],
+      "properties": {
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Session"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "enum": [
+            "Final",
+            "Provisional",
+            "Missing",
+            "Quarantined"
+          ]
+        },
+        "available_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilePin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "const": "Final"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "session": {
+                "$ref": "#/$defs/Session"
+              },
+              "available_at": {
+                "$ref": "#/$defs/Instant"
+              },
+              "file": {
+                "$ref": "#/$defs/FilePin"
+              },
+              "reason": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "reason": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "const": "Missing"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "session": {
+                "type": "null"
+              },
+              "available_at": {
+                "type": "null"
+              },
+              "file": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Watermark": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 9 · One entry per source and scope. Preserve prior successful coverage on failure. Confirmed zero rows require a successful receipt.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "watermark_id",
+        "source_name",
+        "scope",
+        "route_keys",
+        "prior_success_through",
+        "overlap_seconds",
+        "requested",
+        "attempted_at",
+        "last_success_through",
+        "status",
+        "receipt",
+        "observations",
+        "gap"
+      ],
+      "properties": {
+        "watermark_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "source_name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "scope": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "route_keys": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "price_movers",
+              "unusual_volume",
+              "delivery_behaviour",
+              "price_structure",
+              "company_events",
+              "ownership_bulk_block",
+              "broker_research",
+              "sector_global_cues",
+              "structural_events"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "prior_success_through": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "overlap_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requested": {
+          "$ref": "#/$defs/Window"
+        },
+        "attempted_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_success_through": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "Done",
+            "Partial",
+            "Unavailable"
+          ]
+        },
+        "receipt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilePin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observations": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "Done"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "attempted_at": {
+                "$ref": "#/$defs/Instant"
+              },
+              "last_success_through": {
+                "$ref": "#/$defs/Instant"
+              },
+              "receipt": {
+                "$ref": "#/$defs/FilePin"
+              },
+              "observations": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gap": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "gap": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "Unavailable"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "observations": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Route": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 9 · Sources resolve through watermark_ids. Record actual coverage and the scoped population. Counts across routes overlap.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "watermark_ids",
+        "window",
+        "scope",
+        "screened",
+        "gaps"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "Done",
+            "Partial",
+            "Unavailable"
+          ]
+        },
+        "watermark_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "window": {
+          "$ref": "#/$defs/Window"
+        },
+        "scope": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "screened": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "Done"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gaps": {
+                "maxItems": 0
+              },
+              "screened": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "gaps": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "Unavailable"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "screened": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "NineRoutes": {
+      "description": "SOP V3.0 Rev 1 · p. 2 · Exactly nine keys. The first four are market data, the next three company evidence and the last two sector and structural research.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "price_movers",
+        "unusual_volume",
+        "delivery_behaviour",
+        "price_structure",
+        "company_events",
+        "ownership_bulk_block",
+        "broker_research",
+        "sector_global_cues",
+        "structural_events"
+      ],
+      "properties": {
+        "price_movers": {
+          "$ref": "#/$defs/Route"
+        },
+        "unusual_volume": {
+          "$ref": "#/$defs/Route"
+        },
+        "delivery_behaviour": {
+          "$ref": "#/$defs/Route"
+        },
+        "price_structure": {
+          "$ref": "#/$defs/Route"
+        },
+        "company_events": {
+          "$ref": "#/$defs/Route"
+        },
+        "ownership_bulk_block": {
+          "$ref": "#/$defs/Route"
+        },
+        "broker_research": {
+          "$ref": "#/$defs/Route"
+        },
+        "sector_global_cues": {
+          "$ref": "#/$defs/Route"
+        },
+        "structural_events": {
+          "$ref": "#/$defs/Route"
+        }
+      }
+    },
+    "Coverage": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 6 · Population counts refer to the declared listing universe. Missing denominators remain null and explained. This snapshot is identical in both records.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eligible",
+        "valid",
+        "screened",
+        "routes",
+        "gaps"
+      ],
+      "properties": {
+        "eligible": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "screened": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "routes": {
+          "$ref": "#/$defs/NineRoutes"
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "eligible"
+            ],
+            "properties": {
+              "eligible": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gaps": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "valid"
+            ],
+            "properties": {
+              "valid": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gaps": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "screened"
+            ],
+            "properties": {
+              "screened": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gaps": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Counts": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 6 · raw includes overlap and carried observations in the normalized audit index. duplicates are excess copies. Count distinct event IDs and count candidate cases separately.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "raw",
+        "duplicates",
+        "unique",
+        "routine",
+        "assessed",
+        "pending",
+        "consequential_pending",
+        "candidates"
+      ],
+      "properties": {
+        "raw": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duplicates": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unique": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "routine": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "assessed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "consequential_pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "candidates": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Parent": {
+      "description": "SOP V3.0 Rev 1 · pp. 4, 6, 9 · Frozen ledger and run pin. Resolve every referenced ledger to its original immutable file. A decision reference is always paired with its parent ledger.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ledger_id",
+        "run_id",
+        "ledger_file"
+      ],
+      "properties": {
+        "ledger_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "run_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "ledger_file": {
+          "$ref": "#/$defs/FilePin"
+        }
+      }
+    },
+    "DecisionRef": {
+      "description": "SOP V3.0 Rev 1 · pp. 4, 6 · The decision resolves within a pinned parent, never by symbol.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ledger_id",
+        "decision_id"
+      ],
+      "properties": {
+        "ledger_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "decision_id": {
+          "$ref": "#/$defs/ID"
+        }
+      }
+    },
+    "Continuity": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 4, 6, 10 · State the relationship explicitly. A new standalone report with missing history may disclose a gap, never masquerade as a resolved update.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "parents",
+        "reason"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "Independent",
+            "Linked",
+            "Delta",
+            "Correction",
+            "Gap"
+          ]
+        },
+        "parents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Parent"
+          }
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "Linked",
+                  "Delta",
+                  "Correction"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "parents": {
+                "minItems": 1
+              },
+              "reason": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "Independent"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "parents": {
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "Gap"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RecallLink": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 5–7 · The cited summary can cover earlier sessions. Its exact source run, through-session, file revision and digest are pinned. Missing data must remain visible.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filename",
+        "summary",
+        "source_run_id",
+        "through_session",
+        "open_investigation_ids",
+        "open_warning_ids"
+      ],
+      "properties": {
+        "filename": {
+          "const": "sop_v3_recall_summary.json"
+        },
+        "summary": {
+          "$ref": "#/$defs/Dependency",
+          "properties": {
+            "state": {
+              "enum": [
+                "Verified",
+                "Missing"
+              ]
+            }
+          }
+        },
+        "source_run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ID"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "through_session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Session"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "open_investigation_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "open_warning_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "summary"
+            ],
+            "properties": {
+              "summary": {
+                "properties": {
+                  "state": {
+                    "const": "Verified"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "source_run_id": {
+                "$ref": "#/$defs/ID"
+              },
+              "through_session": {
+                "$ref": "#/$defs/Session"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "source_run_id": {
+                "type": "null"
+              },
+              "through_session": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Baseline": {
+      "description": "SOP V3.0 Rev 1 · pp. 6–8 · Reference the pre-outcome snapshot for this comparison. Sides are separate, in order, and list identifiers resolve in the baseline snapshot. No backfilling.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot",
+        "cutoff",
+        "frozen_at",
+        "positive_listing_ids",
+        "negative_listing_ids",
+        "gaps"
+      ],
+      "properties": {
+        "snapshot": {
+          "$ref": "#/$defs/Dependency"
+        },
+        "cutoff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "frozen_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "positive_listing_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "negative_listing_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "snapshot"
+            ],
+            "properties": {
+              "snapshot": {
+                "properties": {
+                  "state": {
+                    "const": "Verified"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "cutoff": {
+                "$ref": "#/$defs/Instant"
+              },
+              "frozen_at": {
+                "$ref": "#/$defs/Instant"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "cutoff": {
+                "type": "null"
+              },
+              "frozen_at": {
+                "type": "null"
+              },
+              "positive_listing_ids": {
+                "maxItems": 0
+              },
+              "negative_listing_ids": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Warning": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 4, 6 · Carry original warning ID and text across reports. Closure requires a dated reason and evidence. Prior decisions can share an issuer warning.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "warning_id",
+        "listing_id",
+        "event_ids",
+        "raised_at",
+        "text",
+        "origin_decision",
+        "state",
+        "closed_at",
+        "closure_reason",
+        "closure_evidence_ids"
+      ],
+      "properties": {
+        "warning_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "listing_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ID"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "event_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "raised_at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "text": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "origin_decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "enum": [
+            "Open",
+            "Closed"
+          ]
+        },
+        "closed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "closure_reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "closure_evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "const": "Closed"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "closed_at": {
+                "$ref": "#/$defs/Instant"
+              },
+              "closure_reason": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "closure_evidence_ids": {
+                "minItems": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "closed_at": {
+                "type": "null"
+              },
+              "closure_reason": {
+                "type": "null"
+              },
+              "closure_evidence_ids": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ScheduledCheck": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 4, 10 · Scheduled item and check result. A past time without reviewed contents requires the exact SOP status. No assumption of occurrence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "check_id",
+        "listing_id",
+        "event_ids",
+        "description",
+        "scheduled_at",
+        "checked_at",
+        "status",
+        "evidence_ids",
+        "next_check"
+      ],
+      "properties": {
+        "check_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "listing_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "event_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "scheduled_at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "checked_at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "status": {
+          "enum": [
+            "Upcoming",
+            "Reviewed",
+            "Postponed",
+            "Cancelled",
+            "scheduled time passed; commentary unreviewed"
+          ]
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "next_check": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "Security": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 6, 8 · An opaque listing ID can anchor an unresolved record without creating a false ISIN. Keep series and venues separate. Verify identity on the stated date.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "listing_id",
+        "issuer_id",
+        "issuer_name",
+        "isin",
+        "exchange",
+        "ticker",
+        "scrip_code",
+        "series",
+        "segment",
+        "identity_state",
+        "identity_as_of",
+        "identity_evidence_ids",
+        "identity_gap"
+      ],
+      "properties": {
+        "listing_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "issuer_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ID"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "issuer_name": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "isin": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exchange": {
+          "anyOf": [
+            {
+              "enum": [
+                "NSE",
+                "BSE"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ticker": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scrip_code": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "series": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "segment": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "identity_state": {
+          "enum": [
+            "Verified",
+            "Partial",
+            "Unresolved",
+            "Conflict"
+          ]
+        },
+        "identity_as_of": {
+          "$ref": "#/$defs/Session"
+        },
+        "identity_evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "identity_gap": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "identity_state"
+            ],
+            "properties": {
+              "identity_state": {
+                "const": "Verified"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "issuer_id": {
+                "$ref": "#/$defs/ID"
+              },
+              "issuer_name": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "isin": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "exchange": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "series": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "identity_evidence_ids": {
+                "minItems": 1
+              },
+              "identity_gap": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "identity_gap": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "identity_state": {
+                "const": "Verified"
+              }
+            }
+          },
+          "then": {
+            "anyOf": [
+              {
+                "properties": {
+                  "ticker": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "scrip_code": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "Access": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 4, 9 · Exact target-session instrument assessment. Unknown is the fallback if verification is incomplete. A verified prohibition can establish Unavailable independently.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "access_id",
+        "listing_id",
+        "target_session",
+        "instrument",
+        "label",
+        "checks_complete",
+        "checked_at",
+        "effective_date",
+        "notice_evidence_ids",
+        "band",
+        "surveillance_stage",
+        "session_permission",
+        "reason",
+        "open_checks"
+      ],
+      "properties": {
+        "access_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "listing_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "target_session": {
+          "$ref": "#/$defs/Session"
+        },
+        "instrument": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "label": {
+          "enum": [
+            "No known special constraint",
+            "Constrained",
+            "Unavailable",
+            "Unknown"
+          ]
+        },
+        "checks_complete": {
+          "type": "boolean"
+        },
+        "checked_at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "effective_date": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Session"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "notice_evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "band": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "surveillance_stage": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session_permission": {
+          "enum": [
+            "Permitted",
+            "Restricted",
+            "Not permitted",
+            "Unknown"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "open_checks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "label"
+            ],
+            "properties": {
+              "label": {
+                "const": "No known special constraint"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "checks_complete": {
+                "const": true
+              },
+              "effective_date": {
+                "$ref": "#/$defs/Session"
+              },
+              "notice_evidence_ids": {
+                "minItems": 1
+              },
+              "session_permission": {
+                "const": "Permitted"
+              },
+              "open_checks": {
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "label"
+            ],
+            "properties": {
+              "label": {
+                "const": "Unknown"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "checks_complete": {
+                "const": false
+              },
+              "session_permission": {
+                "const": "Unknown"
+              },
+              "open_checks": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "label"
+            ],
+            "properties": {
+              "label": {
+                "const": "Unavailable"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "session_permission": {
+                "const": "Not permitted"
+              },
+              "notice_evidence_ids": {
+                "minItems": 1
+              },
+              "effective_date": {
+                "$ref": "#/$defs/Session"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "label"
+            ],
+            "properties": {
+              "label": {
+                "const": "Constrained"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "notice_evidence_ids": {
+                "minItems": 1
+              },
+              "effective_date": {
+                "$ref": "#/$defs/Session"
+              },
+              "session_permission": {
+                "enum": [
+                  "Permitted",
+                  "Restricted"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "checks_complete"
+            ],
+            "properties": {
+              "checks_complete": {
+                "const": false
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "label": {
+                "enum": [
+                  "Unknown",
+                  "Constrained",
+                  "Unavailable"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Evidence": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 3, 6 · Traceable source or dated calculation. Use the best level actually read. A link or downloaded body alone never establishes a completed assessment.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "evidence_id",
+        "watermark_id",
+        "source_name",
+        "source_record_id",
+        "source_url",
+        "source_date",
+        "read_level",
+        "locator",
+        "retrieved_at",
+        "available_at",
+        "archive_ref",
+        "gap"
+      ],
+      "properties": {
+        "evidence_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "watermark_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "source_name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "source_record_id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "source_url": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https?://[^\\s]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_date": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Session"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "read_level": {
+          "enum": [
+            "Original read",
+            "Report read",
+            "Headline only",
+            "Unavailable"
+          ]
+        },
+        "locator": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retrieved_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "available_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "archive_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilePin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "read_level"
+            ],
+            "properties": {
+              "read_level": {
+                "const": "Unavailable"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gap": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "retrieved_at": {
+                "$ref": "#/$defs/Instant"
+              },
+              "available_at": {
+                "$ref": "#/$defs/Instant"
+              },
+              "locator": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "source_url"
+            ],
+            "properties": {
+              "source_url": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gap": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "read_level": {
+                "enum": [
+                  "Original read",
+                  "Report read",
+                  "Headline only"
+                ]
+              }
+            }
+          },
+          "then": {
+            "anyOf": [
+              {
+                "properties": {
+                  "source_url": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "archive_ref": {
+                    "$ref": "#/$defs/FilePin"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "Fact": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 6 · Atomic, sourced observation. Value can be text or numeric. Preserve units, period, scale, entity scope and currency where applicable.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value",
+        "units",
+        "period",
+        "entity_scope",
+        "evidence_ids"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "units": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "period": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entity_scope": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "Deal": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 3, 9 · One disclosed side per observation. Keep original price precision. Buyer or seller is not a forecast. Use separate evidence for economic ownership.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "trade_date",
+        "client",
+        "counterparty",
+        "side",
+        "quantity_shares",
+        "price_inr",
+        "value_inr",
+        "value_basis",
+        "evidence_ids"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "Bulk",
+            "Block"
+          ]
+        },
+        "trade_date": {
+          "$ref": "#/$defs/Session"
+        },
+        "client": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "counterparty": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "side": {
+          "enum": [
+            "BUY",
+            "SELL",
+            "Unknown"
+          ]
+        },
+        "quantity_shares": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "price_inr": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "value_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value_basis": {
+          "enum": [
+            "Reported",
+            "Derived",
+            "Missing"
+          ]
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "value_basis"
+            ],
+            "properties": {
+              "value_basis": {
+                "const": "Missing"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "value_inr": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "value_inr": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Pending": {
+      "description": "SOP V3.0 Rev 1 · pp. 2–4, 6 · Core assessment is unfinished. Link to issuer, public time and source via event_id. State a specific question, relevance and checkpoint, including for each consequential item.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "consequential",
+        "priority",
+        "exact_question",
+        "why_it_matters",
+        "next_checkpoint"
+      ],
+      "properties": {
+        "status": {
+          "const": "pending"
+        },
+        "consequential": {
+          "type": "boolean"
+        },
+        "priority": {
+          "enum": [
+            "Priority",
+            "Standard"
+          ]
+        },
+        "exact_question": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "why_it_matters": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "next_checkpoint": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "Routine": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 6 · An event-specific routine rationale with source evidence. Never infer immateriality from an unread potentially material title.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "specific_reason",
+        "evidence_ids"
+      ],
+      "properties": {
+        "status": {
+          "const": "routine"
+        },
+        "specific_reason": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "PriorAssessment": {
+      "description": "SOP V3.0 Rev 1 · pp. 2–4, 6 · Only an existing sourced assessment can be carried into evidence as assessed. Revalidate its applicability before reuse.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "parent",
+        "verified_at",
+        "evidence_ids"
+      ],
+      "properties": {
+        "status": {
+          "const": "assessed"
+        },
+        "parent": {
+          "$ref": "#/$defs/DecisionRef"
+        },
+        "verified_at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "Event": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 3, 6, 9 · One unique research item, including dated technical or sector signals. linked listing_ids may be empty while identity is unresolved or market-wide. Times remain independent.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "lineage_id",
+        "version_id",
+        "supersedes_version_id",
+        "kind",
+        "route_keys",
+        "listing_ids",
+        "source_identity",
+        "summary",
+        "occurrence_at",
+        "earliest_public_at",
+        "public_time_state",
+        "detected_at",
+        "signal_session",
+        "observed_at",
+        "evidence_ids",
+        "facts",
+        "deal",
+        "triage"
+      ],
+      "properties": {
+        "event_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "lineage_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "version_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "supersedes_version_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ID"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "enum": [
+            "Release",
+            "Deal",
+            "Technical signal",
+            "Sector signal",
+            "Other event"
+          ]
+        },
+        "route_keys": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "price_movers",
+              "unusual_volume",
+              "delivery_behaviour",
+              "price_structure",
+              "company_events",
+              "ownership_bulk_block",
+              "broker_research",
+              "sector_global_cues",
+              "structural_events"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "listing_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "source_identity": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "summary": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "occurrence_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "earliest_public_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "public_time_state": {
+          "enum": [
+            "Known",
+            "Unknown",
+            "N/A"
+          ]
+        },
+        "detected_at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "signal_session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Session"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "facts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Fact"
+          }
+        },
+        "deal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Deal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "triage": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Routine"
+            },
+            {
+              "$ref": "#/$defs/Pending"
+            },
+            {
+              "$ref": "#/$defs/PriorAssessment"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "Deal"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "deal": {
+                "$ref": "#/$defs/Deal"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "deal": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "Technical signal",
+                  "Sector signal"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "signal_session": {
+                "$ref": "#/$defs/Session"
+              },
+              "observed_at": {
+                "$ref": "#/$defs/Instant"
+              },
+              "public_time_state": {
+                "const": "N/A"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "public_time_state": {
+                "enum": [
+                  "Known",
+                  "Unknown"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "public_time_state"
+            ],
+            "properties": {
+              "public_time_state": {
+                "const": "Known"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "earliest_public_at": {
+                "$ref": "#/$defs/Instant"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "earliest_public_at": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Rejection": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 4, 9, 10 · Specific invalidated or unsupported thesis, reasoning and disconfirming evidence. Capacity, low RVOL and missing optional context are not rejection causes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason_code",
+        "premise",
+        "why_invalid_or_unsupported",
+        "evidence_ids"
+      ],
+      "properties": {
+        "reason_code": {
+          "enum": [
+            "Wrong issuer",
+            "Contradicted premise",
+            "Unsupported premise",
+            "Uncorrectable false premise"
+          ]
+        },
+        "premise": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "why_invalid_or_unsupported": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "InheritedRejection": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 4, 6 · Only sourced historical decisions appear here. A separate live thesis for the same issuer remains independent.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parent",
+        "event_ids",
+        "rejection"
+      ],
+      "properties": {
+        "parent": {
+          "$ref": "#/$defs/DecisionRef"
+        },
+        "event_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "rejection": {
+          "$ref": "#/$defs/Rejection"
+        }
+      }
+    },
+    "Candidate": {
+      "description": "SOP V3.0 Rev 1 · pp. 2–4, 6, 9 · Unranked evidence case. Multiple items may support a case. Preserve contrary evidence, gaps and alternate cases. An ID here grants no forecast credit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate_id",
+        "listing_id",
+        "event_ids",
+        "route",
+        "what_changed",
+        "support_evidence_ids",
+        "opposing_evidence_ids",
+        "open_questions",
+        "metric_snapshot_id",
+        "access_id",
+        "warning_ids",
+        "scheduled_check_ids",
+        "context_event_ids"
+      ],
+      "properties": {
+        "candidate_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "listing_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "event_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "route": {
+          "enum": [
+            "Event",
+            "Momentum",
+            "Hybrid"
+          ]
+        },
+        "what_changed": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "support_evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "opposing_evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "open_questions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "uniqueItems": true
+        },
+        "metric_snapshot_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ID"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "access_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "warning_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "scheduled_check_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        },
+        "context_event_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "MarketContext": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 3, 8 · Named index, sector, breadth, volatility, global or structural observations. State missing components separately.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "as_of",
+        "observations",
+        "gaps"
+      ],
+      "properties": {
+        "as_of": {
+          "$ref": "#/$defs/Instant"
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Fact"
+          }
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "uniqueItems": true
+        },
+        "route8": {
+          "$ref": "#/$defs/Route8"
+        }
+      }
+    },
+    "Values": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 8 · Only usable measures. Every null requires a matching issue. Percentages use 1 = 1 percent. Ratios and close location are dimensionless. Count only comparable sessions.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "open_inr",
+        "high_inr",
+        "low_inr",
+        "close_inr",
+        "previous_close_inr",
+        "ma20_inr",
+        "ma50_inr",
+        "prior_high20_inr",
+        "prior_low20_inr",
+        "prior_high50_inr",
+        "prior_low50_inr",
+        "return_1_pct",
+        "return_2_pct",
+        "return_3_pct",
+        "return_5_pct",
+        "return_20_pct",
+        "ma20_distance_pct",
+        "ma50_distance_pct",
+        "giveback_pct",
+        "volume_shares",
+        "delivery_shares",
+        "prior_volume_sessions",
+        "prior_delivery_sessions",
+        "prior_range_sessions",
+        "close_sessions_including_signal",
+        "reported_turnover_inr",
+        "proxy_turnover_inr",
+        "prior20_mean_volume_shares",
+        "prior20_mean_delivery_shares",
+        "delivery_vs_prior20_ratio",
+        "rvol20",
+        "breakout20",
+        "breakdown20",
+        "breakout50",
+        "breakdown50",
+        "delivery_pct",
+        "close_location"
+      ],
+      "properties": {
+        "open_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "high_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "low_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "close_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "previous_close_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ma20_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ma50_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_high20_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_low20_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_high50_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_low50_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "return_1_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "return_2_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "return_3_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "return_5_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "return_20_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ma20_distance_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ma50_distance_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "giveback_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "volume_shares": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "delivery_shares": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_volume_sessions": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_delivery_sessions": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior_range_sessions": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "close_sessions_including_signal": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reported_turnover_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proxy_turnover_inr": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior20_mean_volume_shares": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prior20_mean_delivery_shares": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "delivery_vs_prior20_ratio": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rvol20": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "breakout20": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "breakdown20": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "breakout50": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "breakdown50": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "delivery_pct": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "close_location": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "prior_volume_sessions"
+            ],
+            "properties": {
+              "prior_volume_sessions": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 19
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rvol20": {
+                "type": "null"
+              },
+              "prior20_mean_volume_shares": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "prior_delivery_sessions"
+            ],
+            "properties": {
+              "prior_delivery_sessions": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 19
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "delivery_vs_prior20_ratio": {
+                "type": "null"
+              },
+              "prior20_mean_delivery_shares": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "close_sessions_including_signal"
+            ],
+            "properties": {
+              "close_sessions_including_signal": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 19
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "ma20_inr": {
+                "type": "null"
+              },
+              "ma20_distance_pct": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "prior_range_sessions"
+            ],
+            "properties": {
+              "prior_range_sessions": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 19
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "prior_high20_inr": {
+                "type": "null"
+              },
+              "prior_low20_inr": {
+                "type": "null"
+              },
+              "breakout20": {
+                "type": "null"
+              },
+              "breakdown20": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "close_sessions_including_signal"
+            ],
+            "properties": {
+              "close_sessions_including_signal": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 49
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "ma50_inr": {
+                "type": "null"
+              },
+              "ma50_distance_pct": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "prior_range_sessions"
+            ],
+            "properties": {
+              "prior_range_sessions": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 49
+                  }
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "prior_high50_inr": {
+                "type": "null"
+              },
+              "prior_low50_inr": {
+                "type": "null"
+              },
+              "breakout50": {
+                "type": "null"
+              },
+              "breakdown50": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "prior20_mean_volume_shares"
+            ],
+            "properties": {
+              "prior20_mean_volume_shares": {
+                "enum": [
+                  null,
+                  0
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rvol20": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "prior20_mean_delivery_shares"
+            ],
+            "properties": {
+              "prior20_mean_delivery_shares": {
+                "enum": [
+                  null,
+                  0
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "delivery_vs_prior20_ratio": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "volume_shares"
+            ],
+            "properties": {
+              "volume_shares": {
+                "enum": [
+                  null,
+                  0
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "delivery_pct": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "MetricIssue": {
+      "description": "SOP V3.0 Rev 1 · p. 8 · Group the exact affected keys by explanation. Quarantine only the dependent numbers. Retain independent valid observations.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fields",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "open_inr",
+              "high_inr",
+              "low_inr",
+              "close_inr",
+              "previous_close_inr",
+              "ma20_inr",
+              "ma50_inr",
+              "prior_high20_inr",
+              "prior_low20_inr",
+              "prior_high50_inr",
+              "prior_low50_inr",
+              "return_1_pct",
+              "return_2_pct",
+              "return_3_pct",
+              "return_5_pct",
+              "return_20_pct",
+              "ma20_distance_pct",
+              "ma50_distance_pct",
+              "giveback_pct",
+              "volume_shares",
+              "delivery_shares",
+              "prior_volume_sessions",
+              "prior_delivery_sessions",
+              "prior_range_sessions",
+              "close_sessions_including_signal",
+              "reported_turnover_inr",
+              "proxy_turnover_inr",
+              "prior20_mean_volume_shares",
+              "prior20_mean_delivery_shares",
+              "delivery_vs_prior20_ratio",
+              "rvol20",
+              "breakout20",
+              "breakdown20",
+              "breakout50",
+              "breakdown50",
+              "delivery_pct",
+              "close_location"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "status": {
+          "enum": [
+            "Missing",
+            "Provisional",
+            "Quarantined",
+            "N/A"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "RelativeReturn": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 8 · Identically dated comparison. Excess is the stock return minus comparator return in percentage points.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sessions",
+        "start_session",
+        "end_session",
+        "comparator_pct",
+        "excess_pp",
+        "gap"
+      ],
+      "properties": {
+        "sessions": {
+          "enum": [
+            1,
+            3,
+            5,
+            20
+          ]
+        },
+        "start_session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Session"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "end_session": {
+          "$ref": "#/$defs/Session"
+        },
+        "comparator_pct": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "excess_pp": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "gap"
+            ],
+            "properties": {
+              "gap": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "start_session": {
+                "$ref": "#/$defs/Session"
+              },
+              "comparator_pct": {
+                "type": "number"
+              },
+              "excess_pp": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Comparison": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 8 · Matched benchmark, sector or peer data. Include 1, 3, 5 and 20 session slots, with explicit gaps when unavailable.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "name",
+        "peer_listing_id",
+        "evidence_ids",
+        "returns",
+        "peer_results_status"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "Index",
+            "Sector",
+            "Peer"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "peer_listing_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ID"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "returns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RelativeReturn"
+          },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "peer_results_status": {
+          "enum": [
+            "Reviewed",
+            "Missing",
+            "N/A"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "Peer"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "peer_listing_id": {
+                "$ref": "#/$defs/ID"
+              },
+              "peer_results_status": {
+                "enum": [
+                  "Reviewed",
+                  "Missing"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "peer_listing_id": {
+                "type": "null"
+              },
+              "peer_results_status": {
+                "const": "N/A"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Metrics": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 3, 8 · One exchange, series and comparable adjustment basis per dated snapshot. Name the listing for every metric. Do not embed raw daily bars for historical windows.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "listing_id",
+        "signal_session",
+        "as_of",
+        "evidence_ids",
+        "adjustment_status",
+        "adjustment_basis",
+        "values",
+        "issues",
+        "sector",
+        "sector_status",
+        "peer_status",
+        "comparisons",
+        "context_gaps"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "listing_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "signal_session": {
+          "$ref": "#/$defs/Session"
+        },
+        "as_of": {
+          "$ref": "#/$defs/Instant"
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "adjustment_status": {
+          "enum": [
+            "Verified",
+            "Provisional",
+            "Unknown"
+          ]
+        },
+        "adjustment_basis": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "values": {
+          "$ref": "#/$defs/Values"
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MetricIssue"
+          }
+        },
+        "sector": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sector_status": {
+          "enum": [
+            "Verified",
+            "Partial",
+            "Missing"
+          ]
+        },
+        "peer_status": {
+          "enum": [
+            "Verified",
+            "Partial",
+            "Missing"
+          ]
+        },
+        "comparisons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Comparison"
+          }
+        },
+        "context_gaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "sector_status"
+            ],
+            "properties": {
+              "sector_status": {
+                "const": "Verified"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "sector": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "context_gaps": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "peer_status"
+            ],
+            "properties": {
+              "peer_status": {
+                "const": "Verified"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "comparisons": {
+                "minItems": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "context_gaps": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Archive": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 6, 8 · Reference addressable, hashed artifacts. An empty audit manifest must positively establish zero rows. Carry explicit gaps for unavailable optional history.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "raw_index",
+        "research_queue",
+        "quantitative_history",
+        "universe_metrics",
+        "source_receipts"
+      ],
+      "properties": {
+        "raw_index": {
+          "$ref": "#/$defs/FilePin"
+        },
+        "research_queue": {
+          "$ref": "#/$defs/FilePin"
+        },
+        "quantitative_history": {
+          "$ref": "#/$defs/Dependency"
+        },
+        "universe_metrics": {
+          "$ref": "#/$defs/Dependency"
+        },
+        "source_receipts": {
+          "$ref": "#/$defs/FilePin"
+        },
+        "route8": {
+          "$ref": "#/$defs/FilePin"
+        },
+        "route8_master": {
+          "$ref": "#/$defs/FilePin"
+        },
+        "external": {
+          "$ref": "#/$defs/FilePin"
+        }
+      },
+      "dependentRequired": {
+        "route8": [
+          "route8_master"
+        ],
+        "route8_master": [
+          "route8"
+        ]
+      }
+    },
+    "PDFCarry": {
+      "description": "SOP V3.0 Rev 1 · pp. 6, 10 · Prior outstanding delivery at the evidence cutoff. Preserve an immutable identifier and actionable delivery state.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "original_file",
+        "status",
+        "saved_pdf",
+        "reason"
+      ],
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "original_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilePin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "Pending",
+            "Saved",
+            "Failed"
+          ]
+        },
+        "saved_pdf": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilePin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "const": "Saved"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "saved_pdf": {
+                "$ref": "#/$defs/FilePin"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "MarketMover": {
+      "description": "SOP V3.0 Rev 1 · pp. 2, 5, 8 · Descriptive market observations with a listing and exact metrics. The displayed mover set cannot limit candidate discovery or determine decision rank.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "listing_id",
+        "metric_snapshot_id",
+        "observations"
+      ],
+      "properties": {
+        "listing_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "metric_snapshot_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "Gainer",
+              "Loser",
+              "Volume",
+              "Delivery",
+              "Structure",
+              "Turnover",
+              "Other"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "Observation": {
+      "description": "SOP V3.0 Rev 1 · pp. 3, 4, 8 · Timed observation for a later update, with synchronized inputs. Native filing times stay in Event. No synthetic Indian pre-open data at 08:30.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "listing_id",
+        "observed_at",
+        "phase",
+        "basis",
+        "evidence_ids",
+        "details"
+      ],
+      "properties": {
+        "listing_id": {
+          "$ref": "#/$defs/ID"
+        },
+        "observed_at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "phase": {
+          "enum": [
+            "Pre-open",
+            "Open market",
+            "Post-close"
+          ]
+        },
+        "basis": {
+          "enum": [
+            "Indicative",
+            "Matched",
+            "Traded",
+            "Official close"
+          ]
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ID"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "details": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "phase"
+            ],
+            "properties": {
+              "phase": {
+                "const": "Pre-open"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "basis": {
+                "enum": [
+                  "Indicative",
+                  "Matched"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Route8": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "current_paths": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mapped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "operating_pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unknown_identities": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "incomplete_optional_20": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "comparison_coverage_135": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "day": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "Unavailable",
+            "Partial",
+            "Done"
+          ]
+        },
+        "as_of": {
+          "$ref": "#/$defs/Instant"
+        },
+        "scheduled": {
+          "$ref": "#/$defs/Instant"
+        },
+        "verified_through": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "market": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          }
+        },
+        "reference": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reference_day": {
+          "type": "string",
+          "format": "date"
+        },
+        "reference_scope": {
+          "type": "string"
+        },
+        "reference_available": {
+          "$ref": "#/$defs/Instant"
+        },
+        "context_file": {
+          "type": "string",
+          "pattern": "^sop_v3_route8_[a-z0-9_]+[.]json$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "sector_changes_1d": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "work": {
+          "type": "object",
+          "properties": {
+            "price_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "listings": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "indices": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "comparisons": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "breadth": {
+          "type": "object",
+          "properties": {
+            "advances": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "declines": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "eligible": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "scope": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "classification_review_counts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "peer_basis": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "status",
+        "as_of",
+        "day",
+        "mapped",
+        "verified_through",
+        "gaps"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "Partial",
+                  "Done"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "current_paths",
+              "mapped",
+              "required",
+              "missing",
+              "operating_pending",
+              "unknown_identities",
+              "incomplete_optional_20",
+              "comparison_coverage_135",
+              "day",
+              "status",
+              "as_of",
+              "scheduled",
+              "verified_through",
+              "gaps",
+              "market",
+              "reference",
+              "reference_day",
+              "reference_scope",
+              "reference_available",
+              "context_file",
+              "sha256",
+              "sector_changes_1d",
+              "work",
+              "breadth",
+              "classification_review_counts",
+              "peer_basis"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "Done"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gaps": {
+                "maxItems": 0
+              },
+              "missing": {
+                "const": 0
+              },
+              "operating_pending": {
+                "const": 0
+              },
+              "unknown_identities": {
+                "const": 0
+              },
+              "verified_through": {
+                "$ref": "#/$defs/Instant"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

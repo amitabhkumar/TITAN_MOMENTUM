@@ -123,15 +123,15 @@ def test_formal_morning_freezes_only_cutoff_eligible_original_review(tmp_path, m
     digest = json.loads((processed / "sop_v3_latest_session_digest.json").read_text())
     for output in (report, digest["triage_summary"]):
         assert output["accounting"]["unique_items"] == 1
-        assert output["accounting"]["assessed_items"] == int(credited)
-        assert output["accounting"]["pending_items"] == int(not credited)
+        assert output["accounting"]["assessed_items"] == 0
+        assert output["accounting"]["pending_items"] == 1
+        assert not output["flagged_decisions"] and not output["headline_decisions"]
+        [pending] = output["pending_items"]
+        assert pending["source_record_id"] == REVIEW["news_id"] and pending["is_consequential"]
+        assert output["accounting"]["candidate_signals_separate"] == 1
+        assert bool(pending["provenance"]["reviewed_at"]) == credited
         if credited:
-            [card] = output["flagged_decisions"]
-            assert card["extension_review"]["prior_rise_pct"] is None
-            assert "Unavailable" in card["prior_price_response"] and "+0.00%" not in card["prior_price_response"]
             for key in ("news_id", "attachment", "document_locator", "verified_facts"):
-                assert REVIEW[key] in card["verified_facts"]
+                assert REVIEW[key] in pending["review_evidence"]["verified_facts"]
         else:
-            [pending] = output["pending_items"]
-            assert pending["source_record_id"] == REVIEW["news_id"] and pending["is_consequential"]
-            assert output["accounting"]["candidate_signals_separate"] == 0
+            assert pending["review_evidence"] == {}

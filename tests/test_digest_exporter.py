@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from pathlib import Path
 
@@ -52,7 +53,10 @@ def _seed_morning_staging(staging_root: Path, session_date: str = "2026-12-07") 
         encoding="utf-8",
     )
     (run_dir / "nse_deals" / "manifest.json").write_text(
-        json.dumps({"datasets": [{"dataset": "block_deals", "requested_date": "2026-12-04"}]}),
+        json.dumps({"finished_at": "2026-12-07T07:30:00+05:30", "datasets": [{
+            "dataset": "block_deals", "requested_date": "2026-12-04",
+            "sha256": sha256((run_dir / "nse_deals/block_deals_04122026.csv").read_bytes()).hexdigest(),
+        }]}),
         encoding="utf-8",
     )
     (run_dir / "nse_reports" / "security_access_evidence.json").write_text(
@@ -198,7 +202,7 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     assert band_row["from_band"] == "20"
     assert band_row["to_band"] == "10"
 
-    # BSE announcement resolved 'Infosys Ltd' -> 'INFY' + sector + access_label
+    # No name-only match without evidence tying the scrip to an eligible listing.
     assert ev["bse_announcements"]["total_raw"] == 2
     assert ev["bse_announcements"]["total_unique"] == 1
     evidence = ev["bse_announcements"]["acquisition"]
@@ -206,16 +210,17 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     event_route = next(r for r in digest["routes_coverage"] if r["route_id"] == 5)
     assert event_route["status"] == "Partial" and "no acquisition receipt" in event_route["source"]
     ann_row = ev["bse_announcements"]["rows"][0]
-    assert ann_row["symbol"] == "INFY"
-    assert ann_row["sector"] == "NIFTY IT"
-    assert ann_row["access_label"] == "No known special constraint"
+    assert not ann_row["symbol"] and ann_row["identity_gap"]
+    assert ann_row["sector"] == "Unmapped"
+    assert ann_row["access_label"] == "Unknown"
 
-    # Surveillance excludes unconstrained stocks
+    # A dated band alone cannot establish permission.
     surv = ev["surveillance_restrictions"]
-    assert surv["non_full_total"] == 1
-    assert surv["active_evidence_restrictions_count"] == 1
-    assert surv["active_evidence_restrictions"][0]["symbol"] == "CORONA"
-    assert surv["active_evidence_restrictions"][0]["label"] != "No known special constraint"
+    assert surv["non_full_total"] == 2
+    assert surv["active_evidence_restrictions_count"] == 2
+    assert {row["symbol"]: row["label"] for row in surv["active_evidence_restrictions"]} == {
+        "CORONA": "Unknown", "INFY": "Unknown",  # Deal and corporate-action subjects
+    }
     assert len(digest["failure_investigation_templates"]["canonical_categories"]) == 9
 
     recall = json.loads(recall_file.read_text(encoding="utf-8"))
@@ -299,6 +304,11 @@ def test_evening_pipeline_runs_sop17_recall_and_populates_market_movers(tmp_path
     assert len(digest["market_movers"]["top_gainers"]) > 0
 
     recall = json.loads((tmp_path / "processed" / RECALL_SUMMARY_FILENAME).read_text(encoding="utf-8"))
-    assert recall["recall_status"] == "AVAILABLE"
+    assert recall["recall_status"] == "MOVERS_ONLY_NO_VERIFIED_PUBLICATION"
+    movers = recall["latest_postmarket_recall"]
+    assert movers["publication_verified"] is False
+    assert movers["top20_gainers_recall"]["headline_recall_pct"] is None
+    assert movers["top20_losers_recall"]["expanded_recall_pct"] is None
+    assert not movers["missed_top20_gainers"] and not movers["missed_top20_losers"]
     assert recall["latest_postmarket_recall"]["session_date"] == "2026-12-04"
     assert recall["rolling_sessions_history"][0]["session_date"] == "2026-12-04"

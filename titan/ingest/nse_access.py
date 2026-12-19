@@ -348,6 +348,7 @@ def reconciled_record_to_access_status(
     SOP-11: Convert a joined reconcile() record (REG1 + Master + Band evidence) into
     an SOP V3.0 AccessStatus while preserving unknown/unproven checks explicitly.
     """
+    in_fno_ban = in_fno_ban or rec.get("fno_ban_only") is True
     series = str(rec.get("series") or "").strip().upper()
     master = rec.get("master_snapshot") or {}
     constraints = rec.get("gsm_esm_constraints") or {}
@@ -365,7 +366,8 @@ def reconciled_record_to_access_status(
     )
 
     if (
-        "MASTER_DELETED" in master_blockers
+        (not in_fno_ban and str(rec.get("trading_access", "")).strip().lower() in {"blocked", "unavailable"})
+        or "MASTER_DELETED" in master_blockers
         or "MASTER_NORMAL_MARKET_SUSPENDED" in master_blockers
         or "MASTER_NORMAL_MARKET_NOT_ELIGIBLE" in master_blockers
         or "SUSPENDED" in reg1_blockers
@@ -378,7 +380,16 @@ def reconciled_record_to_access_status(
             tft_gross_delivery=tft,
             fno_ban_only=in_fno_ban,
             price_band=band_raw,
-            notes=f"Blocked by master/REG1 snapshot: {', '.join(all_b)}.",
+            notes="Blocked by master/REG1 snapshot: " + (", ".join(all_b) or "explicit prohibition") + ".",
+        )
+
+    # A complete-looking band cannot override unresolved dated permissions.
+    if (str(rec.get("trading_access", "")).strip().lower() in {"unknown", "unavailable", "blocked"}
+            or rec.get("pending_checks") or rec.get("band_effective_status") == "UNKNOWN"):
+        return AccessStatus(
+            label=AccessLabel.UNKNOWN, asm_gsm_esm_stage="; ".join(stages),
+            tft_gross_delivery=tft, fno_ban_only=in_fno_ban, price_band=band_raw,
+            notes="Unresolved session permissions. See dated access evidence and pending checks.",
         )
 
     if stages or tft or "OUTSIDE_GSM_WEEKLY_SESSION" in reg1_blockers:
@@ -391,7 +402,11 @@ def reconciled_record_to_access_status(
             notes=f"Surveillance/TFT constraints active ({'; '.join(stages) or series}).",
         )
 
-    if not master or rec.get("band_snapshot_status") == "UNKNOWN":
+    if (not master or rec.get("band_snapshot_status") in (None, "UNKNOWN")
+            or rec.get("checks_complete") is not True or not rec.get("target_date")
+            or rec.get("band_effective_status") != "ROW_MATCH_VERIFIED"
+            or rec.get("trading_access") not in ("No known special constraint", "Permitted")
+            or constraints.get("unknown_inputs") or master.get("unknown") or master_blockers or reg1_blockers):
         return AccessStatus(
             label=AccessLabel.UNKNOWN,
             fno_ban_only=in_fno_ban,
@@ -400,7 +415,7 @@ def reconciled_record_to_access_status(
         )
 
     return AccessStatus(
-        label=AccessLabel.NO_KNOWN_CONSTRAINT,
+        label=AccessLabel.NO_KNOWN_CONSTRAINT, checks_complete=True, effective_date=rec["target_date"],
         fno_ban_only=in_fno_ban,
         price_band=band_raw,
         notes="No master/REG1 prohibition in snapshot (subject to dated circulars).",

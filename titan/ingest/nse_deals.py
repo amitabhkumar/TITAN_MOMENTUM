@@ -22,8 +22,9 @@ from urllib.parse import urlencode, urlparse
 
 from pydantic import BaseModel
 
+from titan.common.nse_sources import WEB_ORIGIN
 from titan.ingest.coverage import NineRouteCoverageBuilder
-from titan.ingest.nse_reports import CALENDAR_SOURCES, IST, NseAccessDenied, check_nse_access, select_date
+from titan.ingest.nse_reports import CALENDAR_SOURCES, IST, PAGE, NseAccessDenied, check_nse_access, select_date
 from titan.ledger.watermarks import WatermarkLedger
 from titan.schemas.sop_v3_models import RouteStatus
 
@@ -50,7 +51,7 @@ class NseDealRow(BaseModel):
     client_name: str
     side: str
     quantity: int
-    trade_price: float
+    trade_price: Decimal
     remarks: str = ""
 
 
@@ -149,7 +150,7 @@ def parse_nse_deals_csv(body: bytes, target_day: dt.date, deal_type: str) -> lis
                 client_name=row["Client Name"],
                 side=row["Buy / Sell"],
                 quantity=int(Decimal(row["Quantity Traded"].replace(",", ""))),
-                trade_price=float(Decimal(row["Trade Price / Wght. Avg. Price"].replace(",", ""))),
+                trade_price=Decimal(row["Trade Price / Wght. Avg. Price"].replace(",", "")),
                 remarks=row.get("Remarks", ""),
             )
         )
@@ -270,10 +271,10 @@ def run_nse_deals_ingest(
                 return res["status"], res["text"].encode("utf-8"), res["content_type"], "browser_fetch_no_cffi"
 
         try:
-            response = page.goto("https://www.nseindia.com/all-reports", wait_until="domcontentloaded", timeout=60000)
+            response = page.goto(PAGE, wait_until="domcontentloaded", timeout=60000)
             check_nse_access(page.url, response.status if response else None, page.title())
             response = page.goto(
-                "https://www.nseindia.com/report-detail/display-bulk-and-block-deals",
+                WEB_ORIGIN + "/report-detail/display-bulk-and-block-deals",
                 wait_until="domcontentloaded",
                 timeout=60000,
             )
@@ -335,10 +336,11 @@ def run_nse_deals_ingest(
                     "dataset": kind,
                     "url": url,
                     "requested_date": str(day),
-                    "retrieval_time_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "attempt_started_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                 }
                 try:
                     status, body, ctype, via = smart_get(url, page.url)
+                    rec["retrieval_time_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
                     rec.update(
                         http_status=status,
                         via=via,

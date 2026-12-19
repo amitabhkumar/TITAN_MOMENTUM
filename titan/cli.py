@@ -29,7 +29,10 @@ from titan.ledger.watermarks import WatermarkLedger
 from titan.outcomes.failures import FailureLedger
 from titan.outcomes.recall import MarketMoverEntry, evaluate_missed_mover_recall
 from titan.outcomes.reconcile import OutcomeLedger, summarize_cohort_performance
-from titan.pipeline.morning import PreOpenObservation, resolve_parent_evening_run
+from titan.pipeline.morning import PreOpenObservation, resolve_parent_evening_run, carry_evening
+from titan.pipeline.coverage_window import research_window
+from titan.pipeline.weekly import SameCutoffRvol20Baseline
+from titan.outcomes.recall import MissedMoverRecallReport
 from titan.pipeline.digest_exporter import export_sop_v3_processed_artifacts
 from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.filing_reviews import load_bse_filing_reviews
@@ -64,7 +67,6 @@ from titan.schemas.sop_v3_models import (
     RouteStatus,
     RunMode,
     SOP_VERSION_LOCK,
-    SetupType,
     TitanRunReport,
     UniqueItemAccounting,
 )
@@ -412,6 +414,9 @@ def _run_formal_pipeline_job(
             )
 
     triage = None
+    scan_window = None
+    parent_statuses = []
+    inherited_rejections = []
     if mode in (RunMode.EVENING_DISCOVERY, RunMode.MORNING_SCAN) and staged_data is not None:
         triage = run_discovery_triage(
             staged_data, session_date=session_date, run_id=run_id,
@@ -431,8 +436,16 @@ def _run_formal_pipeline_job(
             elif event_route.status == RouteStatus.DONE:
                 event_route.status = RouteStatus.PARTIAL
             event_route.source += " | BSE filings: " + filings.get("reason", "No staged announcement evidence.")
+        scan_window = research_window(gate, staged_data, routes_matrix, observed_cutoff, datetime.now(IST))
+        if scan_window.gap:
+            history_notes.append(scan_window.gap)
+        from titan.pipeline.route8 import integrate
+        from titan.pipeline.market_coverage import confirmed
+        scheduled = datetime.fromisoformat(gate.cutoff_time_ist)
+        confirmed(staged_data, triage.momentum_scan, routes_matrix, scheduled, observed_cutoff)
+        integrate(staged_data, triage, routes_matrix, scheduled, observed_cutoff)
         completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
-        if staged_data.price_load_errors:
+        if scan_window.gap or staged_data.price_load_errors:
             completeness = ReportCompleteness.PRELIMINARY
         logger.info(
             "Phase 5A Discovery Triage | raw=%d | unique=%d | routine=%d | headline=%d | flagged=%d | pending=%d",
@@ -450,18 +463,25 @@ def _run_formal_pipeline_job(
         next_gate = evaluate_calendar_gate(RunMode.MORNING_SCAN, next_session)
         cutoff_dt = datetime.fromisoformat(next_gate.cutoff_time_ist)
         candidates = staged_data.build_baseline_candidates()
-        if now_ist <= cutoff_dt and any(c.rvol20 is not None for c in candidates):
+        from titan.pipeline.learning_inputs import save_closes
+        try:
+            save_closes(staging_dir, session_date, staged_data, observed_cutoff)
+        except (OSError, ValueError, TypeError, LookupError, AttributeError) as exc:
+            history_notes.append(f"Unverified baseline closes for {session_date}: {exc}")
+        baseline_path = staging_dir / job / session_date / "same_cutoff_baseline.json"
+        created = datetime.now(IST)
+        if (created <= cutoff_dt and created.date().isoformat() == session_date
+                and not baseline_path.exists() and any(c.rvol20 is not None for c in candidates)):
             baseline = build_same_cutoff_rvol20_baseline(
                 session_date=next_session,
                 cutoff_time_ist=next_gate.cutoff_time_ist,
-                created_at_ist=now_ist.isoformat(),
+                created_at_ist=created.isoformat(),
                 candidates=candidates,
             )
             out_dir = staging_dir / job / session_date
             out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "same_cutoff_baseline.json").write_text(
-                baseline.model_dump_json(indent=2) + "\n", encoding="utf-8"
-            )
+            with baseline_path.open("x", encoding="utf-8") as output:
+                output.write(baseline.model_dump_json(indent=2) + "\n")
             logger.info(
                 "SOP-19 Same-Cutoff Baseline Saved | id=%s | candidates=%d",
                 baseline.baseline_id,
@@ -492,15 +512,14 @@ def _run_formal_pipeline_job(
             )
             history_notes.append(recall_unavailable_reason)
         elif market_entries:
-            assessed_today = history.target_decisions if history is not None else [
-                d for r in _load_prior_frozen_reports(frozen_storage.base_dir)
-                if r.calendar_gate.session_date == session_date
-                for d in (r.headline_decisions + r.flagged_decisions)
-            ]
+            published = getattr(history, "published_preopen", {})
+            confirmed = len(published) == 1
+            assessed_today = next(iter(published.values())) if confirmed else []
             recall_rep = evaluate_missed_mover_recall(
                 session_date=session_date,
                 market_entries=market_entries,
                 assessed_decisions=assessed_today,
+                publication_verified=confirmed,
             )
             out_dir = staging_dir / "pipeline-postmarket" / session_date
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -527,6 +546,14 @@ def _run_formal_pipeline_job(
             cutoff=observed_cutoff, drive_freeze=history.parent_freeze if history is not None else None,
         )
         logger.info("SOP-13 Morning Continuity | session=%s | parent=%s", session_date, parent_res.parent_run_id)
+        if parent_res.parent_report is not None and triage is not None:
+            parent_statuses = carry_evening(parent_res.parent_report, triage)
+            inherited_rejections = parent_res.parent_report.prior_rejected_theses
+            scan_window.parent_run_id = parent_res.parent_run_id
+            scan_window.parent_sha256 = parent_res.parent_sha256
+            if parent_statuses:
+                history_notes.append(f"{len(parent_statuses)} evening items awaiting qualitative review.")
+                completeness = ReportCompleteness.PRELIMINARY
         if parent_res.continuity_warning:
             logger.warning("%s", parent_res.continuity_warning)
             missing_morning_parent = True
@@ -554,16 +581,45 @@ def _run_formal_pipeline_job(
         week_start = (sat_dt - timedelta(days=5)).isoformat()
         week_end = (sat_dt - timedelta(days=1)).isoformat()
         latest_outcomes = list(outcome_ledger.load_latest_by_decision_event().values())
-        observations = [
-            V3OutcomeObservation(
-                setup_type=SetupType.EVENT,
-                confidence="Medium",
-                outcome=o,
-            )
-            for o in latest_outcomes
-        ]
-        all_dates = sorted({o.signal_date for o in latest_outcomes})
+        # Preserve the outcome without attributing an invented setup or confidence.
+        decisions = {}
+        for prior in _load_prior_frozen_reports(frozen_storage.base_dir):
+            for card in prior.headline_decisions + prior.flagged_decisions:
+                key = (prior.run_id, card.decision_id, card.event_id, card.security.isin)
+                decisions[key] = card if key not in decisions else None
+        observations = []
+        for outcome in latest_outcomes:
+            if outcome.signal_date > week_end:
+                continue
+            card = decisions.get((outcome.run_id, outcome.decision_id, outcome.event_id, outcome.isin))
+            observations.append(V3OutcomeObservation(
+                setup_type=card.setup_type if card else None,
+                confidence=card.confidence.value if card else None, outcome=outcome))
+        all_dates = sorted({o.outcome.signal_date for o in observations})
         all_failures = failure_ledger.load_all_records()
+        def history_rows(pattern, model):
+            result = {}
+            for path in sorted(staging_dir.glob(pattern)):
+                try:
+                    from titan.pipeline.learning_inputs import RESULT, verified_input, measured, validated_snapshot
+                    raw = verified_input(staging_dir, path, observed_cutoff)
+                    entry = validated_snapshot(path.name, raw, date.fromisoformat(path.parent.name), observed_cutoff)
+                    if model == SameCutoffRvol20Baseline and entry.session_date <= week_end:
+                        closes = staging_dir / "pipeline-postmarket" / entry.session_date / RESULT
+                        results = verified_input(staging_dir, closes, observed_cutoff)
+                        entry = measured(entry, raw, results, observed_cutoff)
+                    if entry.session_date <= week_end:
+                        if entry.session_date in result and entry != result[entry.session_date]:
+                            raise ValueError("Conflicting snapshots")
+                        result[entry.session_date] = entry
+                except (ValueError, OSError, TypeError, LookupError, AttributeError):
+                    history_notes.append(f"Unverified weekly input {path.parent.name}/{path.name}")
+                    return None
+            if not result or set(all_dates).difference(result):
+                history_notes.append(f"Missing or incomplete weekly history for {model.__name__}")
+                return None
+            return list(result.values())
+
         weekly_report = generate_weekly_strategy_review(
             review_run_id=run_id,
             review_date_saturday=session_date,
@@ -571,8 +627,8 @@ def _run_formal_pipeline_job(
             week_end_date=week_end,
             all_session_dates=all_dates,
             all_observations=observations,
-            all_baselines=None,
-            all_recall_reports=None,
+            all_baselines=history_rows("pipeline-evening/*/same_cutoff_baseline.json", SameCutoffRvol20Baseline),
+            all_recall_reports=history_rows("pipeline-postmarket/*/recall_report.json", MissedMoverRecallReport),
             all_failures=all_failures,
             all_freeze_records=prior_records,
             unknown_json=frozenset(history.unknown_json) if history is not None else frozenset(),
@@ -616,6 +672,9 @@ def _run_formal_pipeline_job(
                 candidate_signals_separate=0,
             )
         ),
+        scan_window=scan_window, candidates=triage.candidates if triage else [],
+        evening_parent_statuses=parent_statuses,
+        prior_rejected_theses=inherited_rejections,
         momentum_scan=triage.momentum_scan if triage else None,
         routine_items=triage.routine_items if triage else [],
         pending_items=triage.pending_items if triage else [],
@@ -855,6 +914,14 @@ def dispatch(
                     ingest_rc,
                     pipeline_job,
                 )
+            if job in {"run-morning", "run-evening"} and target_date is None:
+                from titan.ingest.market_recovery import recover
+                gate = evaluate_calendar_gate(JOB_TO_MODE[pipeline_job], session_date)
+                if gate.is_trading_day:
+                    packages = recover(staging_dir, job, date.fromisoformat(session_date),
+                                       datetime.fromisoformat(gate.cutoff_time_ist))
+                    if drive_sync is not None:
+                        drive_sync.recovered_packages = packages
             pipeline_rc = _run_formal_pipeline_job(
                 pipeline_job,
                 session_date,

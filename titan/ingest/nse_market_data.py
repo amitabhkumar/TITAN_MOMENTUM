@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from titan.features.market_metrics import DailyOhlcvBar, OhlcvValidationResult, validate_ohlcv_bar
 from titan.ingest.coverage import NineRouteCoverageBuilder
-from titan.ingest.nse_reports import CALENDAR_SOURCES, IST, select_date
+from titan.ingest.nse_reports import CALENDAR_SOURCES, IST, PAGE, select_date
 from titan.ledger.watermarks import WatermarkLedger
 from titan.schemas.sop_v3_models import RouteStatus
 
@@ -217,7 +217,7 @@ def _fetch_all_playwright(items: list[tuple[str, str, str]]) -> dict[str, tuple[
         context = browser.new_context()
         page = context.new_page()
         try:
-            page.goto("https://www.nseindia.com/all-reports", wait_until="domcontentloaded", timeout=60000)
+            page.goto(PAGE, wait_until="domcontentloaded", timeout=60000)
             for kind, _name, url in items:
                 try:
                     response = context.request.get(url, timeout=60000)

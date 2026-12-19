@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from titan.common.nse_sources import CA_PATH, WEB_ORIGIN
 from titan.features.universe import UniverseRegistry
 from titan.ingest.coverage import NineRouteCoverageBuilder
 from titan.ledger.watermarks import WatermarkLedger
@@ -38,7 +39,7 @@ NSE_HEADERS = {
     ),
     "Accept": "text/csv,application/json,text/plain,*/*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/",
+    "Referer": WEB_ORIGIN + "/",
 }
 
 # Exact (slug, exact index_name in ind_close_all_*.csv) pairs
@@ -150,7 +151,7 @@ def make_nse_session() -> requests.Session:
     sess = requests.Session()
     sess.headers.update(NSE_HEADERS)
     try:
-        sess.get("https://www.nseindia.com/", timeout=20)
+        sess.get(WEB_ORIGIN + "/", timeout=20)
     except Exception:
         pass
     return sess
@@ -158,7 +159,7 @@ def make_nse_session() -> requests.Session:
 
 @contextmanager
 def _open_live_nse_session() -> Any:
-    """Open a Chromium browser context warmed on nseindia.com, falling back to requests."""
+    """Open a Chromium browser context warmed on the NSE web origin, falling back to requests."""
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
@@ -180,11 +181,11 @@ def _open_live_nse_session() -> Any:
                 context = browser.new_context()
                 page = context.new_page()
                 page.set_default_timeout(45000)
-                page.goto("https://www.nseindia.com/", wait_until="domcontentloaded", timeout=60000)
+                page.goto(WEB_ORIGIN + "/", wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(2500)
                 try:
                     page.goto(
-                        "https://www.nseindia.com/market-data/live-equity-market",
+                        WEB_ORIGIN + "/market-data/live-equity-market",
                         wait_until="domcontentloaded",
                         timeout=30000,
                     )
@@ -310,14 +311,13 @@ def fetch_symbol_sector_map(
                 if not sym or sym == "NAN":
                     continue
                 has_members = True
-                if sym in seen_symbols:
-                    continue
                 seen_symbols.add(sym)
                 rows.append(
                     {
                         "symbol": sym,
                         "isin": str(rec.get(isin_col) or "").strip().upper() if isin_col else "",
                         "sector_index_name": index_name,
+                        "industry": str(rec.get(norm_map.get("INDUSTRY", "")) or "").strip(),
                         "sector_effective_date": today_iso,
                         "source_url": url,
                     }
@@ -332,7 +332,7 @@ def fetch_symbol_sector_map(
     if not rows:
         raise RuntimeError(f"No sector constituent CSVs loaded. Failures: {failed_indices}")
 
-    fieldnames = ["symbol", "isin", "sector_index_name", "sector_effective_date", "source_url"]
+    fieldnames = ["symbol", "isin", "sector_index_name", "sector_effective_date", "source_url", "industry"]
     raw = _dicts_to_csv_bytes(rows, fieldnames)
     out_path = output_dir / "symbol_sector_map.csv"
     out_path.write_bytes(raw)
@@ -340,7 +340,7 @@ def fetch_symbol_sector_map(
         "status": "partial" if failed_indices else "ok",
         "file": "symbol_sector_map.csv",
         "path": str(out_path),
-        "unique_symbols": len(rows),
+        "unique_symbols": len(seen_symbols),
         "indices_loaded": len(loaded_indices),
         "indices_expected": len(SECTOR_INDICES),
         "indices_failed": failed_indices,
@@ -358,7 +358,7 @@ def fetch_etf_list(
     *,
     uploader: UploaderFn | None = None,
 ) -> dict[str, Any]:
-    url = "https://www.nseindia.com/api/etf"
+    url = WEB_ORIGIN + "/api/etf"
     r = sess.get(url, timeout=30)
     r.raise_for_status()
     payload = r.json()
@@ -407,7 +407,7 @@ def fetch_ca_feed(
     from_dt = (now_ist - timedelta(days=100)).strftime("%d-%m-%Y")
     to_dt = (now_ist + timedelta(days=14)).strftime("%d-%m-%Y")
     url = (
-        f"https://www.nseindia.com/api/corporates-corporateActions"
+        f"{WEB_ORIGIN}{CA_PATH}"
         f"?index=equities&from_date={from_dt}&to_date={to_dt}"
     )
     r = sess.get(url, timeout=30)
@@ -564,6 +564,7 @@ def run_reference_data_ingest(
             results["fetches"][name] = res
 
             finished_ist = datetime.now(IST).isoformat()
+            res["completed_at_ist"] = finished_ist
             if watermark_ledger:
                 feed_status = {"ok": RouteStatus.DONE, "partial": RouteStatus.PARTIAL}.get(
                     res.get("status"), RouteStatus.UNAVAILABLE

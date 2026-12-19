@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
+import zipfile
 import tempfile
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,11 +16,15 @@ from titan.storage.eod_history import (
     restore_eod_bundle, session_window,
 )
 
+from titan.storage.eod_support import hydrate_support, roll_support
+
 if TYPE_CHECKING:
     from titan.storage.gdrive import GoogleDriveClient
 
 EXCHANGES = ("NSE", "BSE")
 MAX_PACKAGE_READS = len(EXCHANGES) * EOD_WINDOW_SESSIONS
+# A small, separate allowance for a second, equivalent v1 representation.
+MAX_TWIN_READS = 8
 
 
 def _files_by_name(items: list[dict]) -> dict[str, str]:
@@ -120,10 +126,48 @@ def publish_eod_session(client: GoogleDriveClient, directory: Path) -> dict:
     if failures:
         # The other exchange was attempted; the caller must retain staging after an archive write failure.
         raise OSError(f"Could not archive EOD acquisition for {day}: {'; '.join(failures)}")
+    if len(stored) == 2:
+        try:
+            extra = roll_support(directory, datetime.now(timezone.utc))
+            if extra:
+                client.upsert_bytes(folder, *extra, mimetype="application/zip")
+        except (ValueError, OSError, HttpError, LookupError, TypeError, zipfile.BadZipFile) as exc:
+            logging.getLogger(__name__).warning("Core supplement incomplete for %s: %s", day, exc)
     return stored
 
 
-def _restore_group(client, archive, versions, legacy, directory, exchange, cutoff, destination, max_reads):
+def restore_nse_twins(packages: dict[str, bytes], destination: Path) -> str:
+    """Accept only a verified v1 package and its otherwise identical copy without optional CA."""
+    if len(packages) != 2 or destination.parent.name != "NSE":
+        raise ValueError("Expected two NSE acquisitions")
+    day = date.fromisoformat(destination.name)
+    ca = f"reference_data/ca_feed_{day:%d%m%Y}.csv"
+    times = set()
+    richer = None
+    with tempfile.TemporaryDirectory(prefix="titan-eod-compare-") as tmp:
+        folders = []
+        for i, (name, raw) in enumerate(packages.items()):
+            key = parse_bundle_name(name)
+            if key is None or not name.startswith("eod-v1_"):
+                raise ValueError("Only v1 has an optional corporate-action feed")
+            folder = Path(tmp) / str(i) / "NSE" / str(day)
+            restore_eod_bundle(name, raw, folder)
+            times.add(key.available_at)
+            folders.append(folder)
+            if (folder / ca).is_file():
+                if richer is not None:
+                    raise ValueError("Both copies contain a corporate-action feed")
+                richer = name
+        left, right = folders
+        if len(times) != 1 or richer is None or any(
+            (left / path).read_bytes() != (right / path).read_bytes() for path in bundle_paths(day, "NSE")
+        ):
+            raise ValueError("Required members or acquisition times differ")
+    restore_eod_bundle(richer, packages[richer], destination)
+    return richer
+
+
+def _restore_group(client, archive, versions, legacy, directory, exchange, cutoff, destination, max_reads, twin_budget=None):
     """Select by original availability, reserving transfer capacity for other exchange sessions."""
     from googleapiclient.errors import HttpError
 
@@ -141,7 +185,11 @@ def _restore_group(client, archive, versions, legacy, directory, exchange, cutof
         if name not in versions:
             key = parse_bundle_name(name)
             assert key is not None
+            # Do not seed a thinner representation of an already indexed acquisition.
+            same_time = any(at == key.available_at for at, _ in versions.values())
             versions[name] = (key.available_at, None)
+            if same_time and exchange == "NSE" and name.startswith("eod-v1_"):
+                return
             try:
                 fid, _ = client.upsert_bytes(archive, name, raw, mimetype="application/zip")
             except (HttpError, OSError) as exc:
@@ -168,6 +216,26 @@ def _restore_group(client, archive, versions, legacy, directory, exchange, cutof
         times = sorted(by_time, reverse=True)
         for at in (times if legacy_pass else times[:1]):
             names = by_time[at]
+            if len(names) == 2 and exchange == "NSE" and all(n.startswith("eod-v1_") for n in names):
+                needed = sum(n not in prepared for n in names)
+                allow_extra = bool(twin_budget and twin_budget[0] > 0 and needed == 2)
+                if needed <= max_reads + int(allow_extra):
+                    try:
+                        copies = {}
+                        for n in names:
+                            if n in prepared:
+                                copies[n] = prepared[n]
+                            else:
+                                reads += 1
+                                if allow_extra and reads == 2:
+                                    twin_budget[0] -= 1
+                                copies[n] = client.download_bytes(versions[n][1])
+                        chosen = restore_nse_twins(copies, destination)
+                    except (HttpError, OSError, ValueError) as exc:
+                        warnings.append(f"Cannot prove equivalent NSE inputs: {exc}")
+                    else:
+                        warnings.append(f"Identical required members, retained optional CA: {chosen}")
+                        return True, reads, seeded, warnings, None
             if len(names) != 1:
                 warnings.append("Conflicting archive revisions at the same acquisition time")
                 return False, reads, seeded, warnings, at.isoformat()
@@ -197,7 +265,7 @@ def hydrate_eod_history(
     client: GoogleDriveClient, *, staging_dir: Path, signal_session: date, cutoff: datetime,
     context_session: date | None = None,
 ) -> dict:
-    """Restore a verified window with a shared limit of 120 archive object reads per run."""
+    """Restore a verified window with 120 ordinary reads and up to eight additional twin checks."""
     if cutoff.utcoffset() is None:
         raise ValueError("Historical EOD cutoff must include its timezone")
     days = (session_window(signal_session) if context_session is None
@@ -213,15 +281,21 @@ def hydrate_eod_history(
 
     by_pair = defaultdict(dict)
     archive_error = ""
+    files = []
     try:
         archive = client.ensure_folder("eod_history")
-        for item in client.list_files(archive):
+        files = client.list_files(archive)
+        for item in files:
             key = parse_bundle_name(item["name"])
             if key is not None and key.session in days:
                 by_pair[key.session, key.exchange][item["name"]] = (key.available_at, item["id"])
     except (HttpError, OSError) as exc:
         archive_error = f"Could not list immutable EOD archive: {exc}"
 
+    support = hydrate_support(client, files, days if not context_session else [], shadow, cutoff)
+    if not context_session:
+        from titan.storage.recovery_store import restore_extras
+        restore_extras(client, files, shadow, days, cutoff)
     legacy = _LegacyStaging(client)
     restored = dict.fromkeys(EXCHANGES, 0)
     missing = {}
@@ -232,6 +306,7 @@ def hydrate_eod_history(
     full_dates = []
     partial_dates = []
     remote_reads = seeded = 0
+    twin_budget = [MAX_TWIN_READS]
     indexed = {pair for pair, versions in by_pair.items() if any(at <= cutoff for at, _ in versions.values())}
     for day in days:
         day_gaps = {}
@@ -244,7 +319,8 @@ def hydrate_eod_history(
             indexed.discard(pair)
             ok, reads, added, issues, conflict_time = _restore_group(
                 client, archive, by_pair[pair], legacy, local, exchange, cutoff,
-                shadow / exchange / day.isoformat(), MAX_PACKAGE_READS - remote_reads - len(indexed),
+                shadow / exchange / day.isoformat(), MAX_PACKAGE_READS + MAX_TWIN_READS - twin_budget[0] - remote_reads - len(indexed),
+                twin_budget,
             )
             remote_reads += reads
             seeded += added
@@ -266,9 +342,9 @@ def hydrate_eod_history(
     return {
         "signal_session": days[0].isoformat() if days else (str(context_session) if context_session else None),
         "cutoff": cutoff.isoformat(), "requested_sessions": 1 if context_session else EOD_WINDOW_SESSIONS,
-        "confirmed_calendar_sessions": len(days),
+        "confirmed_calendar_sessions": len(days), "support": support,
         "verified_dates": full_dates, "partial_dates": partial_dates,
         "restored_by_exchange": restored, "archive_packages_read": remote_reads,
-        "packages_seeded": seeded, "missing": missing, "recovery": recovery,
+        "twin_reads": MAX_TWIN_READS - twin_budget[0], "packages_seeded": seeded, "missing": missing, "recovery": recovery,
         "conflicts": conflicts, "archive_error": archive_error,
     }

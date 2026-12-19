@@ -146,11 +146,11 @@ def verify_persisted_json_payload(
 
     # 7. Pending work
     orig_pending = [
-        (p.pending_id, p.decision_id, p.event_id, p.exact_unanswered_question, p.is_consequential)
+        (p.pending_id, p.event_id, p.exact_unanswered_question, p.is_consequential)
         for p in original_report.pending_items
     ]
     rel_pending = [
-        (p.pending_id, p.decision_id, p.event_id, p.exact_unanswered_question, p.is_consequential)
+        (p.pending_id, p.event_id, p.exact_unanswered_question, p.is_consequential)
         for p in reloaded.pending_items
     ]
     if rel_pending != orig_pending:
@@ -178,14 +178,27 @@ def freeze_and_verify_report(
     report: TitanRunReport,
     *,
     storage: ArtifactStorageBackend,
-    issued_at_ist: str | None = None,
 ) -> tuple[TitanRunReport, FreezeVerificationResult]:
     """
     SOP-14: Persist report JSON as TITAN_V3.0_YYYY-MM-DD_MODE_RUNID.json, read it back,
     verify integrity + core SOP fields, and write a freeze receipt.
     Any write/readback failure marks json_state=Unverified and durably_frozen=False (NOT DURABLY FROZEN).
     """
-    issued_ts = issued_at_ist or datetime.now(IST).isoformat()
+    from titan.schemas.research import check_rejection
+    from titan.schemas.sop_v3_models import AccessStatus, AccessLabel
+
+    # Apply new checks only on write. Original receipts and frozen bytes remain readable.
+    for card in report.rejected_thesis_items:
+        check_rejection(card.rejection_reason, card.invalidated_premise, card.rejection_evidence_ids)
+    for card in report.headline_decisions + report.flagged_decisions:
+        access = AccessStatus.model_validate(card.access_status.model_dump())
+        if access != card.access_status or access.label == AccessLabel.UNAVAILABLE:
+            raise ValueError("Invalid access for ranked security")
+        if access.label == AccessLabel.UNKNOWN and not any(
+            "Access Unknown" in w for w in card.inherited_open_warnings
+        ):
+            raise ValueError("Ranked Unknown must include the access warning")
+    issued_ts = ""  # Only a verified storage receipt can establish issuance.
     basename = build_artifact_basename(
         session_date=report.calendar_gate.session_date,
         mode=report.mode,
@@ -193,11 +206,12 @@ def freeze_and_verify_report(
     )
     json_filename = f"{basename}.json"
 
-    # Prepare pre-freeze baseline report with consistent artifact_basename and issued_at_ist
+    # The immutable payload precedes publication. Never stamp it with a prediction.
     base_freeze = report.freeze_record.model_copy(
         update={
             "artifact_basename": basename,
-            "issued_at_ist": issued_ts,
+            "issued_at_ist": "", "verified_at_ist": "", "durably_frozen": False,
+            "json_state": JsonFreezeState.UNVERIFIED, "json_sha256": "", "json_file_id": "",
         }
     )
     report_to_freeze = report.model_copy(update={"freeze_record": base_freeze})
@@ -259,6 +273,7 @@ def freeze_and_verify_report(
         )
 
     verified_ts = datetime.now(IST).isoformat()
+    issued_ts = verified_ts
     verified_freeze = base_freeze.model_copy(
         update={
             "json_state": JsonFreezeState.VERIFIED,

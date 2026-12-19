@@ -170,7 +170,9 @@ def test_news_free_momentum_is_frozen_and_reused_by_next_morning(local_cli):
             assert ids == evening_ids
         evening_ids = ids
         assert digest["momentum_scan"]["observations"] == scan["observations"]
-        assert {item["source_record_id"] for item in report["pending_items"]} == ids
+        sources = {lead["source_identity"] for lead in observations.values()}
+        assert {item["source_record_id"] for item in report["pending_items"]} == sources
+        assert sources.isdisjoint(ids)
         assert {item["event_id"] for item in digest["triage_summary"]["pending_items"]} == ids
         assert digest["incoming_evidence"]["bse_announcements"]["total_raw"] == 0
         assert report["accounting"]["raw_items"] == report["accounting"]["unique_items"] == 7
