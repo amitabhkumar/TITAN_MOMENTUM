@@ -294,7 +294,7 @@ def _aggregate_window(
     unknown_pdf: frozenset[str] = frozenset(),
     unindexed: frozenset[str] = frozenset(),
 ) -> WindowPerformanceSummary:
-    if recall_reports is not None:
+    if recall_reports:
         # Independent mover lists alone cannot establish misses on published calls.
         recall_reports = [r for r in recall_reports if r.publication_verified is not False] or None
     pre_open_obs = [
@@ -577,7 +577,7 @@ def generate_weekly_strategy_review(
                 f"Losers Headline={weekly_sum.top20_losers_headline_hits}/{weekly_sum.top20_losers_opportunities} "
                 f"(Expanded={weekly_sum.top20_losers_expanded_hits}/{weekly_sum.top20_losers_opportunities}). "
                 f"Cumulative Top-20 opps={gov.cumulative_top20_opportunities}."
-                if weekly_sum.top20_gainers_opportunities is not None else "Published-list recall N/A. No eligible weekly cohort."
+                if weekly_sum.top20_gainers_opportunities is not None else "Published-list recall N/A. Verified pre-open cohort unavailable."
             ),
         ),
         WeeklyQuestionAnswer(

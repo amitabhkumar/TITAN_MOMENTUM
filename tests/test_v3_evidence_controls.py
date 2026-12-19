@@ -137,3 +137,57 @@ def test_broker_observations_have_dated_lineage(invalid):
     else:
         with pytest.raises(ValueError):parse(data,doc,AT,AT)
 
+
+
+@pytest.mark.parametrize("case",["recovered","missing","wrong-sha","wrong-time","changed-copy","downloaded"])
+def test_archived_morning_receipt(tmp_path,case):
+    from titan.pipeline.staged_loader import StagedSessionData, _read_session_prices, parse_indices_close_csv
+    from datetime import date
+    staging=tmp_path/"staging"
+    morning=staging/"ingest-morning"/"2026-12-21"
+    previous=staging/"ingest-eod"/SESSION
+    for loc in (morning,previous):
+        (loc/"nse_market_data").mkdir(parents=True)
+    name="ind_close_all_18122026.csv"
+    body=b"Index Name,Index Date,Closing Index Value\nNIFTY 50,18-12-2026,25100\n"
+    filename="nse_market_data/"+name
+    if case!="missing":
+        (previous/filename).write_bytes(body)
+    if case=="changed-copy":
+        (morning/filename).write_bytes(b"stale")
+    rec=dict(report_date=SESSION,finished_at=NOW,datasets=[dict(dataset="indices",status="VALIDATED_DATED_CSV",
+             file=name,sha256=digest(body))])
+    (previous/"nse_market_data/manifest.json").write_text(json.dumps(rec))
+    acquisition=dict(status="DOWNLOADED" if case=="downloaded" else "REUSED",file=name,
+        sha256="0"*64 if case=="wrong-sha" else digest(body),
+        acquired_at=NOW if case!="wrong-time" else SESSION+"T21:59:00+05:30")
+    summary=dict(date_tag=morning.name,job="ingest-morning",steps={"nse_market_data":
+        dict(manifest=dict(report_date=SESSION,files={"indices":acquisition}))})
+    (morning/"ingest_summary.json").write_text(json.dumps(summary))
+    data=StagedSessionData(morning.name,morning)
+    values=_read_session_prices([morning,previous],filename,date.fromisoformat(SESSION),
+        parse_indices_close_csv,"index",data,stamp("2026-12-21T07:45:00+05:30"))
+    assert bool(values)==(case=="recovered")
+
+
+def test_ambiguous_instrument_is_not_an_equity_or_access_override():
+    from titan.pipeline.reference_identity import nse_lookup
+    import gzip
+    data=(f"ISIN,TckrSymb,SctySrs,FinInstrmNm\n{A},TST-RE,SM,Example\n{A},TST-RE,SL,Example\n").encode()
+    raw=gzip.compress(data)
+    meta=dict(rows=2,bytes=len(raw),sha256=digest(raw),csv_bytes=len(data),csv_sha256=digest(data))
+    lookup=nse_lookup(raw,meta,{"TST-RE"})
+    assert lookup["TST-RE"]["series"]==["SL","SM"] and "access" not in lookup["TST-RE"]
+    with pytest.raises(ValueError):nse_lookup(raw,dict(meta,rows=3),{"TST-RE"})
+
+
+def test_recall_publication_unavailable_not_zero_weekly_performance():
+    from titan.pipeline.weekly import generate_weekly_strategy_review
+    rec=evaluate_missed_mover_recall(session_date=SESSION,market_entries=[],assessed_decisions=[],publication_verified=False)
+    result=generate_weekly_strategy_review(review_run_id="W-20261219",review_date_saturday="2026-12-19",
+        week_start_date="2026-12-14",week_end_date=SESSION, all_session_dates=[SESSION],all_observations=[],
+        all_baselines=[],all_recall_reports=[rec],all_failures=[],all_freeze_records=[])
+    assert result.weekly_summary.top20_gainers_opportunities is None
+    assert result.cumulative_summary.top20_losers_opportunities is None
+    assert not result.governance_floors.formal_rule_review_floor_met
+

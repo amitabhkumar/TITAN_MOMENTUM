@@ -52,6 +52,12 @@ def build(root, doc, audit, report, data, recall):
     for case in doc["candidates"]:
         if any(e in needed or events[e]["triage"]["status"] == "assessed" for e in case["event_ids"]):
             by_listing[case["listing_id"]].append(case)
+    from titan.pipeline.reference_identity import audit as instrument_lookup
+    missing_ids = [(s["exchange"], s["ticker"] or s["scrip_code"]) for s in stock.values()
+                   if s["identity_state"] != "Verified"]
+    reference = instrument_lookup(data.staging_dir, data.history_health.get("signal_session"),
+                                  report.scan_window.evidence_cutoff, missing_ids) if (
+        missing_ids and getattr(data, "history_health", None) and report.scan_window) else {}
     handled, pages, groups, counts = set(), defaultdict(list), [], Counter()
     for lid, candidates in sorted(by_listing.items()):
         sec, permission = stock[lid], access[lid]
@@ -66,10 +72,14 @@ def build(root, doc, audit, report, data, recall):
             metrics={k: values[k] for k in FIELDS if values.get(k) is not None},
             relative={c["name"]: {str(v["sessions"]): v["excess_pp"] for v in c["returns"]}
                       for c in metric.get("comparisons", [])}, events=[], cases=[], warnings=[])
+        hint = reference.get("records", {}).get(group["exchange"]+"/"+str(group["ticker"]))
+        if sec["identity_state"] != "Verified" and hint:
+            group["instrument_reference_only"] = hint
+            group["warnings"].append("Instrument reference only. Confirm series, eligibility and access separately.")
         info = data.classifications.get(sec["isin"]) if sec["identity_state"] == "Verified" else None
         if info:
             group.update(classification=context(info), classification_ref=ref("sector-map"),
-                         sector=info["sector"], sector_status="Partial", benchmark=benchmark(
+                         sector=info["sector"], sector_status="Verified" if metric.get("sector_status")=="Verified" else "Partial", benchmark=benchmark(
                              info, getattr(data, "index_history", {}).get(metric.get("signal_session"), {})))
             if info.get("profile_notice") == "SDD Non-Compliant":
                 group["warnings"].append("BSE profile displays SDD Non-Compliant. Check trading access separately.")
@@ -166,6 +176,7 @@ def build(root, doc, audit, report, data, recall):
         rejected=[c.model_dump(mode="json") for c in report.rejected_thesis_items],
         outstanding_pdfs=doc["outstanding_pdfs"], scheduled_checks=doc["scheduled_checks"],
         audit=audit, retrieval_map=index.save(data, parts), page_ids=sorted(parts), page_counts=page_counts,
+        instrument_gaps=reference.get("gaps", {}),
         guide=dict(cases=["candidate_ref", "route", "event_refs", "extension_review"],
                    trades=["event_ref", "date", "type", "client", "side", "shares", "price_inr", "value_inr"],
                    relative="Excess in percentage points by horizon. Omitted values unavailable.",

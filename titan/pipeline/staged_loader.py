@@ -320,7 +320,13 @@ def _read_session_prices(
                     raise ValueError(row.get("reason", "acquisition unavailable"))
                 receipt_sha = row["sha256"]
                 receipt_time = row.get("acquired_at")
-                dirs = [data.staging_dir]
+                # A scheduled REUSED file may live only in the dated EOD archive. Its original
+                # acquisition time and SHA must both match. Never fall back from a bad local copy.
+                use_dated = (row["status"] == "REUSED" and instant(receipt_time) is not None
+                             and cutoff is not None and bool(receipt_sha)
+                             and not (data.staging_dir / relative_path).exists())
+                if not use_dated:
+                    dirs = [data.staging_dir]
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
             data.price_load_errors.append(f"{label} on {day}: unverified morning acquisition ({exc})")
             return {} if parser is parse_indices_close_csv else []
