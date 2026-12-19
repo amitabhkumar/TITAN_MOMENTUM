@@ -47,3 +47,11 @@ def attach_screens(packet, metrics, securities):
         if m["peer_status"] == "Missing":
             m["context_gaps"].append("No comparable peer with aligned prices")
 
+        elif (reviewed == "reviewed" and not packet.get("retrospective_only")
+              and i in packet.get("classification_receipts", {}) and not set(row["peers"]) - ids.keys()
+              and all(k in packet.get("classification_receipts", {}) for k in row["peers"])):
+            from titan.pipeline.route8 import required_windows
+            if required_windows(row):
+                m.update(peer_status="Verified", sector_status="Verified")
+        if i in packet.get("short_20", []):
+            m["context_gaps"].append("Optional 20-session context incomplete")

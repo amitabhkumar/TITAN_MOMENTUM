@@ -304,6 +304,11 @@ def test_evening_pipeline_runs_sop17_recall_and_populates_market_movers(tmp_path
     assert len(digest["market_movers"]["top_gainers"]) > 0
 
     recall = json.loads((tmp_path / "processed" / RECALL_SUMMARY_FILENAME).read_text(encoding="utf-8"))
-    assert recall["recall_status"] == "AVAILABLE"
+    assert recall["recall_status"] == "MOVERS_ONLY_NO_VERIFIED_PUBLICATION"
+    movers = recall["latest_postmarket_recall"]
+    assert movers["publication_verified"] is False
+    assert movers["top20_gainers_recall"]["headline_recall_pct"] is None
+    assert movers["top20_losers_recall"]["expanded_recall_pct"] is None
+    assert not movers["missed_top20_gainers"] and not movers["missed_top20_losers"]
     assert recall["latest_postmarket_recall"]["session_date"] == "2026-12-04"
     assert recall["rolling_sessions_history"][0]["session_date"] == "2026-12-04"

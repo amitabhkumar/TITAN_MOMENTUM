@@ -255,13 +255,14 @@ def check_review(x, isin, row, feed):
             return False
         if x["decision"] == "withhold":
             return bool(x["reopen_on"].strip())
-        if x["decision"] != "reviewed" or not x["company_vs_sector"].strip():
+        if x["decision"] != "reviewed" or not x["company_vs_sector"].strip() or not required_windows(row):
             return False
         subjects = x["results"]
         if set(subjects) != {isin, *row["peers"]} or not row["peers"]:
             return False
         end = date.fromisoformat(x["quarter_end"])
         return (end <= date.fromisoformat(row["day"]) and x["period_confirmed"] is True
+                and len({v["basis"] for v in subjects.values()}) == 1
                 and all(v["isin"] == k and v["quarter_end"] == str(end) and v["currency_unit"] == "INR crore"
                         and v["basis"] in ("Standalone", "Consolidated") and v["fit"].strip()
                         and number(v["sales"]) and number(v["net"]) and valid_receipt(v, stamp(x["available"]))
@@ -291,9 +292,42 @@ def check_cues(feed, day, cutoff, gaps):
     return accepted, end.isoformat()
 
 
+def attested_changes(data, feed, cutoff, gaps):
+    """Carry unchanged paths only with dated exchange coverage from the pinned reference."""
+    if "classification_delta" not in feed:
+        return {}, set()
+    try:
+        base = stamp(data.route8_ref_time)
+        evidence = feed["classification_delta"]
+        coverage, changed = {}, set()
+        for venue, domain in (("NSE", "nseindia.com"), ("BSE", "bseindia.com")):
+            x = evidence[venue]
+            host = (urlparse(x["url"]).hostname or "").lower()
+            raw = x["report"]
+            if (not (host == domain or host.endswith("." + domain)) or raw["venue"] != venue
+                    or not valid_receipt(x, stamp(feed["as_of"])) or x["sha256"] != digest(encode(raw))
+                    or raw["reference_sha256"] != REFERENCE_SHA
+                    or raw["scope"] != "All reference ISINs" or raw["continuous"] is not True
+                    or not stamp(raw["from"]) <= base <= cutoff <= stamp(raw["through"]) <= stamp(x["available"])
+                    or not isinstance(raw["changed"], list)
+                    or not all(re.fullmatch(r"IN[A-Z0-9]{9}[0-9]", i) for i in raw["changed"])
+                    or raw["count"] != len(set(raw["changed"])) or len(raw["changed"]) != raw["count"]):
+                raise ValueError("Incomplete or mismatched industry history")
+            coverage[venue] = x["sha256"]
+            changed.update(raw["changed"])
+        current = {i: dict(reference=REFERENCE_SHA, unchanged=coverage) for i in data.route8_ref if i not in changed}
+        return current, changed
+    except EXCEPTIONS:
+        gaps.append("Unverified industry change records. Individual checks retained.")
+        return {}, set()
+
+
 def current_paths(data, day, feed, cutoff, gaps):
     """Use validated live profiles or a dated independent attestation of the same taxonomy path."""
-    current = {}
+    current, changed = attested_changes(data, feed, cutoff, gaps)
+    for i in changed & data.route8_ref.keys():
+        data.route8_ref.pop(i)
+        gaps.append(f"{i} changed industry needs review")
     blob = getattr(data, "classification_blob", None)
     blob_sha = digest(blob) if blob else None
     for i, path in data.route8_ref.items():
@@ -426,7 +460,8 @@ def run(data, triage, scheduled, cutoff):
                                          for sel in rows[i]["selection"].values()))
     summary["classification_review_counts"] = {k: len(v) for k, v in path_review.items()}
     payload = dict(summary, classification_review=path_review, classification_receipts=current, engine=version, indices=idx, evidence=evidence, rows=rows, cues=cues,
-                   peer_sources=data.peer_sources, reviews=reviews, required_isins=sorted(required), missing_isins=missing, pending_isins=pending, short_20=short,
+                   peer_sources=data.peer_sources, classification_delta=feed.get("classification_delta"),
+                   reviews=reviews, required_isins=sorted(required), missing_isins=missing, pending_isins=pending, short_20=short,
                    sessions=sessions[:21], use="Price screens only unless separately reviewed. No trading permission.")
     sha = write(path, payload)
     if read(path) != payload:

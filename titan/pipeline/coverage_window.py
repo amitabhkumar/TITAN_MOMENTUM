@@ -47,6 +47,8 @@ def research_window(gate, staged, routes, cutoff, prepared):
             route.status = RouteStatus.PARTIAL if partial else RouteStatus.UNAVAILABLE
             route.source = "Issuer and benchmark coverage incomplete. Peer results and global cues unverified."
             route.window = "Dated references and available index closes" if partial else "Unverified"
+    from titan.pipeline.supplemental import apply_receipts
+    apply_receipts(staged, routes)
     return ScanWindow(scheduled_cutoff=scheduled, evidence_cutoff=cutoff, observed_coverage_end=observed,
                       prepared_at=prepared, gap=gap,
                       coverage_basis="Start of reconciled BSE pagination, conservative lower bound. Other routes separate.")

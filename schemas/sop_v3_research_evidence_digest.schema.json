@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:titan:sop:v3.0:r1:research_evidence_digest:1.0.0",
+  "$id": "urn:titan:sop:v3.0:r1:research_evidence_digest:1.1.0",
   "title": "sop_v3_research_evidence_digest.json",
   "$comment": "Phase 2 design for approval. Standalone schema. Apply the semantic checks in TITAN_SOP_V3_Phase_2.html as well as Draft 2020-12 with format validation.",
   "description": "SOP V3.0 Rev 1 · pp. 1–4, 6–9 · Python evidence snapshot. No new decisions or scores. Every link is local to this digest or pinned by ID and SHA-256.",
@@ -49,7 +49,7 @@
       "$ref": "#/$defs/Instant"
     },
     "schema_version": {
-      "const": "1.0.0"
+      "const": "1.1.0"
     },
     "sop_version": {
       "const": "3.0"
@@ -3278,6 +3278,9 @@
             "pattern": "\\S"
           },
           "uniqueItems": true
+        },
+        "route8": {
+          "$ref": "#/$defs/Route8"
         }
       }
     },
@@ -4427,7 +4430,24 @@
         },
         "source_receipts": {
           "$ref": "#/$defs/FilePin"
+        },
+        "route8": {
+          "$ref": "#/$defs/FilePin"
+        },
+        "route8_master": {
+          "$ref": "#/$defs/FilePin"
+        },
+        "external": {
+          "$ref": "#/$defs/FilePin"
         }
+      },
+      "dependentRequired": {
+        "route8": [
+          "route8_master"
+        ],
+        "route8_master": [
+          "route8"
+        ]
       }
     },
     "PDFCarry": {
@@ -4599,6 +4619,268 @@
                   "Indicative",
                   "Matched"
                 ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Route8": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "current_paths": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mapped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "operating_pending": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unknown_identities": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "incomplete_optional_20": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "comparison_coverage_135": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "day": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "Unavailable",
+            "Partial",
+            "Done"
+          ]
+        },
+        "as_of": {
+          "$ref": "#/$defs/Instant"
+        },
+        "scheduled": {
+          "$ref": "#/$defs/Instant"
+        },
+        "verified_through": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Instant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "market": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          }
+        },
+        "reference": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reference_day": {
+          "type": "string",
+          "format": "date"
+        },
+        "reference_scope": {
+          "type": "string"
+        },
+        "reference_available": {
+          "$ref": "#/$defs/Instant"
+        },
+        "context_file": {
+          "type": "string",
+          "pattern": "^sop_v3_route8_[a-z0-9_]+[.]json$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "sector_changes_1d": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "work": {
+          "type": "object",
+          "properties": {
+            "price_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "listings": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "indices": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "comparisons": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "breadth": {
+          "type": "object",
+          "properties": {
+            "advances": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "declines": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "eligible": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "scope": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "classification_review_counts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "peer_basis": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "status",
+        "as_of",
+        "day",
+        "mapped",
+        "verified_through",
+        "gaps"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "Partial",
+                  "Done"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "current_paths",
+              "mapped",
+              "required",
+              "missing",
+              "operating_pending",
+              "unknown_identities",
+              "incomplete_optional_20",
+              "comparison_coverage_135",
+              "day",
+              "status",
+              "as_of",
+              "scheduled",
+              "verified_through",
+              "gaps",
+              "market",
+              "reference",
+              "reference_day",
+              "reference_scope",
+              "reference_available",
+              "context_file",
+              "sha256",
+              "sector_changes_1d",
+              "work",
+              "breadth",
+              "classification_review_counts",
+              "peer_basis"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "Done"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "gaps": {
+                "maxItems": 0
+              },
+              "missing": {
+                "const": 0
+              },
+              "operating_pending": {
+                "const": 0
+              },
+              "unknown_identities": {
+                "const": 0
+              },
+              "verified_through": {
+                "$ref": "#/$defs/Instant"
               }
             }
           }

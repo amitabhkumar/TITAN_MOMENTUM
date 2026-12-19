@@ -294,6 +294,9 @@ def _aggregate_window(
     unknown_pdf: frozenset[str] = frozenset(),
     unindexed: frozenset[str] = frozenset(),
 ) -> WindowPerformanceSummary:
+    if recall_reports is not None:
+        # Independent mover lists alone cannot establish misses on published calls.
+        recall_reports = [r for r in recall_reports if r.publication_verified is not False] or None
     pre_open_obs = [
         o for o in observations if o.outcome.cohort == CohortType.PRE_OPEN_ISSUED
     ]
@@ -537,6 +540,8 @@ def generate_weekly_strategy_review(
         unavailable_inputs.append("Setup or confidence unavailable for outcomes without a matching decision.")
     if all_baselines is None:
         unavailable_inputs.append("Verified same-cutoff baseline history is unavailable.")
+    if all_recall_reports and any(r.publication_verified is False for r in all_recall_reports):
+        unavailable_inputs.append("Mover-only sessions excluded from published recall. Missing pre-open proof.")
     if all_recall_reports is None:
         unavailable_inputs.append("Verified independent missed-mover recall history is unavailable.")
 
@@ -572,7 +577,7 @@ def generate_weekly_strategy_review(
                 f"Losers Headline={weekly_sum.top20_losers_headline_hits}/{weekly_sum.top20_losers_opportunities} "
                 f"(Expanded={weekly_sum.top20_losers_expanded_hits}/{weekly_sum.top20_losers_opportunities}). "
                 f"Cumulative Top-20 opps={gov.cumulative_top20_opportunities}."
-                if all_recall_reports is not None else "Verified independent missed-mover recall history is unavailable."
+                if weekly_sum.top20_gainers_opportunities is not None else "Published-list recall N/A. No eligible weekly cohort."
             ),
         ),
         WeeklyQuestionAnswer(

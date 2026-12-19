@@ -440,7 +440,10 @@ def _run_formal_pipeline_job(
         if scan_window.gap:
             history_notes.append(scan_window.gap)
         from titan.pipeline.route8 import integrate
-        integrate(staged_data, triage, routes_matrix, datetime.fromisoformat(gate.cutoff_time_ist), observed_cutoff)
+        from titan.pipeline.market_coverage import confirmed
+        scheduled = datetime.fromisoformat(gate.cutoff_time_ist)
+        confirmed(staged_data, triage.momentum_scan, routes_matrix, scheduled, observed_cutoff)
+        integrate(staged_data, triage, routes_matrix, scheduled, observed_cutoff)
         completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
         if scan_window.gap or staged_data.price_load_errors:
             completeness = ReportCompleteness.PRELIMINARY

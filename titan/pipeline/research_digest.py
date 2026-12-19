@@ -19,10 +19,12 @@ def coverage(report, data, requested, actual, receipt):
     health = data.history_health
     if health and not health["core_files_verified"]:
         gaps.append(f"60-session history incomplete. Verified core files by feed {health['counts']}.")
+    if getattr(data, "external_gap", None):
+        gaps.append(data.external_gap)
     if not data.nse_announcement_evidence:
         gaps.append("NSE corporate announcement index unavailable. Deal files cover separate disclosures.")
-    else:
-        gaps.append(data.nse_announcement_evidence.get("gap", "NSE disclosure coverage incomplete"))
+    elif data.nse_announcement_evidence.get("gap"):
+        gaps.append(data.nse_announcement_evidence["gap"])
     gaps.extend(data.classification_gaps)
     mapped = {r.isin for r in scan.listings if r.isin in data.classifications} if scan else set()
     for route in report.routes_coverage:
@@ -42,19 +44,21 @@ def coverage(report, data, requested, actual, receipt):
                          status=status, receipt=getattr(data, "route8_pin", None) or receipt,
                          observations=count, gap=" | ".join(missing) or None))
             continue
-        if status == "Done":
-            status = "Partial"  # A staging success alone cannot establish the full research scope.
+        if status == "Done" and route.route_id not in getattr(data, "checked_routes", set()):
+            status = "Partial"  # Ingest success alone cannot establish research scope.
         measured = scan.metric_counts if scan else {}
         count = {1: len(data.momentum_by_listing), 2: measured.get("rvol20"), 3: measured.get("delivery_pct"),
                  4: max((measured.get(k, 0) for k in ("range20", "ma20", "ma50")), default=0),
                  5: len(data.bse_announcements) + len(data.nse_announcements), 6: len(data.nse_deals) + len(getattr(data, "bse_deals", [])),
                  8: len(mapped), 9: len(data.ca_events)}.get(route.route_id)
+        extra = getattr(data, "external_streams", {}).get(route.route_id)
+        if extra:
+            count = (count or 0) + extra["count"]
         if count and status == "Unavailable":
             status = "Partial"
         if status == "Unavailable":
             count = None
         gap = f"{route.route_name} — {route.source.rstrip('.')}. {route.window}"
-        gaps.append(gap)
         end = ist(report.scan_window.observed_coverage_end) if route.route_id == 5 else None
         if route.route_id in (1, 2, 3, 4, 8) and count and health:
             feeds = {1: ("NSE", "BSE"), 2: ("NSE", "BSE"), 3: ("NSE", "delivery"),
@@ -68,9 +72,13 @@ def coverage(report, data, requested, actual, receipt):
                 sessions = {d.deal_date for d in data.nse_deals}
                 if len(sessions) == 1:
                     end = str(next(iter(sessions))) + "T15:30:00+05:30"
+        if status == "Done" and end:
+            gap = None
+        else:
+            gaps.append(gap)
         window = dict(requested, through=end or requested["from"])
         routes[key] = dict(status=status, watermark_ids=[key], window=window, scope=route.scope,
-                           screened=count, gaps=[gap])
+                           screened=count, gaps=[gap] if gap else [])
         attempted = None
         if route.route_id == 5:
             attempted = ist(report.scan_window.observed_coverage_end)
@@ -78,6 +86,11 @@ def coverage(report, data, requested, actual, receipt):
                      route_keys=[key], prior_success_through=None, overlap_seconds=0,
                      requested=requested, attempted_at=attempted, last_success_through=end,
                      status=status, receipt=receipt, observations=count, gap=gap))
+        if extra and route.route_id == 7:
+            marks[-1].update(prior_success_through=extra["prior"], overlap_seconds=extra["overlap"],
+                             attempted_at=extra["attempted"], last_success_through=extra["through"],
+                             requested=dict(requested, **{"from": extra["start"]}), receipt=data.external_pin)
+            routes[key]["window"] = {"from": extra["start"], "through": extra["through"]}
     if report.scan_window.gap:
         gaps.append(report.scan_window.gap)
     gaps.extend(data.price_load_errors)
@@ -138,6 +151,8 @@ def publish_research(processed, report, data, full, recall_path, write):
             raise ValueError("Route 8 source changed during export")
         pins["route8"] = data.route8_pin
         pins["route8_master"] = master
+    if getattr(data, "external_receipt", None):
+        data.external_pin = pins["external"] = pin(root, data.external_receipt)
     scope, marks = coverage(report, data, requested, actual, pins["source_receipts"])
     body = records(report, data, ROUTES, pins, day, target, prepared, full["market_movers"], root)
     recall_bytes = recall_path.read_bytes()
@@ -179,11 +194,13 @@ def publish_research(processed, report, data, full, recall_path, write):
                  reason=r["reason"] or "Verified PDF pin unavailable")
             for r in full["pdf_delivery"]["carry_forward"]]
     doc = dict(record_type="ResearchEvidenceDigest", digest_id="research." + report.run_id, prepared_at=prepared,
-        schema_version="1.0.0", sop_version="3.0", sop_revision=1, run=run, continuity=continuity,
+        schema_version="1.1.0", sop_version="3.0", sop_revision=1, run=run, continuity=continuity,
         coverage=scope, accounting=dict(raw=counts.raw_items, duplicates=counts.raw_items-counts.unique_items,
         unique=counts.unique_items, routine=counts.routine_items, assessed=counts.assessed_items,
         pending=counts.pending_items, consequential_pending=len(pending), candidates=len(body["candidates"])),
-        completeness="PRELIMINARY", consequential_pending_event_ids=pending,
+        completeness=("COMPLETE" if report.completeness.value == "COMPLETE" and not pending and not scope["gaps"]
+                     and all(x["status"] == "Done" for x in scope["routes"].values()) else "PRELIMINARY"),
+        consequential_pending_event_ids=pending,
         recall=dict(filename=recall_path.name, summary=link,
                     source_run_id=report.run_id if through else None, through_session=through,
                     open_investigation_ids=[], open_warning_ids=[w["warning_id"] for w in body["warnings"]]),
@@ -195,7 +212,7 @@ def publish_research(processed, report, data, full, recall_path, write):
         timed_observations=[], recall_findings=[], **body)
     if getattr(data, "route8_summary", None):
         doc["market_context"].update(route8=data.route8_summary,
-                                     gaps=["Broker evidence requires separate review.", *data.route8_summary["gaps"]])
+                                     gaps=[*scope["routes"][ROUTES[6]]["gaps"], *data.route8_summary["gaps"]])
     validate_research(doc)
     write(processed / FILENAME, doc)
     full["research_digest"] = pin(root, (processed / FILENAME).read_bytes())

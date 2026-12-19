@@ -22,6 +22,8 @@ def event_record(item, route_keys, raw, price_day):
     deal = getattr(item, "deal", None)
     kind = "Deal" if deal else "Technical signal" if technical else "Release"
     keys = [route_keys[5]] if deal else [route_keys[1], route_keys[3]] if technical else [route_keys[4]]
+    if getattr(item, "source", "").startswith("RESEARCH_ROUTE_"):
+        keys = [route_keys[int(item.source.rsplit("_", 1)[1])-1]]
     ref = "source." + proof.version_id
     public = ist(proof.earliest_public_at)
     level = proof.read_level if proof.retrieved_at and proof.available_at else "Unavailable"
@@ -130,6 +132,8 @@ def records(report, data, route_keys, pins, day, target, prepared, movers, direc
         event, source = event_record(item, route_keys, pins["raw_index"], day)
         if item.provenance.version_id in data.notice_bodies:
             source["archive_ref"] = pin(directory, data.notice_bodies[item.provenance.version_id][0])
+        if getattr(item, "source", "").startswith("RESEARCH_ROUTE_"):
+            source["archive_ref"] = pins["external"]
         events.append(event)
         evidence.append(source)
         refs[item.event_id] = source["evidence_id"]

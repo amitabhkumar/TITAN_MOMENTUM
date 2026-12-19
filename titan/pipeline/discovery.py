@@ -113,7 +113,9 @@ def run_discovery_triage(staged, *, session_date, run_id, reviews=None, cutoff=N
 
     # Union first. Resolve copies by exchange publication time and content, never scan order.
     copies = disclosures(staged, detected, cutoff, reviews)
-    for observation in [*deals(staged, detected), *(Observation(p, technical=True) for p in technical)]:
+    from titan.pipeline.supplemental import additional
+    extra = [Observation(x) for x in additional(staged, cutoff, detected)]
+    for observation in [*extra, *deals(staged, detected), *(Observation(p, technical=True) for p in technical)]:
         copies.setdefault(observation.item.event_id, []).append(observation)
     listings = defaultdict(list)
     for key in sorted(copies):
