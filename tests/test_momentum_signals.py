@@ -45,7 +45,12 @@ def test_structural_signals_group_into_one_pending_event_despite_low_volume(monk
     assert len(scan.observations) == len(pending) == 1
     observation = scan.observations[0]
     assert set(observation.triggers) == flags
-    assert pending[0].event_id == observation.signal_id == pending[0].lineage_id
+    assert pending[0].event_id == observation.signal_id
+    assert pending[0].lineage_id == observation.lineage_id
+    assert pending[0].provenance.version_id == observation.version_id
+    assert len({observation.signal_id, observation.lineage_id, observation.source_identity,
+                observation.version_id}) == 4
+    assert not hasattr(pending[0], "decision_id")
     assert pending[0].direction == "Pending"
     assert pending[0].public_time.startswith("N/A")
     assert scan.sources == ["example-eod-source.csv"]
@@ -81,7 +86,9 @@ def test_short_and_unverified_histories_do_not_claim_verified_leads(monkeypatch)
     assert at_49.metric_counts["ma50"] == 1 and at_49.metric_counts["ma50_cross"] == 0
 
     raw, pending = _scan(monkeypatch, _listing(12, 200, verified=False))
-    assert raw.listings[0].breakout_50d and raw.listings[0].rvol20 == 2
+    row = raw.listings[0]
+    assert row.breakout_50d is row.rvol20 is row.ma20 is row.ma50 is row.previous_close is None
+    assert not row.returns and row.issues[0].status == "Quarantined"
     assert raw.provisional_metric_counts["rvol20"] == 1 and raw.metric_counts["rvol20"] == 0
     assert not raw.observations and not pending
 
@@ -94,3 +101,13 @@ def test_adjusted_breakdown_and_ma_use_comparable_prices_and_volume():
     assert metrics.rvol20 == 1 and metrics.ma50_incl_signal == 10
     assert metrics.prior_low_50d == 9.5 and metrics.prior_high_50d == 10.5
     assert metrics.breakdown_50d is False and metrics.ma50_cross == "none"
+
+
+def test_unknown_adjustment_overrides_computed_values_in_export(monkeypatch):
+    from titan.pipeline.research_metrics import metric_snapshot
+    scan, _ = _scan(monkeypatch, _listing(12, 200))
+    row = scan.listings[0].model_copy(update={"adjustment_status": "Unknown"})
+    result = metric_snapshot(row, CUTOFF.isoformat(), None, None, "source")
+    assert result["issues"][0]["status"] == "Quarantined"
+    for key in ("return_1_pct", "ma20_inr", "ma50_inr", "breakout50", "rvol20"):
+        assert result["values"][key] is None

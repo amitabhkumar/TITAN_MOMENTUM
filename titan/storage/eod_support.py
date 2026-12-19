@@ -164,3 +164,53 @@ def reviewed_delivery(folder: Path, day: date, cutoff: datetime) -> bytes | None
         raise ValueError("Wrong recovered ZIP checksum")
     return body
 
+def roll_support(directory: Path, cutoff: datetime) -> tuple[str, bytes] | None:
+    """Advance a previously verified window only when both daily inputs and every prior day exist."""
+    base = directory.parent.parent.parent / "eod_history" / "support"
+    day = date.fromisoformat(directory.name)
+    days = session_window(day)
+    if (len(days) != 60 or days[0] != day or not (base / "sources.json").is_file()
+            or (base / str(day)).exists()):
+        return None
+    prior = json.loads((base / "sources.json").read_bytes())
+    bodies, receipts = {}, {}
+    for rel, rec in prior.items():
+        if not str(days[-1]) <= rel.split("/")[0] < str(day):
+            continue
+        path = base / rel
+        if not path.resolve().is_relative_to(base.resolve()):
+            raise ValueError("Unexpected source path")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != rec["sha256"]:
+            raise ValueError("Changed prior supplement")
+        receipts[rel], bodies[rel] = rec, raw
+    indices = day.strftime("ind_close_all_%d%m%Y.csv")
+    market = directory / "nse_market_data"
+    meta = json.loads((market / "manifest.json").read_bytes())
+    match, = [m for m in meta["datasets"] if m.get("file") == indices]
+    url = "https://nsearchives.nseindia.com/content/indices/" + indices
+    body = (market / indices).read_bytes()
+    if (match["status"] != "VALIDATED_DATED_CSV" or match["source"] != url
+            or datetime.fromisoformat(meta["finished_at"]) > cutoff
+            or hashlib.sha256(body).hexdigest() != match["sha256"]):
+        raise ValueError("Invalid index acquisition")
+    validate(body, "indices", day)
+    files = staged_supplement(directory, cutoff)
+    delivery_rows(next(iter(files.values())), day)
+    files[indices] = body
+    for filename, raw in files.items():
+        rel = f"{day}/{filename}"
+        src = url if filename == indices else day.strftime("https://www.bseindia.com/BSEDATA/gross/%Y/SCBSEALL%d%m.zip")
+        receipts[rel] = {"url": src, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+        bodies[rel] = raw
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel in sorted(bodies):
+            z.writestr(rel, bodies[rel])
+        z.writestr("sources.json", json.dumps(receipts, sort_keys=True))
+    payload = buf.getvalue()
+    timestamp = cutoff.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    name = f"core-v1_{day}_{timestamp}_{hashlib.sha256(payload).hexdigest()}.zip"
+    with tempfile.TemporaryDirectory() as tmp:
+        restore_support(payload, name, Path(tmp), cutoff)
+    return name, payload

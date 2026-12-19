@@ -42,7 +42,8 @@ def _verified_original(client: GoogleDriveClient, path: Path, record: FreezeReco
     if (record.artifact_basename != name or not record.durably_frozen
             or record.json_state != JsonFreezeState.VERIFIED
             or record.json_file_id != str(source["id"]) or record.json_sha256 != hashlib.sha256(raw).hexdigest()
-            or record.issued_at_ist != report.freeze_record.issued_at_ist):
+            or (report.freeze_record.issued_at_ist and record.issued_at_ist != report.freeze_record.issued_at_ist)
+            or (not report.freeze_record.issued_at_ist and record.issued_at_ist != record.verified_at_ist)):
         raise ValueError("Freeze evidence does not verify the original name, issue time, Drive ID and SHA-256.")
     return report.model_copy(update={"freeze_record": record})
 

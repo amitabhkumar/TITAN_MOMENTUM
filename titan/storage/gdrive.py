@@ -342,6 +342,8 @@ class GoogleDriveStateSync:
         self.frozen_dir = frozen_dir
         self.staging_dir = staging_dir
         self._downloaded_eod_hashes: dict[Path, bytes] = {}
+        self._processed_inputs = {}
+        self.recovered_packages = {}
         self._job: str | None = None
         self._session_date: str | None = None
 
@@ -453,6 +455,14 @@ class GoogleDriveStateSync:
                     continue
                 files_to_pull.append((subdir, matches[-1]))
 
+            # Keep the optional CA feed with the matching dated listing master.
+            if not indices_only and "reference_data" in subfolders:
+                ca_name = date.fromisoformat(session_name).strftime("ca_feed_%d%m%Y.csv")
+                refs = files_cache.get(subfolders["reference_data"], [])
+                feeds = [f for f in refs if f.get("name") == ca_name]
+                if len(feeds) == 1:
+                    files_to_pull.append(("reference_data", feeds[0]))
+
             if not indices_only and "bse_data" in subfolders:
                 master_dir = self._find_child_folder_id(subfolders["bse_data"], "security_master")
                 if master_dir is not None:
@@ -506,6 +516,9 @@ class GoogleDriveStateSync:
     ) -> dict[str, int]:
         self._job = job
         self._session_date = session_date
+        self.recovered_packages.clear()
+        self._processed_inputs.clear()
+        self._downloaded_eod_hashes.clear()
         clock = cutoff or datetime.now(ZoneInfo("Asia/Kolkata"))
         if clock.tzinfo is None:
             raise ValueError("Drive sync cutoff must include its timezone")
@@ -566,10 +579,20 @@ class GoogleDriveStateSync:
         processed_dir.mkdir(parents=True, exist_ok=True)
         processed_pulled = 0
         processed_folder_id = self.client.ensure_folder("processed")
-        processed_items = list(self.client.list_files(processed_folder_id))
+        if job:
+            self._processed_inputs.update({p.name: hashlib.sha256(p.read_bytes()).digest()
+                                           for p in processed_dir.glob("*.json") if p.is_file()})
+        processed_items = self.client.list_files(processed_folder_id)
         for item in processed_items:
             name = str(item.get("name", ""))
-            if name.startswith("sop_v3_route8_"):
+            if not name.endswith(".json") or Path(name).name != name:
+                continue
+            if job:
+                # A previous run's large exports are outputs. Never republish them from another job.
+                if name not in {"sop_v3_recall_summary.json", "sop_v3_bse_filing_reviews.json",
+                                "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json",
+                                "sop_v3_route8_delivery_2026-12-16.json", "sop_v3_coverage_inputs.json"}:
+                    continue
                 if sum(it["name"] == name for it in processed_items) != 1:
                     continue
                 try:
@@ -577,10 +600,12 @@ class GoogleDriveStateSync:
                         continue
                 except (KeyError, ValueError, TypeError):
                     continue
-            if name.endswith(".json") and Path(name).name == name:
-                raw = self.client.download_bytes(str(item["id"]))
-                (processed_dir / name).write_bytes(raw)
-                processed_pulled += 1
+            raw = self.client.download_bytes(str(item["id"]))
+            if item.get("md5Checksum") and hashlib.md5(raw, usedforsecurity=False).hexdigest() != item["md5Checksum"]:
+                raise ValueError(f"Processed input changed while restoring {name}")
+            (processed_dir / name).write_bytes(raw)
+            self._processed_inputs[name] = hashlib.sha256(raw).digest()
+            processed_pulled += 1
 
         from googleapiclient.errors import HttpError
 
@@ -613,6 +638,12 @@ class GoogleDriveStateSync:
             pending.write_text(json.dumps(receipt), encoding="utf-8")
             pending.replace(shadow / ".restore.json")
             logger.info("EOD history restore | %s", window)
+
+        if job and job.startswith(("run-", "pipeline-")) and mode in formal_modes:
+            from titan.storage.scan_inputs import ScanInputs
+            inputs = ScanInputs(self.client, self.staging_dir, clock, self._downloaded_eod_hashes)
+            context = inputs.restore(job, target, is_trading_day)
+            logger.info("Restored %d dated inputs with %d gaps", len(context["verified"]), len(context["gaps"]))
 
         logger.info(
             "Drive sync_down complete | ledgers=%d | prior_frozen=%d | processed=%d | staging_eod_files=%d",
@@ -681,6 +712,10 @@ class GoogleDriveStateSync:
                     keep_eod = job_folder["name"] == "ingest-eod" and (
                         len(protected_eod) < EOD_WINDOW_SESSIONS or folder_dt in protected_eod
                     )
+                    if (job_folder["name"] in ("pipeline-evening", "pipeline-postmarket")
+                            and (len(protected_eod) < EOD_WINDOW_SESSIONS or folder_dt in protected_eod)):
+                        # Dated learning snapshots are required beyond the staging retention period.
+                        continue
                     if folder_dt < cutoff_dt and not keep_eod:
                         self.client.trash_item(str(date_folder["id"]))
                         pruned += 1
@@ -694,6 +729,9 @@ class GoogleDriveStateSync:
     ) -> dict[str, int]:
         eod_root = self.staging_dir / "ingest-eod"
         archive_failures: dict[str, str] = {}
+        if self.recovered_packages:
+            from titan.storage.recovery_store import publish_packages
+            publish_packages(self.client, self.recovered_packages)
         if eod_root.is_dir() and self._job in (None, "run-evening", "ingest-eod"):
             sessions = [eod_root / self._session_date] if self._session_date else sorted(eod_root.iterdir())
             for directory in sessions:
@@ -735,6 +773,18 @@ class GoogleDriveStateSync:
                 if target_folder is None:
                     target_folder = self.client.ensure_path(list(cache_key))
                     folder_cache[cache_key] = target_folder
+                if p.name == "same_cutoff_baseline.json":
+                    existing = self.client.find_file(target_folder, p.name, require_unique=True)
+                    if existing:
+                        if self.client.download_bytes(existing["id"]) != raw:
+                            raise ValueError("Refusing to overwrite a different frozen baseline")
+                        continue
+                    fid, _ = self.client.create_bytes(target_folder, p.name, raw, mimetype="application/json")
+                    if self.client.download_bytes(fid) != raw:
+                        raise ValueError("Baseline readback failed")
+                    staging_files_pushed += 1
+                    manifests_pushed += 1
+                    continue
                 self.client.upsert_bytes(
                     target_folder,
                     p.name,
@@ -749,12 +799,21 @@ class GoogleDriveStateSync:
         processed_files_pushed = 0
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
+            from titan.storage.evidence_store import publish_index, INDEX
+            index = processed_dir / INDEX
+            evidence = None
+            if (index.is_file() and self._processed_inputs.get(INDEX) != hashlib.sha256(index.read_bytes()).digest()
+                    and self._job in ("run-evening", "run-morning", "pipeline-evening", "pipeline-morning")):
+                evidence = publish_index(self.client, index)
             for p in sorted(processed_dir.glob("*.json")):
-                if p.name.startswith("sop_v3_route8_delivery_"):
+                if p.name == INDEX and evidence:
                     continue
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name in {
-                    "sop_v3_bse_filing_reviews.json", "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json"
+                    "sop_v3_bse_filing_reviews.json", "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json",
+                                "sop_v3_route8_delivery_2026-12-16.json", "sop_v3_coverage_inputs.json"
                 }:
+                    continue
+                if self._processed_inputs.get(p.name) == hashlib.sha256(p.read_bytes()).digest():
                     continue
                 self.client.upsert_bytes(
                     processed_folder_id,
@@ -762,6 +821,10 @@ class GoogleDriveStateSync:
                     p.read_bytes(),
                     mimetype="application/json",
                 )
+                processed_files_pushed += 1
+
+            if evidence:
+                self.client.upsert_bytes(processed_folder_id, INDEX, evidence, mimetype="application/json")
                 processed_files_pushed += 1
 
         if archive_failures:

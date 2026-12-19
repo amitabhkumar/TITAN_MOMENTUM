@@ -35,6 +35,7 @@ class PreCutoffBaselineCandidate(BaseModel):
     series: str
     isin: str
     prior_return_pct: float
+    reported_turnover_inr: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     rvol20: float | None = None
 
 
@@ -50,6 +51,7 @@ class BaselinePick(BaseModel):
     series: str
     isin: str
     prior_return_pct: float
+    reported_turnover_inr: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     rvol20: float
     realized_daily_return_pct: float | None = None
     realized_signed_return_pct: float | None = None
@@ -66,6 +68,7 @@ class SameCutoffRvol20Baseline(BaseModel):
     cutoff_time_ist: str
     created_at_ist: str
     is_backfilled_after_outcomes: Literal[False] = False
+    gaps: list[str] = Field(default_factory=list)
     top5_positive: list[BaselinePick] = Field(default_factory=list, max_length=5)
     top5_negative: list[BaselinePick] = Field(default_factory=list, max_length=5)
 
@@ -103,7 +106,11 @@ def build_same_cutoff_rvol20_baseline(
     SOP-19: Construct the pre-open RVOL20 Top-5 positive and Top-5 negative baseline
     at the exact same cutoff as TITAN's forecast.
     """
-    # Deduplicate cross-listed ISINs, keeping highest RVOL20 (preferring NSE on tie)
+    # Deduplicate cross-listed ISINs, by RVOL20, reported turnover, then stable identifier
+    def order(c):
+        turnover = c.reported_turnover_inr
+        return (-c.rvol20, turnover is None, -(turnover or 0), c.isin, c.exchange, c.series, c.ticker)
+
     by_isin: dict[str, PreCutoffBaselineCandidate] = {}
     for c in candidates:
         clean_isin = c.isin.strip().upper()
@@ -119,21 +126,19 @@ def build_same_cutoff_rvol20_baseline(
         else:
             prev = by_isin[clean_isin]
             assert prev.rvol20 is not None
-            if (c.rvol20 > prev.rvol20) or (
-                abs(c.rvol20 - prev.rvol20) <= 1e-9 and c.exchange == "NSE" and prev.exchange != "NSE"
-            ):
+            if order(c) < order(prev):
                 by_isin[clean_isin] = c
 
     deduped = list(by_isin.values())
 
     pos_sorted = sorted(
         [c for c in deduped if c.prior_return_pct > 0],
-        key=lambda x: (-float(x.rvol20 or 0.0), -x.prior_return_pct, x.ticker),
+        key=order,
     )[:5]
 
     neg_sorted = sorted(
         [c for c in deduped if c.prior_return_pct < 0],
-        key=lambda x: (-float(x.rvol20 or 0.0), x.prior_return_pct, x.ticker),
+        key=order,
     )[:5]
 
     top5_pos = [
@@ -146,7 +151,7 @@ def build_same_cutoff_rvol20_baseline(
             ticker=c.ticker.strip().upper(),
             series=c.series.strip().upper(),
             isin=c.isin.strip().upper(),
-            prior_return_pct=c.prior_return_pct,
+            prior_return_pct=c.prior_return_pct, reported_turnover_inr=c.reported_turnover_inr,
             rvol20=float(c.rvol20),
         )
         for idx, c in enumerate(pos_sorted, start=1)
@@ -162,7 +167,7 @@ def build_same_cutoff_rvol20_baseline(
             ticker=c.ticker.strip().upper(),
             series=c.series.strip().upper(),
             isin=c.isin.strip().upper(),
-            prior_return_pct=c.prior_return_pct,
+            prior_return_pct=c.prior_return_pct, reported_turnover_inr=c.reported_turnover_inr,
             rvol20=float(c.rvol20),
         )
         for idx, c in enumerate(neg_sorted, start=1)
@@ -173,6 +178,9 @@ def build_same_cutoff_rvol20_baseline(
         session_date=session_date,
         cutoff_time_ist=cutoff_time_ist,
         created_at_ist=created_at_ist,
+        gaps=(["Reported turnover unavailable for at least one eligible security. "
+               "Missing amounts sort last at tied RVOL20. No proxy used."]
+              if any(c.reported_turnover_inr is None for c in deduped) else []),
         top5_positive=top5_pos,
         top5_negative=top5_neg,
     )
@@ -183,8 +191,8 @@ class V3OutcomeObservation(BaseModel):
 
     sop_version: Literal["V3.0_Rev1"] = SOP_VERSION_LOCK
     is_reconstructed: Literal[False] = False
-    setup_type: SetupType
-    confidence: Literal["High", "Medium", "Low"]
+    setup_type: SetupType | None
+    confidence: Literal["High", "Medium", "Low"] | None
     outcome: OutcomeRecord
 
 
@@ -515,7 +523,7 @@ def generate_weekly_strategy_review(
     # Setup & confidence breakdown for Q2
     setup_counts: dict[str, int] = {s.value: 0 for s in SetupType}
     for o in all_observations:
-        if o.outcome.cohort == CohortType.PRE_OPEN_ISSUED:
+        if o.outcome.cohort == CohortType.PRE_OPEN_ISSUED and o.setup_type is not None:
             setup_counts[o.setup_type.value] += 1
 
     top_fail_cat = max(
@@ -525,6 +533,8 @@ def generate_weekly_strategy_review(
     )
 
     unavailable_inputs = []
+    if any(o.setup_type is None or o.confidence is None for o in all_observations):
+        unavailable_inputs.append("Setup or confidence unavailable for outcomes without a matching decision.")
     if all_baselines is None:
         unavailable_inputs.append("Verified same-cutoff baseline history is unavailable.")
     if all_recall_reports is None:

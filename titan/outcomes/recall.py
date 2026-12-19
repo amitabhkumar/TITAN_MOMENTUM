@@ -54,6 +54,7 @@ class RankedMover(BaseModel):
     post_cutoff_event_note: str = ""
     captured_headline: bool = False
     captured_expanded: bool = False
+    matched_pending_ids: list[str] = Field(default_factory=list)
     matched_decision_ids: list[str] = Field(default_factory=list)
 
 
@@ -125,7 +126,7 @@ def _is_pre_open_eligible(
     SOP-17: Only pre-open issued decisions qualify for pre-open recall credit.
     Early cutoff alone does NOT qualify a late-issued list (CohortType.LATE or issued >= open).
     """
-    if decision.cohort == CohortType.LATE:
+    if decision.cohort != CohortType.PRE_OPEN_ISSUED:
         return False
 
     if list_issued_at_ist:
@@ -255,10 +256,11 @@ def evaluate_missed_mover_recall(
         open_dt = datetime.fromisoformat(f"{session_date}T{market_open_hhmm}+05:30")
         list_is_late = issued_dt >= open_dt
 
-    if not list_is_late:
+    pending_by_isin = {}
+    if not list_is_late and list_issued_at_ist:
         for pend in (pending_items or []):
-            isin_key = pend.security.isin.strip().upper()
-            expanded_isins.setdefault(isin_key, []).append(pend.decision_id)
+            if pend.is_consequential and pend.security.isin and pend.security.identity_state == "Verified":
+                pending_by_isin.setdefault(pend.security.isin.strip().upper(), []).append(pend.pending_id)
 
     # Sort positive gainers (> 0) and negative losers (< 0) independently
     positives = sorted(
@@ -301,7 +303,8 @@ def evaluate_missed_mover_recall(
                     post_cutoff_information=bool(m["post_cutoff_information"]),
                     post_cutoff_event_note=str(m["post_cutoff_event_note"]),
                     captured_headline=(len(h_ids) > 0),
-                    captured_expanded=(len(e_ids) > 0),
+                    captured_expanded=bool(e_ids or pending_by_isin.get(isin_k)),
+                    matched_pending_ids=pending_by_isin.get(isin_k, []),
                     matched_decision_ids=all_ids,
                 )
             )

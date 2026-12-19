@@ -208,7 +208,7 @@ def parse_bse_udiff_bhavcopy(payload: bytes) -> list[BseUdiffEquityRow]:
         scrip_code = row["FinInstrmId"].strip()
         ticker = (row.get("TckrSymb") or scrip_code).strip().upper()
         issuer_name = (row.get("FinInstrmNm") or ticker).strip()
-        series = (row.get("SctySrs") or "X").strip().upper()
+        series = (row.get("SctySrs") or "").strip().upper()
         isin = row["ISIN"].strip().upper()
 
         bar = DailyOhlcvBar(

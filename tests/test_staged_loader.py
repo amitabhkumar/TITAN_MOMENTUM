@@ -102,7 +102,7 @@ def test_load_staged_session_data_hydrates_universe_context_recall_and_access(tm
     )
 
     assert staged.universe.unique_issuer_count() == 2  # RELIANCE + BSEONLY (NIFTYBEES excluded)
-    assert staged.access_by_symbol_series[("RELIANCE", "EQ")].label == AccessLabel.NO_KNOWN_CONSTRAINT
+    assert staged.access_by_symbol_series[("RELIANCE", "EQ")].label == AccessLabel.UNKNOWN
     assert len(staged.nse_deals) == 1
     assert len(staged.bse_announcements) == 1
 

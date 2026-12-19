@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
+import zipfile
 import tempfile
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,11 +16,14 @@ from titan.storage.eod_history import (
     restore_eod_bundle, session_window,
 )
 
+from titan.storage.eod_support import hydrate_support, roll_support
+
 if TYPE_CHECKING:
     from titan.storage.gdrive import GoogleDriveClient
 
 EXCHANGES = ("NSE", "BSE")
 MAX_PACKAGE_READS = len(EXCHANGES) * EOD_WINDOW_SESSIONS
+# A small, separate allowance for a second, equivalent v1 representation.
 MAX_TWIN_READS = 8
 
 
@@ -121,6 +126,13 @@ def publish_eod_session(client: GoogleDriveClient, directory: Path) -> dict:
     if failures:
         # The other exchange was attempted; the caller must retain staging after an archive write failure.
         raise OSError(f"Could not archive EOD acquisition for {day}: {'; '.join(failures)}")
+    if len(stored) == 2:
+        try:
+            extra = roll_support(directory, datetime.now(timezone.utc))
+            if extra:
+                client.upsert_bytes(folder, *extra, mimetype="application/zip")
+        except (ValueError, OSError, HttpError, LookupError, TypeError, zipfile.BadZipFile) as exc:
+            logging.getLogger(__name__).warning("Core supplement incomplete for %s: %s", day, exc)
     return stored
 
 
@@ -253,7 +265,7 @@ def hydrate_eod_history(
     client: GoogleDriveClient, *, staging_dir: Path, signal_session: date, cutoff: datetime,
     context_session: date | None = None,
 ) -> dict:
-    """Restore a verified window with a limit of 120 archive reads plus eight possible paired-copy checks."""
+    """Restore a verified window with 120 ordinary reads and up to eight additional twin checks."""
     if cutoff.utcoffset() is None:
         raise ValueError("Historical EOD cutoff must include its timezone")
     days = (session_window(signal_session) if context_session is None
@@ -272,7 +284,7 @@ def hydrate_eod_history(
     files = []
     try:
         archive = client.ensure_folder("eod_history")
-        files = list(client.list_files(archive))
+        files = client.list_files(archive)
         for item in files:
             key = parse_bundle_name(item["name"])
             if key is not None and key.session in days:
@@ -280,8 +292,10 @@ def hydrate_eod_history(
     except (HttpError, OSError) as exc:
         archive_error = f"Could not list immutable EOD archive: {exc}"
 
-    from titan.storage.eod_support import hydrate_support
     support = hydrate_support(client, files, days if not context_session else [], shadow, cutoff)
+    if not context_session:
+        from titan.storage.recovery_store import restore_extras
+        restore_extras(client, files, shadow, days, cutoff)
     legacy = _LegacyStaging(client)
     restored = dict.fromkeys(EXCHANGES, 0)
     missing = {}
@@ -328,9 +342,9 @@ def hydrate_eod_history(
     return {
         "signal_session": days[0].isoformat() if days else (str(context_session) if context_session else None),
         "cutoff": cutoff.isoformat(), "requested_sessions": 1 if context_session else EOD_WINDOW_SESSIONS,
-        "confirmed_calendar_sessions": len(days),
+        "confirmed_calendar_sessions": len(days), "support": support,
         "verified_dates": full_dates, "partial_dates": partial_dates,
         "restored_by_exchange": restored, "archive_packages_read": remote_reads,
-        "core_support": support, "twin_reads": MAX_TWIN_READS - twin_budget[0], "packages_seeded": seeded, "missing": missing, "recovery": recovery,
+        "twin_reads": MAX_TWIN_READS - twin_budget[0], "packages_seeded": seeded, "missing": missing, "recovery": recovery,
         "conflicts": conflicts, "archive_error": archive_error,
     }

@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from zipfile import BadZipFile
 
 from titan.common.calendar_gate import IST, _load_calendar_year_metadata, load_exchange_calendar, previous_trading_day
+from titan.common.nse_sources import corporate_action_source
 from titan.features.market_metrics import DailyOhlcvBar, _adjusted_bar, validate_ohlcv_bar
 from titan.features.universe import classify_equity_segment, is_ordinary_equity
 from titan.ingest.bse_bhavcopy import csv_bytes, parse_bse_udiff_bhavcopy
@@ -24,7 +25,7 @@ from titan.ingest.reference_data import populate_universe_from_equity_l
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.sop_v3_models import SecurityIdentifier
 from titan.storage.eod_history import session_window
-from titan.storage.eod_support import delivery_rows, staged_supplement, reviewed_delivery, REVIEWED_DELIVERY
+from titan.storage.eod_support import delivery_rows, staged_supplement
 from titan.storage.nse_historical_identity import identity_master, udiff_name
 
 
@@ -84,7 +85,6 @@ def _verified_copy(raw_dir: Path, archived_dir: Path | None, result: MomentumHis
             raise ValueError("conflicting verified copies at the same acquisition time")
     result.sources.extend(evidence.sources)
     result.gaps.extend(evidence.gaps)
-    result.gaps.extend(failures)
     return value
 
 
@@ -234,8 +234,7 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
     events = defaultdict(list)
     raw = _source(path, cutoff, root, result, "ca_feed")
     rec = _json(reference / "fetch_reference_data_summary.json")["fetches"]["ca_feed"]
-    source = urlparse(rec["source_url"])
-    if source.scheme != "https" or source.hostname != "www.nseindia.com" or source.path != "/api/corporates-corporateActions":
+    if not corporate_action_source(rec["source_url"]):
         raise ValueError("unverified corporate-action source")
     query = parse_qs(urlparse(rec["source_url"]).query)
     start, end = [datetime.strptime(query[k][0], "%d-%m-%Y").date() for k in ("from_date", "to_date")]
@@ -346,11 +345,9 @@ def _read_support(archive, signal_day, cutoff, root, result, specials):
     for text in sorted(specials):
         special = date.fromisoformat(text)
         path = folder / text
-        if special >= signal_day:
+        if special >= signal_day or not path.is_dir():
             continue
         bridges[special] = {}
-        if not path.is_dir():
-            continue
         isins = set()
         for exchange in ("NSE", "BSE"):
             try:
@@ -417,7 +414,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
             if exchange not in open_exchanges:
                 continue
             try:
-                gap = getattr(staged, "history_health", {}).get("receipts", {}).get(str(day), {}).get(exchange, {}).get("gap")
+                gap = staged.history_health.get("receipts", {}).get(str(day), {}).get(exchange, {}).get("gap")
                 if gap:
                     raise ValueError(gap)
                 rows, nse_isins = _verified_copy(
@@ -426,22 +423,16 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     conflict_at=conflicts.get((str(day), exchange)),
                 )
                 if exchange == "BSE" and (
-                        str(day) in REVIEWED_DELIVERY or support or (eod / str(day) / "bse_data/delivery").is_dir()):
+                        str(day) in staged.verified_delivery or support or (eod / str(day) / "bse_data/delivery").is_dir()):
                     name = day.strftime("SCBSEALL%d%m.zip")
                     try:
-                        health = getattr(staged, "history_health", {}).get("receipts", {}).get(str(day), {}).get("delivery")
+                        health = staged.history_health.get("receipts", {}).get(str(day), {}).get("delivery")
                         if health and health.get("gap"):
                             raise ValueError(health["gap"])
-                        raw = reviewed_delivery(root.parent / "processed", day, cutoff)
-                        if raw is not None:
-                            current = eod / str(day) / "bse_data/delivery" / ("00_" + name)
-                            if current.is_file() and current.read_bytes() != raw:
-                                raise ValueError("Conflicting original BSE delivery copies")
+                        if str(day) in staged.verified_delivery:
+                            raw = staged.verified_delivery[str(day)]
                         elif support and (support / str(day) / name).is_file():
                             raw = (support / str(day) / name).read_bytes()
-                            ref = _json(support / "sources.json")[f"{day}/{name}"]
-                            if ref["sha256"] != hashlib.sha256(raw).hexdigest():
-                                raise ValueError("BSE delivery does not match archived receipt")
                         else:
                             raw = staged_supplement(eod / str(day), cutoff)[name]
                         if health and health["sha256"] != hashlib.sha256(raw).hexdigest():
