@@ -13,6 +13,8 @@ from titan.storage.eod_history import session_window
 WINDOWS = (1, 3, 5, 20)
 REFERENCE = "sop_v3_route8_reference.json"
 REFERENCE_SHA = "b8310914c016001abd537e52bd92ee699eb9fb62d96b3663ec88b9e79bb70522"
+ADDITIONS = "sop_v3_classification_additions.json"
+ADDITIONS_SHA = "aefa693ec6c1c38bcc217316a003da673f137d98984e43917567be9ea75421dc"
 FEED = "sop_v3_route8_inputs.json"
 CONTEXT = "sop_v3_route8_context.json"
 EXCEPTIONS = (OSError, ValueError, TypeError, LookupError, AttributeError, OverflowError)
@@ -58,6 +60,25 @@ def write(path, payload):
     return digest(raw)
 
 
+def additions(path, doc, cutoff):
+    """An independent late snapshot may add research paths. Never rewrite a decision."""
+    raw = path.read_bytes()
+    if digest(raw) != ADDITIONS_SHA:
+        raise ValueError("Unapproved additions receipt")
+    change = json.loads(raw)
+    prepared = stamp(change["prepared"])
+    if (change["reference"] != REFERENCE_SHA or prepared > cutoff
+            or set(change["rows"]) & doc["rows"].keys()):
+        raise ValueError("Wrong parent, late or overlapping classification additions")
+    extra = {}
+    for isin, row in change["rows"].items():
+        p = row["path"]
+        if doc["paths"].get(p[6]) != p or stamp(row["observed"]) > prepared:
+            raise ValueError("Conflicting taxonomy or future observation")
+        extra[isin] = dict(basic_code=p[6], accepted_for_research=True)
+    return extra, change
+
+
 def load_reference(data, cutoff):
     """The accepted master has its own evidence clock, independent of the price date."""
     if data is None or not getattr(data, "staging_dir", None):
@@ -67,6 +88,8 @@ def load_reference(data, cutoff):
     data.route8_ref = {}
     data.route8_errors = []
     data.route8_returns = {}
+    data.route8_limited = {}
+    data.route8_additions = {}
     data.route8_summary = None
     if not path.is_file():
         return
@@ -77,6 +100,12 @@ def load_reference(data, cutoff):
         doc = json.loads(raw)
         if stamp(doc["evidence_recorded_IST"]) > cutoff:
             raise ValueError("Four-layer evidence arrived after the cutoff")
+        if (folder / ADDITIONS).is_file():
+            try:
+                extra, data.route8_additions = additions(folder / ADDITIONS, doc, cutoff)
+                doc["rows"].update(extra)
+            except EXCEPTIONS as exc:
+                data.route8_errors.append("Supplementary classification withheld. " + str(exc)[:100])
         for i, r in doc["rows"].items():
             if not r["accepted_for_research"]:
                 continue
@@ -99,7 +128,9 @@ def load_reference(data, cutoff):
 
 def collect_returns(data, listing, row, dates):
     """Consume the already adjusted history in chronological order. No second price pass."""
-    if not dates or not row.adjustment_verified:
+    floor = getattr(listing, "action_free_from", None)
+    limited = not row.adjustment_verified
+    if not dates or (limited and (not floor or row.signal_session != dates[0])):
         return
     returns = {}
     for n in WINDOWS:
@@ -107,11 +138,19 @@ def collect_returns(data, listing, row, dates):
             continue
         if [v.session_date for v in listing.prior[-n:]] != dates[n:0:-1]:
             continue
+        if limited and (dates[n] < floor or not listing.signal.volume or listing.signal.volume <= 0
+                        or any(not b.volume or b.volume <= 0 for b in listing.prior[-n:])):
+            continue
         first = listing.prior[-n].close
         if first and first > 0:
-            returns[str(n)] = (row.returns.get(str(n)) if hasattr(row, "returns")
+            returns[str(n)] = (row.returns.get(str(n)) if not limited and hasattr(row, "returns")
                                else (row.close / first - 1) * 100)
-    data.route8_returns[(row.exchange, row.ticker, row.series, row.isin)] = returns
+    key = (row.exchange, row.ticker, row.series, row.isin)
+    if limited:
+        if returns:
+            data.route8_limited[key] = dict(floor=floor, pct=returns)
+        return
+    data.route8_returns[key] = returns
 
 
 def prepare(data, session, cutoff):

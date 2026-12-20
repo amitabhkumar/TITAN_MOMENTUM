@@ -19,6 +19,7 @@ from titan.common.calendar_gate import IST, _load_calendar_year_metadata, load_e
 from titan.common.nse_sources import corporate_action_source
 from titan.ingest.bse_bhavcopy import validate as validate_bse
 from titan.ingest.nse_market_data import market_attempt_name, validate as validate_nse
+from titan.storage import dated_sme
 from titan.storage.nse_historical_identity import identity_master, udiff_name
 
 logger = logging.getLogger(__name__)
@@ -224,6 +225,14 @@ def build_eod_bundle(directory: Path, exchange: str) -> tuple[str, bytes] | None
                 members[ca] = optional
             except (OSError, LookupError, TypeError, ValueError, csv.Error) as exc:
                 logger.warning("Omitting unverified %s/%s: %s", day, ca, exc)
+        extra = dated_sme.filename(day)
+        if exchange == "NSE" and not recovered and (directory / extra).is_file():
+            try:
+                raw_cm = _read_member(directory / extra)
+                dated_sme.verified(day, raw_cm, _receipt(members["ingest_summary.json"]), available)
+                members[extra] = raw_cm
+            except (OSError, LookupError, TypeError, AttributeError, ValueError, csv.Error) as exc:
+                logger.warning("Ignoring unverified optional SME master %s: %s", day, exc)
         if sum(map(len, members.values())) > MAX_BUNDLE:
             raise ValueError("Oversized EOD source group")
         output = io.BytesIO()
@@ -251,7 +260,7 @@ def restore_eod_bundle(name: str, raw: bytes, directory: Path) -> None:
             or directory.name != key.session.isoformat() or directory.parent.name != key.exchange):
         raise ValueError("Invalid archive identity, size, destination date or digest")
     required = set(bundle_paths(key.session, key.exchange))
-    allowed = required | ({_ca_path(key.session)} if key.exchange == "NSE" else set())
+    allowed = required | ({_ca_path(key.session), dated_sme.filename(key.session)} if key.exchange == "NSE" else set())
     if name.startswith("eod-v2_"):
         required = set(bundle_paths(key.session, "NSE")[:2]) | {"nse_market_data/" + udiff_name(key.session)}
         allowed = required
@@ -265,6 +274,9 @@ def restore_eod_bundle(name: str, raw: bytes, directory: Path) -> None:
                     or sum(i.file_size for i in infos) > MAX_BUNDLE):
                 raise ValueError("Unexpected EOD archive members or sizes")
             members = {i.filename: archive.read(i) for i in infos}
+        if dated_sme.filename(key.session) in members:
+            dated_sme.verified(key.session, members[dated_sme.filename(key.session)],
+                               _receipt(members["ingest_summary.json"]), key.available_at)
         if _verified_time(key.session, key.exchange, members) != key.available_at:
             raise ValueError("Bundle acquisition time disagrees with source receipts")
     except (OSError, LookupError, TypeError, ValueError, csv.Error, zipfile.BadZipFile, zlib.error, EOFError) as exc:

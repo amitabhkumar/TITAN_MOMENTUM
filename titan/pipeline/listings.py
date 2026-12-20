@@ -4,6 +4,7 @@ from datetime import datetime
 import re
 
 from titan.common.identity import listing_id
+from titan.pipeline.session_checks import dated_snapshot, review, same_listing, target_index
 from titan.features.universe import is_ordinary_equity, classify_equity_segment
 from titan.ingest.nse_access import reconciled_record_to_access_status
 from titan.schemas.sop_v3_models import AccessStatus, SecurityIdentifier
@@ -50,11 +51,12 @@ def load_access(data, payload, signal, cutoff):
              and master.get("status") == "VALIDATED_DOWNLOAD" and master.get("file_date") == signal
              and retrieved and (cutoff is None or retrieved <= cutoff))
     proofs = defaultdict(set)
+    data.next_session_index = target_index(payload.get("records", []), target) if valid else {}
     for row in payload.get("records", []):
         key = row.get("symbol"), row.get("series")
         if not all(key):
             continue
-        current = valid and row.get("target_date") == target
+        current = valid and dated_snapshot(row, target)
         snapshot = row.get("master_snapshot") or {}
         exact = (current and key == (snapshot.get("symbol"), snapshot.get("series"))
                  and (snapshot.get("raw_codes") or {}).get("DelFlg") == "N")
@@ -117,7 +119,15 @@ def deal_security(data, symbol, name=""):
 
 def cash_access(data, sec):
     if sec.exchange == "NSE" and sec.identity_state == "Verified":
+        if not same_listing(data, sec):
+            return AccessStatus(label="Unknown", notes="Conflicting dated identity. Check exact exchange and series.")
         access = data.access_by_symbol_series.get((sec.ticker, sec.series))
         if access and (not access.effective_date or access.effective_date == access_target(data)):
-            return AccessStatus.model_validate(access.model_dump())
+            checked = AccessStatus.model_validate(access.model_dump())
+            why, row = review(getattr(data, "next_session_index", {}), sec.ticker, sec.isin, sec.series)
+            if row and row["series"] == sec.series and checked.label.value == "Unavailable":
+                checked.instrument_scope = "NSE normal cash market"
+                if row["master_snapshot"].get("session_mode") == "PERIODIC_CALL_AUCTION":
+                    checked.notes += " " + why + "."
+            return checked
     return AccessStatus(label="Unknown", notes="No verified cash market access evidence for this listing")

@@ -78,6 +78,14 @@ def access_record(data, sec, target, checked):
                   "Unavailable": "Not permitted", "Constrained": "Restricted"}[label]
     checks = data.access_gaps.get((sec.ticker, sec.series)) if (
         sec.exchange == "NSE" and access.effective_date == target and sec.identity_state == "Verified") else []
+    if sec.identity_state == "Verified" and label == "Unknown":
+        if sec.exchange == "NSE" and getattr(data, "next_session_index", None):
+            from titan.pipeline.session_checks import review
+            why, _ = review(data.next_session_index, sec.ticker, sec.isin, sec.series)
+            checks = list(dict.fromkeys([*(checks or []), why]))
+        elif sec.exchange == "BSE":
+            checks = ["Check dated BSE scrip, series, REG1, ASM/GSM/ESM and notices",
+                      "Confirm band, permitted sessions and any later changes"]
     return dict(access_id="access." + sec.listing_id, listing_id=sec.listing_id, target_session=target,
                 instrument="Cash equity", label=label, checks_complete=access.checks_complete and label != "Unknown",
                 checked_at=checked, effective_date=access.effective_date if label != "Unknown" else None,
