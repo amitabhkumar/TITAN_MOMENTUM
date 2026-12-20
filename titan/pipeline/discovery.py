@@ -90,6 +90,7 @@ def run_discovery_triage(staged, *, session_date, run_id, reviews=None, cutoff=N
     if not staged.nse_listings:
         index_listings(staged)
     scan, technical = None, []
+    staged.verified_mover_isins = None
     staged.momentum_by_listing.clear()
     staged.quarantined.clear()
     staged.notice_bodies.clear()

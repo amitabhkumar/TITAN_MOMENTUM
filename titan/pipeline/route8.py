@@ -269,7 +269,11 @@ def check_review(x, isin, row, feed):
         if x["decision"] != "reviewed" or not x["company_vs_sector"].strip() or not required_windows(row):
             return False
         subjects = x["results"]
-        if set(subjects) != {isin, *row["peers"]} or not row["peers"]:
+        peers = row["peers"]
+        if (set(subjects) != {isin, *peers} or not 1 <= len(peers) <= 3
+                or len({issuer(k) for k in (isin, *peers)}) != 1 + len(peers)):
+            return False
+        if any(not str(k).strip() for k in peers):
             return False
         end = date.fromisoformat(x["quarter_end"])
         return (end <= date.fromisoformat(row["day"]) and x["period_confirmed"] is True
