@@ -86,11 +86,17 @@ def build(root, doc, audit, report, data, recall):
         attach(group, sec, info, data, proof, ref)
         relative_context(group, metric, data, proof, ref)
         packet = getattr(data, "route8_packet", None)
+        if packet and packet.get("reference_additions", {}).get("rows", {}).get(sec.get("isin"), {}).get("notice"):
+            group["warnings"].append("BSE profile displayed SDD Non-Compliant. Check current notice and access.")
         if packet and sec["identity_state"] == "Verified" and sec["isin"] in packet["rows"]:
             row = packet["rows"][sec["isin"]]
             if row["listing"] == [sec["exchange"], sec["ticker"] or sec["scrip_code"], sec["series"]]:
                 if packet.get("retrospective_only") or sec["isin"] not in packet.get("classification_receipts", {}):
                     group["warnings"].append("Historical research comparison only. Check current classification.")
+                if row.get("action_free_from"):
+                    group["warnings"].append("Short price windows only. Full corporate-action review remains open.")
+                if row.get("context20"):
+                    group["warnings"].append("Supplementary 20-session comparison available. Primary set has short history.")
                 group.update(route8_ref=ref("route8"), four_layer=row["path"], benchmark=row["sector"],
                              peer_selection=row.get("selection", {}),
                              operating_review=packet["reviews"].get(sec["isin"], {}).get("decision", "Pending"))

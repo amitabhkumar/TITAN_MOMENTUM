@@ -26,6 +26,7 @@ from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.sop_v3_models import SecurityIdentifier
 from titan.storage.eod_history import session_window
 from titan.storage.eod_support import delivery_rows, staged_supplement
+from titan.storage import dated_sme
 from titan.storage.nse_historical_identity import identity_master, udiff_name
 
 
@@ -36,6 +37,7 @@ class MomentumListing:
     prior: list[DailyOhlcvBar]
     prev_close: float | None
     adjustment_verified: bool
+    action_free_from: str | None = None
 
 
 @dataclass
@@ -44,6 +46,7 @@ class MomentumHistory:
     listings: list[MomentumListing] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
+    last_ex: dict[str, date] = field(default_factory=dict)
 
 
 @dataclass
@@ -81,7 +84,19 @@ def _verified_copy(raw_dir: Path, archived_dir: Path | None, result: MomentumHis
         raise ValueError(f"conflicting archive revisions at {conflict_at.isoformat()}")
     if len(valid) == 2 and evidence.received == valid[1][0].received:
         other, other_value = valid[1]
-        if evidence.hashes != other.hashes or value != other_value:
+        # A byte-identical core can also have an optional, independently validated
+        # SME master in the staged edition. Never combine partial acquisitions.
+        if ("sme_identity" in evidence.hashes) != ("sme_identity" in other.hashes):
+            if "sme_identity" in other.hashes:
+                evidence, value, other, other_value = other, other_value, evidence, value
+            if ({k: v for k, v in evidence.hashes.items() if k != "sme_identity"} != other.hashes
+                    or not {"nse", "equity_l"} <= other.hashes.keys()
+                    or not other_value[1] <= value[1]
+                    or any(value[0].get(k) != v for k, v in other_value[0].items())
+                    or any(k[0] != "NSE" or k[2] not in {"SM", "ST"}
+                           for k in value[0].keys() - other_value[0].keys())):
+                raise ValueError("conflicting SME acquisition or core identity")
+        elif evidence.hashes != other.hashes or value != other_value:
             raise ValueError("conflicting verified copies at the same acquisition time")
     result.sources.extend(evidence.sources)
     result.gaps.extend(evidence.gaps)
@@ -173,6 +188,35 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
             for rec in listings:
                 symbols[rec.security.ticker, rec.security.series].append(rec.security)
         data = parse_equity_delivery_csv(prices)
+        needed = {(r.symbol, r.series) for r in data if r.series in {"SM", "ST"} and
+                  (r.symbol, r.series) not in symbols}
+        cm = folder / dated_sme.filename(day)
+        if needed and cm.is_file():
+            try:
+                summary = _json(folder / "ingest_summary.json")
+                if "steps" not in summary and (cm.parent / "security_access_evidence.json").is_file():
+                    receipt = _json(cm.parent / "security_access_evidence.json")
+                    if receipt["report_date"] != str(day):
+                        raise ValueError("Mismatched historical master date")
+                    summary = {"steps": {"nse_reports": {"manifest": {"datasets": [receipt["master"]]}}}}
+                additional, sha, received = dated_sme.verified(day, cm.read_bytes(), summary, cutoff)
+                result.hashes["sme_identity"] = sha
+                result.received = max(result.received, received)
+                result.sources.append(f"{cm.name} sha256={sha}")
+                for symbol, series in sorted(needed & additional.keys()):
+                    isin, name = additional[symbol, series]
+                    if isin in registry._by_isin:
+                        continue
+                    symbols[symbol, series].append(SecurityIdentifier(
+                        exchange="NSE", ticker=symbol, series=series, isin=isin, issuer_name=name,
+                        segment=classify_equity_segment(exchange="NSE", series=series,
+                                                        has_nse_listing=True, has_bse_listing=False)))
+                    nse_isins.add(isin)
+            except _READ_ERRORS as exc:
+                result.gaps.append(f"{day} unmatched SME rows withheld: {exc}")
+        missing = sum(not symbols.get(pair) for pair in needed if not pair[0].endswith("-RE"))
+        if missing:
+            result.gaps.append(f"{day} unmatched SME symbol/series rows: {missing}")
     else:
         path = folder / "bse_bhavcopy" / f"BhavCopy_BSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv"
         raw = csv_bytes(_source(path, cutoff, root, result, "bse"))
@@ -304,7 +348,7 @@ def _bse_actions(staged, signal, cutoff, result):
     rows = list(_csv(raw))
     if not rows or len(rows) != export["rows"] or hashlib.sha256(raw).hexdigest() != item["sha256"]:
         raise ValueError("BSE action checksum or row count mismatch")
-    affected = set()
+    affected, latest = set(), {}
     oldest = session_window(signal, 51)[-1]
     for row in rows:
         code = row["scrip_code"].strip()
@@ -313,6 +357,8 @@ def _bse_actions(staged, signal, cutoff, result):
             raise ValueError("unidentified BSE action")
         if oldest < ex <= signal:
             affected.add(code)
+            latest[code] = max(ex, latest.get(code, ex))
+    result.last_ex = latest
     result.sources.append("BSE corporate_actions.csv sha256=" + item["sha256"])
     return start, affected
 
@@ -471,6 +517,13 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                 verified = bool(start and start <= day <= end and (isin in nse_isins or bse_clear))
                 prev = prev if prev and math.isfinite(prev) and prev > 0 else None
                 listing = MomentumListing(sec, bar, [], prev, verified)
+                # Bound raw-price evidence independently of full indicator eligibility.
+                if start and start <= day <= end:
+                    floor = max([start] + [ex for ex, _ in actions[isin] + actions[sec.ticker] if ex <= day])
+                    if sec.exchange == "NSE" and isin in nse_isins:
+                        listing.action_free_from = str(floor)
+                    elif sec.exchange == "BSE" and bse_start and bse_start <= day:
+                        listing.action_free_from = str(max(bse_start, floor, result.last_ex.get(sec.ticker, floor)))
                 if any(ex == day for ex, _ in actions[isin] + actions[sec.ticker]):
                     # Validate the comparable previous close on the actual previous bar below.
                     listing.prev_close = None

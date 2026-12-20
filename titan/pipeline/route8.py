@@ -15,7 +15,7 @@ from titan.ingest.prior_close import checked_price_file
 from titan.pipeline.route8_state import (
     CONTEXT, EXCEPTIONS, FEED, REFERENCE_SHA, WINDOWS, digest, encode, processed, read, stamp, write,
 )
-from titan.pipeline.peer_selection import characteristics, choose, issuer
+from titan.pipeline.peer_selection import characteristics, choose, context20, issuer
 from titan.schemas.sop_v3_models import RouteStatus
 from titan.storage.eod_history import session_window
 
@@ -210,13 +210,19 @@ def comparisons(data, scan, sessions, indices):
         i = r.isin
         key = (r.exchange, r.ticker, r.series)
         pct = data.route8_returns.get((*key, i), {})
-        if (r.signal_session != day or not r.adjustment_verified or counts[i] != 1 or
+        limited = getattr(data, "route8_limited", {}).get((*key, i)) if not r.adjustment_verified else None
+        if limited:
+            pct = limited["pct"]
+        if (r.signal_session != day or (not r.adjustment_verified and not limited) or counts[i] != 1 or
                 i not in data.route8_ref or not all(number(pct.get(k)) for k in W[:3])):
             continue
         pct = {k: v for k, v in pct.items() if number(v)}
         path = data.route8_ref[i]
         universe[i] = dict(listing=list(key), pct=pct, path=path, amount=traded.get(key),
                            facts=getattr(data, 'peer_facts', {}).get(i, {}))
+        if limited:
+            universe[i]["action_free_from"] = limited["floor"]
+            continue  # Subject only. Never add restricted observations to the peer pool.
         basic[path[6]].append(i)
         if path[3] == "Forest Materials":
             forest.append(i)
@@ -229,11 +235,13 @@ def comparisons(data, scan, sessions, indices):
         selection = choose(i, basic[path[6]], universe)
         peers = {p: universe[p] for p in selection}
         controls = {}
-        if path[3] == "Forest Materials":
+        if path[3] == "Forest Materials" and "action_free_from" not in own:
             others = {issuer(p): p for p in sorted(forest) if issuer(p) != issuer(i)}
             if len(others) >= 3:
                 controls = {p: universe[p]["pct"] for p in others.values()}
                 name = "Forest Materials, other issuers' median (not an index)"
+        # Optional context is separate from the reviewed primary comparison and its key.
+        extra = context20(i, basic[path[6]], universe, selection)
         key = digest(encode([day, i, own, name, benchmark, broad, peers, controls, selection, "peer-selection-r25"]))
         if controls:
             benchmark = {k: median(v[k] for v in controls.values()) for k in W
@@ -241,6 +249,7 @@ def comparisons(data, scan, sessions, indices):
         result[i] = dict(key=key, day=day, listing=own["listing"], path=path, stock=stock,
                          sector=name, sector_pct=benchmark, sector_excess_pp=excess(stock, benchmark),
                          group_isins=list(controls), nifty50_pct=broad, nifty50_excess_pp=excess(stock, broad),
+                         context20=extra, action_free_from=own.get("action_free_from"),
                          selection=selection, peers={p: dict(listing=v["listing"], pct=v["pct"], excess_pp=excess(stock, v["pct"]))
                                 for p, v in peers.items()})
     return result
@@ -255,6 +264,8 @@ def check_review(x, isin, row, feed):
             return False
         if x["decision"] == "withhold":
             return bool(x["reopen_on"].strip())
+        if row.get("action_free_from"):
+            return False  # Short-window observations do not clear the adjustment hold.
         if x["decision"] != "reviewed" or not x["company_vs_sector"].strip() or not required_windows(row):
             return False
         subjects = x["results"]
@@ -315,7 +326,8 @@ def attested_changes(data, feed, cutoff, gaps):
                 raise ValueError("Incomplete or mismatched industry history")
             coverage[venue] = x["sha256"]
             changed.update(raw["changed"])
-        current = {i: dict(reference=REFERENCE_SHA, unchanged=coverage) for i in data.route8_ref if i not in changed}
+        current = {i: dict(reference=REFERENCE_SHA, unchanged=coverage) for i in data.route8_ref
+                   if i not in changed and i not in getattr(data, "route8_additions", {}).get("rows", {})}
         return current, changed
     except EXCEPTIONS:
         gaps.append("Unverified industry change records. Individual checks retained.")
@@ -459,7 +471,7 @@ def run(data, triage, scheduled, cutoff):
     summary["peer_basis"] = dict(Counter(sel["scale"] for i in required if i in rows
                                          for sel in rows[i]["selection"].values()))
     summary["classification_review_counts"] = {k: len(v) for k, v in path_review.items()}
-    payload = dict(summary, classification_review=path_review, classification_receipts=current, engine=version, indices=idx, evidence=evidence, rows=rows, cues=cues,
+    payload = dict(summary, reference_additions=getattr(data, "route8_additions", {}), classification_review=path_review, classification_receipts=current, engine=version, indices=idx, evidence=evidence, rows=rows, cues=cues,
                    peer_sources=data.peer_sources, classification_delta=feed.get("classification_delta"),
                    reviews=reviews, required_isins=sorted(required), missing_isins=missing, pending_isins=pending, short_20=short,
                    sessions=sessions[:21], use="Price screens only unless separately reviewed. No trading permission.")

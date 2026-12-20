@@ -131,3 +131,30 @@ def choose(stock, names, universe):
             break
     return chosen
 
+
+def context20(stock, names, universe, selection):
+    """Separate aligned context. Keep the primary set even if some histories are short."""
+    def full(i):
+        pct = universe[i]["pct"]
+        return all(type(pct.get(k)) in (int, float) and math.isfinite(pct[k])
+                   for k in ("1", "3", "5", "20"))
+
+    if not selection or not full(stock) or all(full(p) for p in selection):
+        return {}
+    retained = {p: evidence for p, evidence in selection.items() if full(p)}
+    ranked = choose(stock, [p for p in names if full(p)], universe)
+    direct = any(v["fit"] == "Product and business model matched" for v in selection.values())
+    for p, evidence in ranked.items():
+        if len(retained) == len(selection):
+            break
+        if issuer(p) in {issuer(q) for q in retained}:
+            continue
+        if direct and evidence["fit"] != "Product and business model matched":
+            continue
+        retained[p] = evidence
+    return {p: dict(listing=universe[p]["listing"], basis=evidence, primary=p in selection,
+                    pct=universe[p]["pct"],
+                    excess_pp={k: universe[stock]["pct"][k] - universe[p]["pct"][k]
+                               for k in ("1", "3", "5", "20")})
+            for p, evidence in retained.items()}
+
