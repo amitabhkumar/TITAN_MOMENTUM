@@ -13,26 +13,89 @@ FIELDS = ("close_inr previous_close_inr return_1_pct return_2_pct return_3_pct r
           "ma20_inr ma50_inr ma20_distance_pct ma50_distance_pct breakout20 breakdown20 breakout50 breakdown50").split()
 
 
-def transactions(events, values):
-    totals = defaultdict(lambda: [0, Decimal(0)])
-    clients = defaultdict(set)
+def venue_reference(data, sec, metric, venue, session):
+    """Return only the exact dated listing's volume and prices. Never cross venues."""
+    if (venue != sec["exchange"] or sec["identity_state"] != "Verified" or
+            not sec.get("series") or not sec.get("isin")):
+        return {}
+    from titan.common.identity import listing_id
+    anchor = sec["isin"] if venue == "NSE" else sec.get("scrip_code")
+    if not anchor or sec["listing_id"] != listing_id(venue, anchor, sec["series"]):
+        return {}
+    matched = (metric.get("listing_id") == sec["listing_id"] and
+               metric.get("signal_session") == session)
+    if metric and not matched:
+        return {}
+    values = metric.get("values", {}) if matched else {}
+    if venue != "BSE":
+        return values
+    # A dual-listed issuer can have only its NSE measurement in the momentum scan.
+    # BSE cash volume must come from the independently verified execution venue.
+    matches = [r for r in getattr(data, "bse_equity_rows", ())
+               if (r.session_date, r.scrip_code) == (session, anchor)]
+    if not matches:
+        return values
+    if len(matches) != 1:
+        return {}
+    row = matches[0]
+    if (row.isin != sec["isin"] or row.series != sec["series"] or not row.validation.is_valid
+            or row.bar.session_date != session):
+        return {}
+    observed = dict(volume_shares=row.bar.volume, low_inr=row.bar.low,
+                    high_inr=row.bar.high, close_inr=row.bar.close)
+    if any(values.get(k) is not None and values[k] != v for k, v in observed.items()):
+        return {}
+    return observed
+
+
+def transactions(events, values, session=None):
+    """Scope side totals to one date and report. Keep every original row."""
     rows = []
-    for ref, deal in events:
-        side = deal.side
-        totals[side][0] += deal.quantity_shares
-        totals[side][1] += Decimal(deal.value_inr)
-        clients[deal.client].add(side)
-        rows.append([ref, deal.trade_date, deal.type, deal.client, side, deal.quantity_shares,
-                     deal.price_inr, deal.value_inr])
+    clients = defaultdict(set)
+    buckets = defaultdict(list)
+    seen = set()
+    for ref, d in events:
+        if ref in seen or d.type not in {"Bulk", "Block"} or d.side not in {"BUY", "SELL"}:
+            raise ValueError("Duplicate or invalid execution report")
+        seen.add(ref)
+        clients[d.trade_date, d.type, d.client].add(d.side)
+        buckets[d.trade_date, d.type].append((ref, d))
+        rows.append([ref, d.trade_date, d.type, d.client, d.side, d.quantity_shares,
+                     d.price_inr, d.value_inr])
     volume = values.get("volume_shares")
+    low = values.get("low_inr")
+    high = values.get("high_inr")
     close = values.get("close_inr")
-    return dict(trades=rows, both_sides=len(totals) == 2,
-                clients_on_both_sides=sorted(k for k, sides in clients.items() if len(sides) == 2),
-                totals_by_side={side: dict(shares=q, inr=str(amount),
-                    volume_pct=100*q/volume if volume else None,
-                    weighted_price_vs_close_pct=100*(float(amount/q)/close-1) if close else None)
-                    for side, (q, amount) in totals.items()},
-                ownership_change="Unverified. Side totals are gross. Free float and ownership baseline required.")
+    block_keys = {(dt, d.client, d.side, d.quantity_shares, Decimal(d.price_inr))
+                  for (dt, kind), batch in buckets.items() if kind == "Block" for _, d in batch}
+    reports = []
+    for (dt, kind), batch in sorted(buckets.items()):
+        totals = defaultdict(lambda: [0, Decimal(0)])
+        unsafe = set()
+        for ref, d in batch:
+            price = Decimal(d.price_inr)
+            amount = Decimal(d.value_inr)
+            if not price.is_finite() or price <= 0 or d.quantity_shares <= 0 or price*d.quantity_shares != amount:
+                raise ValueError("Invalid trade amount")
+            totals[d.side][0] += d.quantity_shares
+            totals[d.side][1] += amount
+            if (dt != session or kind == "Block" or not volume or volume < 0 or
+                    not low or not high or not close or not 0 < low <= close <= high or
+                    not Decimal(str(low)) <= price <= Decimal(str(high)) or
+                    (dt, d.client, d.side, d.quantity_shares, price) in block_keys):
+                unsafe.add(d.side)
+        detail = {}
+        for side, (q, amount) in totals.items():
+            comparable = side not in unsafe and q <= volume
+            detail[side] = dict(shares=q, inr=str(amount),
+                volume_pct=100*q/volume if comparable else None,
+                weighted_price_vs_close_pct=100*(float(amount/q)/close-1) if comparable else None)
+        reports.append(dict(date=dt, type=kind, totals_by_side=detail))
+    return dict(trades=rows, both_sides=any(len(r["totals_by_side"]) == 2 for r in reports),
+                clients_on_both_sides=sorted({k[-1] for k, sides in clients.items() if len(sides) == 2}),
+                totals_by_side=reports[0]["totals_by_side"] if len(reports) == 1 else {},
+                reports=reports,
+                ownership_change="Unverified. Gross rows only. Never add reports or infer ownership.")
 
 
 def build(root, doc, audit, report, data, recall):
@@ -156,7 +219,10 @@ def build(root, doc, audit, report, data, recall):
         if trades:
             for venue, entries in trades.items():
                 key = "deals" if venue == "NSE" else "bse_deals"
-                group[key] = transactions(entries, values if venue == sec["exchange"] else {})
+                dates = {d.trade_date for _, d in entries}
+                session = next(iter(dates)) if len(dates) == 1 else None
+                reference = venue_reference(data, sec, metric, venue, session) if session else {}
+                group[key] = transactions(entries, reference, session)
                 group[key]["venue"] = venue
         # Page by issuer hash. All issuer evidence is kept together, including conflicts.
         page = "page-%02d" % (int(sha256((sec["isin"] or lid).encode()).hexdigest()[:8], 16) % 32)

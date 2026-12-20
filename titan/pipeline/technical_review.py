@@ -21,10 +21,13 @@ def same(a, b):
     return valid(a) and valid(b) and isclose(a, b, rel_tol=1e-8, abs_tol=1e-6)
 
 
-def check_data(p, observed, sector, market, peers):
+def check_data(p, observed, sector, market, peers, *, retrospective=False):
     moment = datetime.fromisoformat(observed)
     ist = timezone(timedelta(hours=5, minutes=30))
-    require(moment.utcoffset() is not None and moment.astimezone(ist).date().isoformat() == p["signal_session"],
+    require(moment.utcoffset() is not None, "Naive observation time")
+    day = moment.astimezone(ist).date()
+    session = datetime.strptime(p["signal_session"], "%Y-%m-%d").date()
+    require(day >= session if retrospective else day == session,
             "Signal observation outside the dated session")
     require(p["adjustment_verified"] is True and p["prior_sessions"] >= 20, "Unverified history")
     for key in ("previous_close", "open", "low", "high", "close", "volume", "mean_volume", "ma20",
@@ -64,10 +67,10 @@ def check_data(p, observed, sector, market, peers):
                 "Unverified moving average cross")
 
 
-def review_signal(p, observed, benchmark, sector, market, peers):
+def review_signal(p, observed, benchmark, sector, market, peers, *, retrospective=False):
     """Describe past strength and test opposing evidence. Keep future direction open."""
     require(benchmark.strip() and p.get("issuer_name") and p.get("isin"), "Missing issuer or benchmark")
-    check_data(p, observed, sector, market, peers)
+    check_data(p, observed, sector, market, peers, retrospective=retrospective)
     c, op, lo, hi = (p[k] for k in ("close","open","low","high"))
     ret = p["returns"]
     refs = {}
@@ -161,7 +164,7 @@ def review_signal(p, observed, benchmark, sector, market, peers):
                   "Lagged sector and peer median across all short windows. Sector strength alone cannot support this name."
                   if all(x < 0 for x in strength + vs) else
                   "No consistent lead over both benchmarks. Sector participation or a temporary reversal remains possible.")
-    return dict(leadership=leadership, setup=label, flags=flags, close=c, reference=ref, distance_pct=100*(c/ref-1),
+    return dict(retrospective_only=retrospective, leadership=leadership, setup=label, flags=flags, close=c, reference=ref, distance_pct=100*(c/ref-1),
                 day_pct=ret["1"], prior_day_pct=p["prior_rise_pct"], open_close_pct=oc,
                 gap_pct=100*(op/p["previous_close"]-1), close_location=location, range_read=close_note,
                 response=f"Prior day {p['prior_rise_pct']:+.2f}%, signal day {ret['1']:+.2f}%, five sessions {ret['5']:+.2f}%.",
