@@ -15,6 +15,7 @@ from titan.ingest.prior_close import checked_price_file
 from titan.pipeline.route8_state import (
     CONTEXT, EXCEPTIONS, FEED, REFERENCE_SHA, WINDOWS, digest, encode, processed, read, stamp, write,
 )
+from titan.pipeline.peer_results import common_basis
 from titan.pipeline.peer_selection import characteristics, choose, context20, issuer
 from titan.schemas.sop_v3_models import RouteStatus
 from titan.storage.eod_history import session_window
@@ -270,7 +271,7 @@ def check_review(x, isin, row, feed):
             return False
         subjects = x["results"]
         peers = row["peers"]
-        if (set(subjects) != {isin, *peers} or not 1 <= len(peers) <= 3
+        if (set(subjects) != {isin, *peers} or not common_basis(subjects) or not 1 <= len(peers) <= 3
                 or len({issuer(k) for k in (isin, *peers)}) != 1 + len(peers)):
             return False
         if any(not str(k).strip() for k in peers):
@@ -385,7 +386,8 @@ def run(data, triage, scheduled, cutoff):
         raise ValueError("Unverified signal day or scan cutoff")
     folder, gaps = processed(data), list(data.route8_errors)
     path = folder / CONTEXT
-    version = digest(Path(__file__).read_bytes() + Path(__file__).with_name("peer_selection.py").read_bytes())
+    version = digest(Path(__file__).read_bytes() + Path(__file__).with_name("peer_selection.py").read_bytes()
+                     + Path(__file__).with_name("peer_results.py").read_bytes())
     if day < data.route8_ref_day:
         raise ValueError("Reference postdates price session")
     if path.exists():
@@ -437,6 +439,11 @@ def run(data, triage, scheduled, cutoff):
     reviews = {i: x for i, x in feed.get("reviews", {}).items()
                if i in rows and check_review(x, i, rows[i], feed)}
     pending = sorted(required - reviews.keys())
+    declined = sorted(i for i in required if reviews.get(i, {}).get("decision") == "withhold")
+    reviewed = sorted(i for i in required if reviews.get(i, {}).get("decision") == "reviewed")
+    # A documented exclusion resolves an inference, not a financial comparison.
+    if len(pending) + len(declined) + len(reviewed) != len(required):
+        raise ValueError("Review accounting mismatch")
     if missing or unresolved:
         gaps.append(f"{len(missing)} missing price comparisons, {unresolved} unresolved identities")
     if pending:
@@ -470,6 +477,8 @@ def run(data, triage, scheduled, cutoff):
                    market=broad, breadth=breadth, sector_changes_1d=changes, reference=REFERENCE_SHA,
                    reference_day=data.route8_ref_day, reference_scope=data.route8_scope,
                    reference_available=data.route8_ref_time)
+    summary["operating_reviewed"] = len(reviewed)
+    summary["operating_withheld"] = len(declined)
     summary["incomplete_optional_20"] = len(short)
     summary["comparison_coverage_135"] = len(required) - len(missing)
     summary["peer_basis"] = dict(Counter(sel["scale"] for i in required if i in rows
@@ -477,7 +486,7 @@ def run(data, triage, scheduled, cutoff):
     summary["classification_review_counts"] = {k: len(v) for k, v in path_review.items()}
     payload = dict(summary, reference_additions=getattr(data, "route8_additions", {}), classification_review=path_review, classification_receipts=current, engine=version, indices=idx, evidence=evidence, rows=rows, cues=cues,
                    peer_sources=data.peer_sources, classification_delta=feed.get("classification_delta"),
-                   reviews=reviews, required_isins=sorted(required), missing_isins=missing, pending_isins=pending, short_20=short,
+                   reviews=reviews, required_isins=sorted(required), missing_isins=missing, pending_isins=pending, reviewed_isins=reviewed, withheld_isins=declined, short_20=short,
                    sessions=sessions[:21], use="Price screens only unless separately reviewed. No trading permission.")
     sha = write(path, payload)
     if read(path) != payload:

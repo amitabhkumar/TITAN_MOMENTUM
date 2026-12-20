@@ -368,9 +368,30 @@ def decode_reference(body: bytes) -> tuple[str, str]:
         return body.decode("cp1252"), "cp1252 (explicit fallback; original bytes preserved)"
 
 
+def _check_pledge_rows(rows, code, pledged):
+    """Reject blank values, broken CSV alignment, and duplicate codes."""
+    if not rows or not pledged:
+        raise ValueError("Empty pledge export")
+    seen = set()
+    for row in rows:
+        sc = str(row.get(code) or "").strip()
+        if not re.fullmatch(r"[0-9]{6}", sc) or sc in seen:
+            raise ValueError("Missing or repeated pledge identifier")
+        seen.add(sc)
+        if None in row or any(v is None for v in row.values()):
+            raise ValueError("Misaligned pledge CSV")
+        if not any(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?%?", str(row.get(k, "")).strip().replace(",", ""))
+                   for k in pledged):
+            raise ValueError("Unusable pledge measurements")
+
+
 def pledge_csv(page: Any, target: str, dest: Path, result: dict[str, Any]) -> None:
+    # The currently labelled button contains a separate element titled Download.
+    # Match the clickable ancestor once and support the older anchor markup.
     control = page.locator(
-        "main a:has-text('CSV'),main button:has-text('CSV'),main [title*='Download'],main [aria-label*='Download'],main a:has(img[alt*='Download'])"
+        'main button[aria-label="download file" i],main a[aria-label="download file" i],'
+        'main :is(a,button):has-text("CSV"),main :is(a,button)[title*="download" i],'
+        'main :is(a,button):has([title*="download" i]),main a:has(img[alt*="download" i])'
     ).filter(visible=True)
     with timed(result, "export_control_detection"):
         control.first.wait_for(state="visible", timeout=30000)
@@ -408,8 +429,7 @@ def pledge_csv(page: Any, target: str, dest: Path, result: dict[str, Any]) -> No
     if not code or not pledged:
         raise ValueError("Pledge CSV schema missing security code or pledged holding columns: " + str(fields))
     require_rows(rows, [code] + pledged)
-    if any(not re.fullmatch(r"\d{6}", str(r[code]).strip()) for r in rows):
-        raise ValueError("Invalid pledge security identifier")
+    _check_pledge_rows(rows, code, pledged)
     result["downloads"] = [
         dict(
             file=name,
@@ -448,7 +468,7 @@ def pledge_json_fallback(
     )
     if x["status"] == 200 and x["text"] and not x["text"].lstrip().startswith("<"):
         body = x["text"].encode("utf-8-sig")
-        name = "pledges_official.csv"
+        name = "pledges_api_fallback.csv" if (dest/"pledges_official.csv").exists() else "pledges_official.csv"
         write_blob(dest, name, body)
         text, _encoding = decode_reference(body)
         reader = csv.DictReader(io.StringIO(text))
@@ -465,6 +485,7 @@ def pledge_json_fallback(
                     row[code] = m.group(1)
         pledged = [f for f in fields if "pledg" in f.lower()]
         if code and pledged and rows and all(code in r and re.fullmatch(r"\d{6}", str(r[code]).strip()) for r in rows):
+            _check_pledge_rows(rows, code, pledged)
             result["exports"] = [
                 export_rows(
                     dest,
@@ -494,6 +515,7 @@ def pledge_json_fallback(
         obj.get("Table") if isinstance(obj, dict) else obj,
         ["ScripCode", "CompanyName", "Noofsharespledged"],
     )
+    _check_pledge_rows(rows, "ScripCode", ["Noofsharespledged"])
     result["exports"] = [
         export_rows(
             dest,
@@ -504,10 +526,13 @@ def pledge_json_fallback(
             "Official consolidated pledge API snapshot (fallback)",
         )
     ]
+    # This API can expose only the leading grid rows. Even a valid grid is
+    # supplemental and must not count as a full registrar export.
     result.update(
-        status="VALIDATED_SNAPSHOT",
-        coverage="Official GetCorpPledgeShareholding_ng JSON fallback; current snapshot",
+        status="PARTIAL",
+        coverage="Official pledge JSON preview only. Full CSV remains outstanding.",
         historical_asof_verified=False,
+        error="Full promoter pledge export unavailable. Preview retained separately.",
     )
 
 
