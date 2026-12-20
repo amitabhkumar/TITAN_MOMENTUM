@@ -491,6 +491,16 @@ def run_ingest_job(
             summary["industry_master"] = dict(status="Unavailable", gap=type(exc).__name__)
         if summary["status"] == "COMPLETE":
             summary["status"] = "PRELIMINARY"
+    if job == "ingest-weekly":
+        from titan.ingest.var_margin import weekly_issues
+        incidents = weekly_issues(summary)
+        if incidents:
+            if summary["status"] == "COMPLETE":
+                summary["status"] = "PARTIAL"
+            summary["weekly_issues"] = incidents
+            logger.warning("TITAN_WEEKLY_EVIDENCE_GAP %s", json.dumps({
+                "job": job, "date": date_tag, "status": summary["status"], "issues": incidents,
+            }, sort_keys=True))
     summary["finished_at_ist"] = datetime.now(IST).isoformat()
     (run_dir / "ingest_summary.json").write_text(
         json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"

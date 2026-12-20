@@ -1475,11 +1475,15 @@ def adapt(
         )
     elif key == "regulatory_files":
         collect_regulatory(page, dest, snap, target, result)
-    elif key in ["asm", "gsm", "var_margin", "delivery"]:
+    elif key == "var_margin":
+        from titan.ingest.var_margin import capture
+        capture(context, dest, snap, relevant, target, result, download_files,
+                extract_reference_files, export_rows)
+    elif key in ["asm", "gsm", "delivery"]:
         if key == "asm":
             files, errors = download_asm_lists(page, dest, target)
             urls = [item["source_url"] for item in files] + [item["url"] for item in errors]
-        elif key in ("delivery", "gsm"):
+        else:
             urls = dated_bse_links(key, target, snap, relevant, dest, result)
             files, errors = [], []
             if urls:
@@ -1487,14 +1491,6 @@ def adapt(
                     files.append(download_dated_report(page, dest, urls[0], key, target))
                 except Exception as exc:
                     errors.append({"url": urls[0], "error": str(exc).partition("\n")[0] or type(exc).__name__})
-        else:
-            objects = [
-                safe_json_bytes((dest / r["file"]).read_bytes())
-                for r in relevant
-                if r.get("file", "").endswith(".json")
-            ]
-            urls = file_candidates(snap, objects, key)
-            files, errors = download_files(context, dest, urls)
         result["download_candidates"] = urls
         result.update(downloads=files, download_errors=errors)
         result.update(
@@ -1523,50 +1519,25 @@ def adapt(
                     )
                 )
             result.update(status="VALIDATED_DATED_RECORDS" if valid else "PARTIAL", record_dates_match=valid)
-        if key in ["var_margin", "delivery"]:
+        if key == "delivery":
             result["archive_members"] = extract_reference_files(dest, files)
-            if key == "delivery":
-                for member in result["archive_members"]:
-                    if not re.fullmatch(r"SCBSEALL\d{4}\.TXT", Path(member["member"]).name, re.I):
-                        continue
-                    text, _enc = decode_reference((dest / member["file"]).read_bytes())
-                    rows = list(csv.DictReader(io.StringIO(text), delimiter="|"))
-                    validate_delivery(rows, target)
-                    result["exports"].append(
-                        export_rows(
-                            dest,
-                            "delivery",
-                            rows,
-                            ["DATE", "SCRIP CODE", "DELIVERY QTY", "DAY'S VOLUME", "DELV. PER."],
-                            files[0]["source_url"],
-                            "Exact-date BSE delivery report",
-                        )
+            for member in result["archive_members"]:
+                if not re.fullmatch(r"SCBSEALL\d{4}\.TXT", Path(member["member"]).name, re.I):
+                    continue
+                text, _enc = decode_reference((dest / member["file"]).read_bytes())
+                rows = list(csv.DictReader(io.StringIO(text), delimiter="|"))
+                validate_delivery(rows, target)
+                result["exports"].append(
+                    export_rows(
+                        dest,
+                        "delivery",
+                        rows,
+                        ["DATE", "SCRIP CODE", "DELIVERY QTY", "DAY'S VOLUME", "DELV. PER."],
+                        files[0]["source_url"],
+                        "Exact-date BSE delivery report",
                     )
-                result.update(status="VALIDATED_DATED_RECORDS" if result["exports"] else "PARTIAL")
-            if key == "var_margin":
-                for member in result["archive_members"]:
-                    if not re.fullmatch(r"gr[12]_\d{8}\.csv", Path(member["member"]).name, re.I):
-                        continue
-                    text, _enc = decode_reference((dest / member["file"]).read_bytes())
-                    rows = list(csv.DictReader(io.StringIO(text)))
-                    keyfield = "Scrip Code" if "Scrip Code" in rows[0] else "SCRIP_CODE"
-                    result["exports"].append(
-                        export_rows(
-                            dest,
-                            Path(member["file"]).stem + "_records",
-                            rows,
-                            [keyfield, "ISIN"],
-                            files[0]["source_url"],
-                            "Published VaR grouping file, not numerical VaR rates",
-                        )
-                    )
-                if not files:
-                    result.update(status="NO_DOWNLOAD_FOUND",
-                                  coverage="Unavailable. No VaR file was captured. No grouping inferred.")
-                elif not result["exports"]:
-                    result.update(status="PARTIAL", coverage="No validated VaR group rows. Check the edition.")
-                else:
-                    result.update(status="VALIDATED_SNAPSHOT")
+                )
+            result.update(status="VALIDATED_DATED_RECORDS" if result["exports"] else "PARTIAL")
     elif key == "calendar":
         tables = page.locator("table").evaluate_all(
             """ts=>ts.map(t=>({caption:t.caption?.innerText||'',rows:[...t.rows].map(r=>[...r.cells].map(c=>c.innerText))}))"""
@@ -1755,10 +1726,19 @@ def collect_one(context: Any, key: str, target: str, out: Path, from_date: str |
         if (main_resp and main_resp.status in [401, 403, 429]) or page_blocked(text):
             result.update(status="ACCESS_BLOCKED", error="Official page denied access; no retry/bypass")
             return result
-        try:
-            page.wait_for_load_state("networkidle", timeout=12_000)
-        except Exception:
-            pass
+        if key == "var_margin":
+            from titan.ingest.var_margin import wait_for_link
+            try:
+                wait_for_link(page)
+                result["dated_control_visible"] = True
+            except Exception as exc:
+                # Retain the actual page and network evidence even if the control never populated.
+                result.update(dated_control_visible=False, control_error=type(exc).__name__)
+        else:
+            try:
+                page.wait_for_load_state("networkidle", timeout=12_000)
+            except Exception:
+                pass
         snapshot = snapshot_page(page)
         (dest / "page_snapshot.json").write_text(json.dumps(snapshot, indent=2))
         result["page_title"] = snapshot["title"]

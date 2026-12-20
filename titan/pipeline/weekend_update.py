@@ -189,6 +189,9 @@ def bse_file(folder, key, man, meta):
     if rec["status"] not in ("VALIDATED_DATED_RECORDS", "VALIDATED_SNAPSHOT"):
         return dict(status=rec["status"], accepted=False, error=rec.get("error")
                     or f"{len(rec.get('downloads', []))} downloads and {len(rec.get('exports', []))} exports")
+    if key == "var_margin":
+        from titan.ingest.var_margin import verify_receipt
+        verify_receipt(rec, own, meta["day"])
     data = []
     for export in rec["exports"]:
         source = urlsplit(export["source_url"])
