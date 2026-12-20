@@ -77,3 +77,60 @@ class FilingBrowserTest(TestCase):
             b.fetch(LIVE+"second.pdf", 200)
         b.open.assert_called_once()
         b.close()
+
+    def test_explicit_archive(self):
+        url = URL.replace("/AttachLive/", "/AttachHis/")
+        self.download.url = url
+        self.assertEqual(self.fetch(url), self.path.read_bytes())
+        self.page.goto.assert_called_once_with(url, referer=LIST, wait_until="commit", timeout=30000)
+
+    def test_archive_rejects_mismatch(self):
+        with self.assertRaises(ValueError):
+            self.fetch(URL.replace("/AttachLive/", "/AttachHis/"))
+
+    def test_archive_component_checks(self):
+        for tail in ("../abc.pdf", "%2Fabc.pdf", "a.pdf?mirror=x", "/abc.pdf", "a.pdf#fragment"):
+            with self.assertRaises(ValueError):
+                self.fetch(LIVE.replace("AttachLive", "AttachHis") + tail)
+        self.page.goto.assert_not_called()
+
+    def browser_with_response(self, status):
+        b = FilingBrowser()
+        b.page, b.listing, b.error_type = self.page, LIST, RuntimeError
+        self.page.goto.side_effect = None
+        self.page.goto.return_value = SimpleNamespace(status=status, url=URL)
+        self.page.locator.return_value.inner_text.return_value = "BSE Corporate Announcements"
+        self.page.get_by_role.return_value.is_visible.return_value = True
+        return b
+
+    def test_missing_file_no_retry(self):
+        b = self.browser_with_response(404)
+        with self.assertRaisesRegex(ValueError, "HTTP 404"):
+            b.fetch(URL, 100)
+        self.assertFalse(b.stopped)
+        self.assertEqual(self.page.goto.call_count, 1)
+        self.download.url = LIVE + "next.pdf"
+        self.page.goto.side_effect = RuntimeError("Download is starting")
+        self.assertEqual(b.fetch(self.download.url, 100), self.path.read_bytes())
+        self.assertEqual(b.attempts, 2)
+
+    def test_changed_page_stops(self):
+        b = self.browser_with_response(404)
+        self.page.get_by_role.return_value.is_visible.return_value = False
+        with self.assertRaises(ValueError):
+            b.fetch(URL, 100)
+        self.assertTrue(b.stopped)
+
+    def test_redirect_stops(self):
+        b = self.browser_with_response(404)
+        self.page.goto.return_value.url = LIVE + "redirect.pdf"
+        with self.assertRaises(ValueError):
+            b.fetch(URL, 100)
+        self.assertTrue(b.stopped)
+
+    def test_access_failure_stops(self):
+        for status in (403, 429, 500):
+            b = self.browser_with_response(status)
+            with self.assertRaises(ValueError):
+                b.fetch(URL, 100)
+            self.assertTrue(b.stopped)

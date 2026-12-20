@@ -12,10 +12,20 @@ from titan.ingest.bse_data import page_blocked
 ORIGIN = "https://www.bseindia.com"
 ANNOUNCEMENTS = ORIGIN + "/corporates/ann.html"
 LIVE = ORIGIN + "/xml-data/corpfiling/AttachLive/"
+ARCHIVE = ORIGIN + "/xml-data/corpfiling/AttachHis/"
+
+
+class MissingFiling(ValueError):
+    """A single confirmed missing PDF on a still healthy exchange page."""
 
 
 def attachment(url):
-    return url.startswith(LIVE) and bool(re.fullmatch(r"[a-zA-Z0-9_-]+\.pdf", url[len(LIVE):], re.I))
+    # Only an explicit exchange URL can select the archive. Never guess a
+    # second URL, retry a failed download or expand the session window.
+    return isinstance(url, str) and any(
+        url.startswith(prefix) and re.fullmatch(r"[a-zA-Z0-9_-]+\.pdf", url[len(prefix):], re.I)
+        for prefix in (LIVE, ARCHIVE)
+    )
 
 
 def public_page(url):
@@ -49,6 +59,12 @@ def native_pdf(page, listing, url, limit, error_type):
                 raise
         else:
             if response is not None:
+                if response.status == 404 and response.url == url and page.url == listing:
+                    # A redirect, challenge, or lost session must still stop the venue.
+                    text = page.locator("body").inner_text(timeout=5000)
+                    if (text.strip() and not page_blocked(text)
+                            and page.get_by_role("button", name="Submit", exact=True).is_visible()):
+                        raise MissingFiling("BSE HTTP 404 for this attachment")
                 raise ValueError(f"Expected BSE download, received HTTP {response.status}")
     download = event.value
     if download.url != url or download.failure():
@@ -95,6 +111,8 @@ class FilingBrowser:
                 self.open()
             self.attempts += 1
             return native_pdf(self.page, self.listing, url, limit, self.error_type)
+        except MissingFiling:
+            raise
         except Exception:
             self.stopped = True
             raise

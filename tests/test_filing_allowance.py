@@ -29,6 +29,36 @@ def pdf():
 
 
 class AllowanceTest(TestCase):
+    def test_new_bse_subjects_require_reading(self):
+        from titan.ingest.filing_bodies import eligible
+        for text in ("Letter of Acceptance from CPWD", "signs JDA", "U.S. FDA notice",
+                     "USFDA inspection", "form 483", "Fire incident", "Reappointment",
+                     "Appointment of statutory auditor", "Company secretary",
+                     "Compliance officer", "Volume movement", "Right issue committee",
+                     "Rights issue", "Change of company name", "Corrigendum",
+                     "Repayment of commercial paper", "Redemption of CP"):
+            with self.subTest(text=text):
+                self.assertTrue(eligible({"HEADLINE":text}))
+
+    def test_no_new_issuer_or_wrapper_trigger(self):
+        from titan.ingest.filing_bodies import eligible
+        self.assertFalse(eligible({"NEWSSUB":"JDA LTD - 123456 - General"}))
+        self.assertFalse(eligible({"HEADLINE":"Closure of trading window"}))
+        self.assertFalse(eligible({"HEADLINE":"Attached letter"}))
+        self.assertFalse(eligible({"HEADLINE":"AJDAB"}))
+        self.assertFalse(eligible({"HEADLINE":"Volume movement"}, "NSE"))
+
+    def test_expanded_coverage_retains_limits(self):
+        jobs = [(name, {"HEADLINE":"Letter of Acceptance", "ATTACHMENTNAME":name+".pdf"},
+                 "BSE", stamp) for name,stamp in [("old",NOW-timedelta(days=1)),("a",NOW),
+                 ("b",NOW),("later",NOW+2*DELTA)]]
+        r = self.process(jobs,max_files=1)
+        self.assertIn("sha256", r["a"])
+        self.assertIn("cache", r["old"]["gap"])
+        self.assertIn("budget", r["b"]["gap"])
+        self.assertNotIn("later",r)
+        self.assertEqual(len(self.calls),1)
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)

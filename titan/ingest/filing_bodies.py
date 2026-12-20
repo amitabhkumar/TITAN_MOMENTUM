@@ -84,11 +84,25 @@ def review_order(job):
     return (not priority, str(row.get("CRITICALNEWS")) != "1", -published.timestamp(), key)
 
 
-def eligible(row):
+# Additional BSE subjects warrant reading the original, never a disposition.
+_BSE_DOCUMENT = re.compile(
+    r"\b(?:letter\s+of\s+acceptance|JDA|(?:US)?FDA|form\s+483|fire\s+incident|"
+    r"(?:re[ -]?)?appointments?|company\s+secretary|compliance\s+officer|"
+    r"volume\s+movement|rights?\s+issue|change\s+of\s+(?:company\s+)?name|"
+    r"corrigendum|commercial\s+paper|(?:redemption|repayment)\s+of\s+CP)\b", re.I)
+
+
+def eligible(row, venue="BSE"):
     reason, _, _, priority = classify_bse_notice(row)
     text = " ".join(str(row.get(k) or "") for k in ("HEADLINE", "MORE", "NEWSSUB", "SUBCATNAME"))
-    return not reason and (priority or MATERIAL.search(text) or
-            re.search(r"trading window|74\s*\(5\)|investor meet|analyst meet", text, re.I))
+    if reason:
+        return False
+    if priority or MATERIAL.search(text) or re.search(
+            r"trading window|74\s*\(5\)|investor meet|analyst meet", text, re.I):
+        return True
+    subject = re.sub(r"^.*?\s+-\s+\d{6}\s+-\s+", "", str(row.get("NEWSSUB") or ""))
+    fields = (subject, row.get("HEADLINE"), row.get("MORE"), row.get("SUBCATNAME"))
+    return venue == "BSE" and any(_BSE_DOCUMENT.search(str(v or "")) for v in fields)
 
 
 def verified_cache(folders):
@@ -117,7 +131,7 @@ def acquire(folder, jobs, *, fetch, start, cutoff, clock=lambda: datetime.now(IS
     cached = dict(verified_cache(cache_dirs))
     budget = min(max_bytes, MAX_PDF * max_files)
     for key, row, venue, published in jobs:
-        if not start <= published <= cutoff or not eligible(row):
+        if not start <= published <= cutoff or not eligible(row, venue):
             continue
         url = document_url(venue, row.get("ATTACHMENTNAME"))
         if not url:

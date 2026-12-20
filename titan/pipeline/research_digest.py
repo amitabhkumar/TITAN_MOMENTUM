@@ -231,5 +231,8 @@ def publish_research(processed, report, data, full, recall_path, write):
     full["decision_input"] = pin(root, (processed / decision_input.FILENAME).read_bytes())
     review = {k:v for k,v in handoff.items() if k != "groups"}
     review.update(record_type="ReviewIndex", decision_input=full["decision_input"])
+    # Re-open the pinned files before making the compact index available.
+    from titan.pipeline.handoff_check import verify
+    verify(root, json.loads(json.dumps(review, allow_nan=False)))
     write(processed / decision_input.INDEX, review)
     full["review_index"] = pin(root, (processed / decision_input.INDEX).read_bytes())

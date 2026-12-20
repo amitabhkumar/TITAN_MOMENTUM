@@ -5,7 +5,6 @@ import json
 
 from titan.ingest.prior_close import checked_price_file
 from titan.pipeline.research_records import ist
-from titan.storage.scan_inputs import BASELINE, validated_snapshot
 from titan.common.identity import listing_id
 
 
@@ -115,6 +114,7 @@ def price_inputs(directory, data, signal, cutoff):
 
 
 def baseline_link(directory, data, target, signal, cutoff):
+    from titan.storage.scan_inputs import BASELINE, validated_snapshot
     path = data.staging_dir.parents[1] / "pipeline-evening" / signal / "same_cutoff_baseline.json"
     try:
         from titan.pipeline.learning_inputs import verified_input

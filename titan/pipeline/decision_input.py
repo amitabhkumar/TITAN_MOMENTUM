@@ -221,8 +221,8 @@ def build(root, doc, audit, report, data, recall):
                 key = "deals" if venue == "NSE" else "bse_deals"
                 dates = {d.trade_date for _, d in entries}
                 session = next(iter(dates)) if len(dates) == 1 else None
-                reference = venue_reference(data, sec, metric, venue, session) if session else {}
-                group[key] = transactions(entries, reference, session)
+                trade_context = venue_reference(data, sec, metric, venue, session) if session else {}
+                group[key] = transactions(entries, trade_context, session)
                 group[key]["venue"] = venue
         # Page by issuer hash. All issuer evidence is kept together, including conflicts.
         page = "page-%02d" % (int(sha256((sec["isin"] or lid).encode()).hexdigest()[:8], 16) % 32)
