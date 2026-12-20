@@ -88,6 +88,7 @@ class StagedSessionData:
     linked_releases: dict = field(default_factory=dict)
     history_health: dict = field(default_factory=dict)
     mover_cutoff: dt.datetime | None = None
+    verified_mover_isins: frozenset[str] | None = None
     mover_review: list[dict] = field(default_factory=list)
     listing_dates: dict[tuple[str, str], str] = field(default_factory=dict)
     verified_delivery: dict = field(default_factory=dict)

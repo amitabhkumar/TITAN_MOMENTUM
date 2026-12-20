@@ -15,7 +15,9 @@ FILENAME = "sop_v3_research_evidence_digest.json"
 
 def coverage(report, data, requested, actual, receipt):
     routes, marks, gaps = {}, [], []
+    from titan.pipeline.market_coverage import screened
     scan = report.momentum_scan
+    measures = screened(data, scan)
     health = data.history_health
     if health and not health["core_files_verified"]:
         gaps.append(f"60-session history incomplete. Verified core files by feed {health['counts']}.")
@@ -46,9 +48,10 @@ def coverage(report, data, requested, actual, receipt):
             continue
         if status == "Done" and route.route_id not in getattr(data, "checked_routes", set()):
             status = "Partial"  # Ingest success alone cannot establish research scope.
-        measured = scan.metric_counts if scan else {}
-        count = {1: len(data.momentum_by_listing), 2: measured.get("rvol20"), 3: measured.get("delivery_pct"),
-                 4: max((measured.get(k, 0) for k in ("range20", "ma20", "ma50")), default=0),
+        if route.route_id in measures and status == "Done" and (
+                not scan or not scan.listing_count or measures[route.route_id] != scan.listing_count):
+            status = "Partial"
+        count = {**measures,
                  5: len(data.bse_announcements) + len(data.nse_announcements), 6: len(data.nse_deals) + len(getattr(data, "bse_deals", [])),
                  8: len(mapped), 9: len(data.ca_events)}.get(route.route_id)
         extra = getattr(data, "external_streams", {}).get(route.route_id)
@@ -96,7 +99,12 @@ def coverage(report, data, requested, actual, receipt):
     gaps.extend(data.price_load_errors)
     if scan:
         gaps.extend(scan.gaps)
-    return dict(eligible=data.universe.unique_issuer_count() or None, valid=scan.listing_count if scan else None,
+    eligible = data.universe.unique_issuer_count() or None
+    if scan and eligible and scan.listing_count > eligible:
+        gaps.append(f"Reference roster of {eligible} issuers is smaller than the measured set of "
+                    f"{scan.listing_count}. Full eligible denominator unverified.")
+        eligible = None
+    return dict(eligible=eligible, valid=scan.listing_count if scan else None,
                 screened=scan.listing_count if scan else None, routes=routes, gaps=list(dict.fromkeys(gaps))), marks
 
 

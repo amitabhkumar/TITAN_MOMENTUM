@@ -16,11 +16,16 @@ def research_window(gate, staged, routes, cutoff, prepared):
         gap = "Announcement coverage end cannot be verified."
     elif observed < scheduled:
         gap = f"Announcement coverage confirmed only through {observed.isoformat()}, scheduled {scheduled.isoformat()}."
-    valid = len(staged.momentum_by_listing)
+    # Freeze the exact cohort for this scan. An exchange reference on a first
+    # listing or after a gap cannot count as a measured one-session move.
+    staged.verified_mover_isins = frozenset()
+    if staged.momentum_by_listing and staged.history_health:
+        staged.verified_mover_isins = frozenset(x.isin for x in staged.build_market_mover_entries())
+    valid = len(staged.verified_mover_isins)
     for route in routes:
-        if route.route_id == 1 and valid:
+        if route.route_id == 1 and staged.momentum_by_listing:
             route.status = RouteStatus.PARTIAL
-            route.source = f"Verified close comparisons for {valid} listings. Complete universe unverified."
+            route.source = f"Verified close comparisons for {valid} of {len(staged.momentum_by_listing)} references. Complete universe unverified."
             route.window = staged.history_health.get("signal_session", "Unverified")
         if route.route_id == 5 and (staged.nse_announcements or staged.bse_announcements):
             route.status = RouteStatus.PARTIAL
