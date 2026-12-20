@@ -220,6 +220,7 @@ class Integration(unittest.TestCase):
         q = "2026-09-30"
         x.update(decision="reviewed", company_vs_sector="Evidence is mixed", period_confirmed=True, quarter_end=q,
                  results={i: dict(feed["classifications"][i], quarter_end=q, currency_unit="INR crore",
+                                  quarter_start="2026-07-01", income_measure="operating_revenue", profit_measure="period_total",
                                   sales=2.6, net=-0.5, basis="Standalone", fit="Common product") for i in IDS})
         state.write(self.dir/state.FEED,feed)
         self.assertEqual(self.run_scan()["operating_pending"],0)
@@ -250,6 +251,7 @@ class Integration(unittest.TestCase):
         q="2026-09-30"
         x.update(decision="reviewed", company_vs_sector="Mixed", period_confirmed=True, quarter_end=q,
                  results={i: dict(feed["classifications"][i], isin=IDS[0], quarter_end=q, currency_unit="INR crore",
+                                  quarter_start="2026-07-01", income_measure="operating_revenue", profit_measure="period_total",
                                   sales=1, net=0, basis="Standalone", fit="Example") for i in IDS})
         state.write(self.dir/state.FEED,feed)
         self.assertEqual(self.run_scan()["operating_pending"],1)
