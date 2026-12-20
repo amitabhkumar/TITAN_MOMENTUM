@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import math
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -215,6 +216,9 @@ class WindowPerformanceSummary(BaseModel):
     baseline_mean_signed_return_pct: float | None = None
     edge_vs_baseline_hit_rate_pp: float | None = None
     edge_vs_baseline_mean_return_pp: float | None = None
+    recorded_gainer_rows: int = 0
+    recorded_loser_rows: int = 0
+    excluded_recall_sessions: list[str] = Field(default_factory=list)
     top20_gainers_opportunities: int | None
     top20_gainers_headline_hits: int | None
     top20_gainers_expanded_hits: int | None
@@ -281,6 +285,42 @@ class WeeklyStrategyReviewReport(BaseModel):
     six_weekly_questions: list[WeeklyQuestionAnswer] = Field(min_length=6, max_length=6)
 
 
+def recall_scoreable(report: MissedMoverRecallReport) -> bool:
+    """An archived mover screen alone is never evidence of published recall."""
+    if (report.publication_verified is not True or report.mover_reference_verified is not True
+            or report.eligible_unique_issuers <= 0):
+        return False
+    seen = set()
+    for side, sign, rows, metric in (
+        ("Gainer", 1, report.top20_gainers, report.top20_gainers_recall),
+        ("Loser", -1, report.top20_losers, report.top20_losers_recall),
+    ):
+        if (len(rows) > 20 or metric.denominator != len(rows)
+                or metric.headline_hits != sum(r.captured_headline for r in rows)
+                or metric.expanded_hits != sum(r.captured_expanded for r in rows)):
+            return False
+        for hits, pct in ((metric.headline_hits, metric.headline_recall_pct),
+                          (metric.expanded_hits, metric.expanded_recall_pct)):
+            if rows and (pct is None or not math.isclose(pct, 100 * hits / len(rows))):
+                return False
+            if not rows and pct is not None:
+                return False
+        previous = math.inf
+        for rank, row in enumerate(rows, 1):
+            key = row.isin.strip().upper()
+            if (row.rank != rank or row.side != side or key in seen
+                    or not is_ordinary_equity(exchange=row.exchange, series=row.series, isin=key)
+                    or not all(math.isfinite(v) and v > 0 for v in (row.prev_close, row.close_price))
+                    or not 0 < sign * row.return_pct <= previous
+                    or not math.isclose(row.return_pct, 100 * (row.close_price / row.prev_close - 1), abs_tol=1e-8)
+                    or (row.captured_headline and not row.captured_expanded)
+                    or (row.captured_expanded and not row.matched_decision_ids)):
+                return False
+            previous = sign * row.return_pct
+            seen.add(key)
+    return len(seen) <= report.eligible_unique_issuers
+
+
 def _aggregate_window(
     *,
     window_label: Literal["Weekly", "Cumulative"],
@@ -294,9 +334,18 @@ def _aggregate_window(
     unknown_pdf: frozenset[str] = frozenset(),
     unindexed: frozenset[str] = frozenset(),
 ) -> WindowPerformanceSummary:
+    # Preserve source rows, even for unverified, duplicate or otherwise excluded sessions.
+    raw_reports = recall_reports or []
+    excluded = set()
     if recall_reports:
-        # Independent mover lists alone cannot establish misses on published calls.
-        recall_reports = [r for r in recall_reports if r.publication_verified is not False] or None
+        dates = [r.session_date for r in recall_reports]
+        excluded = {r.session_date for r in recall_reports
+                    if not recall_scoreable(r) or dates.count(r.session_date) > 1}
+        recall_reports = [r for r in recall_reports if r.session_date not in excluded] or None
+    elif session_dates:
+        recall_reports = None
+    if baselines == [] and session_dates:
+        baselines = None
     pre_open_obs = [
         o for o in observations if o.outcome.cohort == CohortType.PRE_OPEN_ISSUED
     ]
@@ -348,14 +397,19 @@ def _aggregate_window(
         else None
     )
 
+    # Different samples cannot support a same-cutoff edge.
+    scored_dates = {o.outcome.signal_date for o in scored_pre}
+    comparable = (bool(scored_dates) and len(scored_base) == len(base_picks)
+                  and len(baselines or []) == len(scored_dates)
+                  and {b.session_date for b in baselines or [] if b.top5_positive or b.top5_negative} == scored_dates)
     edge_hit_pp = (
         (pre_hit_rate - base_hit_rate)
-        if (pre_hit_rate is not None and base_hit_rate is not None)
+        if comparable and pre_hit_rate is not None and base_hit_rate is not None
         else None
     )
     edge_ret_pp = (
         (pre_mean_ret - base_mean_ret)
-        if (pre_mean_ret is not None and base_mean_ret is not None)
+        if comparable and pre_mean_ret is not None and base_mean_ret is not None
         else None
     )
 
@@ -384,7 +438,10 @@ def _aggregate_window(
         h1_final_mean_signed_pct=_horizon_mean("H1"),
         h3_final_mean_signed_pct=_horizon_mean("H3"),
         h5_final_mean_signed_pct=_horizon_mean("H5"),
-        baseline_scored_count=len(scored_base) if baselines is not None else None,
+        baseline_scored_count=len(scored_base) if scored_base or baselines == [] else None,
+        recorded_gainer_rows=sum(len(r.top20_gainers) for r in raw_reports),
+        recorded_loser_rows=sum(len(r.top20_losers) for r in raw_reports),
+        excluded_recall_sessions=sorted(excluded),
         baseline_hit_rate_pct=base_hit_rate,
         baseline_mean_signed_return_pct=base_mean_ret,
         edge_vs_baseline_hit_rate_pp=edge_hit_pp,
@@ -538,25 +595,38 @@ def generate_weekly_strategy_review(
     unavailable_inputs = []
     if any(o.setup_type is None or o.confidence is None for o in all_observations):
         unavailable_inputs.append("Setup or confidence unavailable for outcomes without a matching decision.")
-    if all_baselines is None:
+    if cum_sum.baseline_scored_count is None:
         unavailable_inputs.append("Verified same-cutoff baseline history is unavailable.")
-    if all_recall_reports and any(r.publication_verified is False for r in all_recall_reports):
-        unavailable_inputs.append("Mover-only sessions excluded from published recall. Missing pre-open proof.")
-    if all_recall_reports is None:
+    elif weekly_sum.baseline_scored_count is None:
+        unavailable_inputs.append("Weekly same-cutoff baseline results are unavailable.")
+    if cum_sum.excluded_recall_sessions:
+        unavailable_inputs.append("Published recall excluded for sessions lacking verified pre-open decisions "
+            "or a unique validated mover reference: " + ", ".join(cum_sum.excluded_recall_sessions) + ".")
+    elif weekly_sum.top20_gainers_opportunities is None:
         unavailable_inputs.append("Verified independent missed-mover recall history is unavailable.")
+
+    def display(value, unit="%"):
+        return f"{value:.2f}{unit}" if value is not None else "N/A"
+
+    def recall_counts(headline, expanded, count):
+        if not count:
+            return "N/A (0/0, no eligible movers)"
+        return f"Headline={headline}/{count}, Expanded={expanded}/{count}"
 
     questions = [
         WeeklyQuestionAnswer(
             question_id="Q1",
             question_title="Directional & Follow-Through Edge vs Same-Cutoff RVOL20 Baseline",
             answer_summary=(
-                f"Weekly PreOpenIssued hit rate: {weekly_sum.pre_open_hit_rate_pct if weekly_sum.pre_open_hit_rate_pct is not None else 'N/A'}% "
-                f"({weekly_sum.pre_open_correct_count}/{weekly_sum.pre_open_scored_count}) vs Baseline: "
-                f"{weekly_sum.baseline_hit_rate_pct if weekly_sum.baseline_hit_rate_pct is not None else 'N/A'}%. "
-                f"Cumulative PreOpenIssued hit rate: {cum_sum.pre_open_hit_rate_pct if cum_sum.pre_open_hit_rate_pct is not None else 'N/A'}% "
-                f"(Edge={cum_sum.edge_vs_baseline_hit_rate_pp if cum_sum.edge_vs_baseline_hit_rate_pp is not None else 'N/A'} pp; "
-                f"H1={cum_sum.h1_final_mean_signed_pct}, H3={cum_sum.h3_final_mean_signed_pct}, H5={cum_sum.h5_final_mean_signed_pct})."
-                + (" Same-cutoff baseline history is unavailable." if all_baselines is None else "")
+                f"Weekly PreOpenIssued hit rate {display(weekly_sum.pre_open_hit_rate_pct)} "
+                f"({weekly_sum.pre_open_correct_count}/{weekly_sum.pre_open_scored_count}). "
+                f"Same-cutoff baseline {display(weekly_sum.baseline_hit_rate_pct)}. "
+                f"Cumulative hit rate {display(cum_sum.pre_open_hit_rate_pct)}. "
+                f"Edge {display(cum_sum.edge_vs_baseline_hit_rate_pp, ' pp')}. "
+                f"H1={display(cum_sum.h1_final_mean_signed_pct)}, H3={display(cum_sum.h3_final_mean_signed_pct)}, "
+                f"H5={display(cum_sum.h5_final_mean_signed_pct)}."
+                + (" Same-cutoff baseline results are unavailable." if weekly_sum.baseline_scored_count is None else "")
+                + (" No scored pre-open decisions." if not weekly_sum.pre_open_scored_count else "")
             ),
         ),
         WeeklyQuestionAnswer(
@@ -572,21 +642,25 @@ def generate_weekly_strategy_review(
             question_id="Q3",
             question_title="Independent Top-20 Gainers & Losers Missed-Mover Recall",
             answer_summary=(
-                f"Weekly Top-20 Gainers Headline={weekly_sum.top20_gainers_headline_hits}/{weekly_sum.top20_gainers_opportunities} "
-                f"(Expanded={weekly_sum.top20_gainers_expanded_hits}/{weekly_sum.top20_gainers_opportunities}); "
-                f"Losers Headline={weekly_sum.top20_losers_headline_hits}/{weekly_sum.top20_losers_opportunities} "
-                f"(Expanded={weekly_sum.top20_losers_expanded_hits}/{weekly_sum.top20_losers_opportunities}). "
-                f"Cumulative Top-20 opps={gov.cumulative_top20_opportunities}."
-                if weekly_sum.top20_gainers_opportunities is not None else "Published-list recall N/A. Verified pre-open cohort unavailable."
+                f"Recorded weekly rows include {weekly_sum.recorded_gainer_rows} gainers and "
+                f"{weekly_sum.recorded_loser_rows} losers. "
+                + ("Published-list recall N/A. Verified pre-open decisions or validated mover references unavailable."
+                   if weekly_sum.top20_gainers_opportunities is None else
+                   "Weekly gainers " + recall_counts(weekly_sum.top20_gainers_headline_hits,
+                       weekly_sum.top20_gainers_expanded_hits, weekly_sum.top20_gainers_opportunities)
+                   + ". Losers " + recall_counts(weekly_sum.top20_losers_headline_hits,
+                       weekly_sum.top20_losers_expanded_hits, weekly_sum.top20_losers_opportunities) + ".")
+                + (" Cumulative opportunities N/A." if gov.cumulative_top20_opportunities is None else
+                   f" Cumulative opportunities {gov.cumulative_top20_opportunities}.")
             ),
         ),
         WeeklyQuestionAnswer(
             question_id="Q4",
             question_title="9-Category Failure Attribution & Known-Warning Weighting Review",
             answer_summary=(
-                f"Cumulative top failure driver: '{top_fail_cat[0]}' ({top_fail_cat[1]} cases). "
-                f"Known-warning directional losses flagged as weighting questions (not oversights): "
-                f"{cum_sum.weighting_questions_count}."
+                f"Most frequent recorded category '{top_fail_cat[0]}' ({top_fail_cat[1]} cases). "
+                f"Known-warning weighting questions {cum_sum.weighting_questions_count}."
+                if top_fail_cat[1] else "Failure attribution N/A. No investigation records support a conclusion."
             ),
         ),
         WeeklyQuestionAnswer(

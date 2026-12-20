@@ -590,7 +590,7 @@ class GoogleDriveStateSync:
             if job:
                 # A previous run's large exports are outputs. Never republish them from another job.
                 if name not in {"sop_v3_recall_summary.json", "sop_v3_bse_filing_reviews.json",
-                                "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json", "sop_v3_classification_additions.json",
+                                "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json", "sop_v3_classification_additions.json", "sop_v3_sme_profiles.json",
                                 "sop_v3_route8_delivery_2026-12-16.json", "sop_v3_coverage_inputs.json"}:
                     continue
                 if sum(it["name"] == name for it in processed_items) != 1:
@@ -809,7 +809,7 @@ class GoogleDriveStateSync:
                 if p.name == INDEX and evidence:
                     continue
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name in {
-                    "sop_v3_bse_filing_reviews.json", "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json", "sop_v3_classification_additions.json",
+                    "sop_v3_bse_filing_reviews.json", "sop_v3_route8_reference.json", "sop_v3_route8_inputs.json", "sop_v3_classification_additions.json", "sop_v3_sme_profiles.json",
                                 "sop_v3_route8_delivery_2026-12-16.json", "sop_v3_coverage_inputs.json"
                 }:
                     continue

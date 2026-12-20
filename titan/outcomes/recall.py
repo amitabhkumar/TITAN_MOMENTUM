@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import math
 from typing import Literal
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
@@ -92,7 +93,8 @@ class MissedMoverRecallReport(BaseModel):
     """SOP-17: Complete post-market missed-mover recall & secondary diagnostic report."""
 
     session_date: str
-    publication_verified: bool | None = None
+    publication_verified: bool | None = Field(default=None, strict=True)
+    mover_reference_verified: bool | None = Field(default=None, strict=True)
     eligible_unique_issuers: int
     top20_gainers_recall: RecallMetricSummary
     top20_losers_recall: RecallMetricSummary
@@ -156,7 +158,7 @@ def _build_deduplicated_movers(entries: list[MarketMoverEntry]) -> list[dict[str
             isin=clean_isin,
         ):
             continue
-        if item.prev_close <= 0:
+        if not math.isfinite(item.prev_close) or item.prev_close <= 0:
             continue
         if not validate_ohlcv_bar(item.signal_bar).is_valid:
             continue
@@ -209,6 +211,7 @@ def evaluate_missed_mover_recall(
     market_entries: list[MarketMoverEntry],
     assessed_decisions: list[AssessedDecision],
     publication_verified: bool | None = None,
+    mover_reference_verified: bool | None = None,
     pending_items: list[PendingItem] | None = None,
     list_issued_at_ist: str | None = None,
     market_open_hhmm: str = NSE_BSE_REGULAR_OPEN_HHMM,
@@ -217,7 +220,13 @@ def evaluate_missed_mover_recall(
     SOP-17: Compute independent Top-20 gainers & Top-20 losers recall (Headline vs Expanded)
     and secondary diagnostics (|move| >= 5%, RVOL20 >= 3).
     """
-    eligible = _build_deduplicated_movers(market_entries)
+    dated = [m for m in market_entries if m.signal_bar.session_date == session_date]
+    eligible = _build_deduplicated_movers(dated)
+    if len(dated) != len(market_entries) or not eligible:
+        mover_reference_verified = False
+    # A legacy direct caller can still inspect diagnostic matches on supplied cards.
+    # Neither those matches nor stored legacy percentages prove published performance.
+    diagnostic = publication_verified is None and mover_reference_verified is None and bool(assessed_decisions)
     if publication_verified is False:
         assessed_decisions, pending_items = [], []
 
@@ -225,6 +234,7 @@ def evaluate_missed_mover_recall(
     headline_bullish_isins: dict[str, list[str]] = {}
     headline_bearish_isins: dict[str, list[str]] = {}
     expanded_isins: dict[str, list[str]] = {}
+    expanded_directions: set[tuple[str, Direction]] = set()
     late_excluded = 0
 
     for dec in assessed_decisions:
@@ -244,6 +254,7 @@ def evaluate_missed_mover_recall(
             DecisionBucket.DEVELOPING_RESTRICTION,
         ):
             expanded_isins.setdefault(isin_key, []).append(dec.decision_id)
+            expanded_directions.add((isin_key, dec.direction))
 
         if dec.bucket == DecisionBucket.HEADLINE:
             if dec.direction == Direction.BULLISH:
@@ -251,7 +262,7 @@ def evaluate_missed_mover_recall(
             elif dec.direction == Direction.BEARISH:
                 headline_bearish_isins.setdefault(isin_key, []).append(dec.decision_id)
 
-    # Include pre-open consequential Pending items in Expanded Recall
+    # Preserve Pending matches as discovery evidence without directional credit.
     list_is_late = False
     if list_issued_at_ist:
         issued_dt = datetime.fromisoformat(list_issued_at_ist)
@@ -260,6 +271,9 @@ def evaluate_missed_mover_recall(
         open_dt = datetime.fromisoformat(f"{session_date}T{market_open_hhmm}+05:30")
         list_is_late = issued_dt >= open_dt
 
+    if list_is_late or (publication_verified is True and not expanded_isins):
+        publication_verified = False
+    scoreable = publication_verified is True and mover_reference_verified is True
     pending_by_isin = {}
     if not list_is_late and list_issued_at_ist:
         for pend in (pending_items or []):
@@ -307,7 +321,8 @@ def evaluate_missed_mover_recall(
                     post_cutoff_information=bool(m["post_cutoff_information"]),
                     post_cutoff_event_note=str(m["post_cutoff_event_note"]),
                     captured_headline=(len(h_ids) > 0),
-                    captured_expanded=bool(e_ids or pending_by_isin.get(isin_k)),
+                    captured_expanded=(isin_k, Direction.BULLISH if side == "Gainer" else Direction.BEARISH)
+                        in expanded_directions,
                     matched_pending_ids=pending_by_isin.get(isin_k, []),
                     matched_decision_ids=all_ids,
                 )
@@ -326,9 +341,10 @@ def evaluate_missed_mover_recall(
         e_hits = sum(1 for x in items if x.captured_expanded)
         h_pct, h_disp = _format_recall(h_hits, denom)
         e_pct, e_disp = _format_recall(e_hits, denom)
-        if publication_verified is False:
+        if not scoreable and denom:
             h_pct = e_pct = None
-            h_disp = e_disp = "N/A (no unique verified pre-open publication)"
+            h_disp = e_disp = ("N/A (no unique verified pre-open publication)" if publication_verified is not True
+                               else "N/A (unverified mover reference)")
         return RecallMetricSummary(
             label=label,
             denominator=denom,
@@ -376,7 +392,7 @@ def evaluate_missed_mover_recall(
             post_cutoff_event_note=x.post_cutoff_event_note,
         )
         for x in top20_gainers
-        if not x.captured_expanded
+        if not x.matched_decision_ids
     ]
     missed_losers = [
         MissedMoverCandidate(
@@ -394,7 +410,7 @@ def evaluate_missed_mover_recall(
             post_cutoff_event_note=x.post_cutoff_event_note,
         )
         for x in top20_losers
-        if not x.captured_expanded
+        if not x.matched_decision_ids
     ]
 
     notes: list[str] = [
@@ -405,10 +421,10 @@ def evaluate_missed_mover_recall(
             f"SOP-17: {late_excluded} late-issued decision(s) excluded from pre-open recall credit (early cutoff alone never qualifies a late-issued list)."
         )
 
-    if publication_verified is False:
-        notes.append("Independent movers retained. No published-list performance or missed-call attribution.")
+    if not scoreable:
+        notes.append("Mover rows retained for review. Published recall and missed-call attribution are unavailable.")
     return MissedMoverRecallReport(
-        publication_verified=publication_verified,
+        publication_verified=publication_verified, mover_reference_verified=mover_reference_verified,
         session_date=session_date,
         eligible_unique_issuers=len(eligible),
         top20_gainers_recall=top20_g_sum,
@@ -419,8 +435,8 @@ def evaluate_missed_mover_recall(
         secondary_rvol20_ge_3_negative=sec_neg_rvol,
         top20_gainers=top20_gainers,
         top20_losers=top20_losers,
-        missed_top20_gainers=[] if publication_verified is False else missed_gainers,
-        missed_top20_losers=[] if publication_verified is False else missed_losers,
+        missed_top20_gainers=missed_gainers if scoreable or diagnostic else [],
+        missed_top20_losers=missed_losers if scoreable or diagnostic else [],
         late_issued_excluded_count=late_excluded,
         notes=notes,
     )

@@ -520,6 +520,10 @@ def _run_formal_pipeline_job(
                 market_entries=market_entries,
                 assessed_decisions=assessed_today,
                 publication_verified=confirmed,
+                mover_reference_verified=bool(
+                    getattr(recall_source, "mover_cutoff", None) and recall_source.nse_equity_rows
+                    and recall_source.bse_equity_rows and not recall_source.price_load_errors
+                ),
             )
             out_dir = staging_dir / "pipeline-postmarket" / session_date
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -575,9 +579,34 @@ def _run_formal_pipeline_job(
         unknown_pdf = set(history.unknown_pdf)
         unverified_claims = set(history.unverified_link_claims)
 
+    weekend_evidence = None
     # Weekly strategy review ledger generation (SOP-19)
     if mode == RunMode.WEEKLY_REVIEW:
         sat_dt = date.fromisoformat(session_date)
+        if not gate.is_trading_day and sat_dt.weekday() == 5:
+            from titan.pipeline.weekend_update import integrate as compare_weekend, INVALID, save
+            from titan.storage.scan_inputs import require_weekend_inputs
+
+            try:
+                require_weekend_inputs(staging_dir, sat_dt, observed_cutoff)
+                prior = previous_trading_day(session_date)
+                update = compare_weekend(staging_dir / "ingest-eod" / prior,
+                                         staging_dir / "ingest-weekly" / session_date, observed_cutoff)
+                if update["weekly"]["day"] != session_date or update["price_session"] != prior:
+                    raise ValueError("Weekly source dates disagree with the run")
+                directory = staging_dir / "pipeline-weekly" / session_date
+                directory.mkdir(parents=True, exist_ok=True)
+                target = directory / f"source_check_{run_id}.json"
+                checksum = save(target, update)
+                weekend_evidence = dict(report=update, file=str(target.relative_to(staging_dir)), sha256=checksum)
+                history_notes.extend(update["gaps"])
+                if update["changed_inputs"]:
+                    history_notes.append("Weekly changes require review: " + ", ".join(update["changed_inputs"]))
+                if observed_cutoff < datetime.fromisoformat(gate.cutoff_time_ist):
+                    history_notes.append("Weekly coverage ended before the scheduled cutoff.")
+            except INVALID as exc:
+                history_notes.append(f"Weekly acquisition evidence unavailable. {str(exc)[:160]}")
+                weekend_evidence = {"state": "Unavailable", "reason": history_notes[-1]}
         week_start = (sat_dt - timedelta(days=5)).isoformat()
         week_end = (sat_dt - timedelta(days=1)).isoformat()
         latest_outcomes = list(outcome_ledger.load_latest_by_decision_event().values())
@@ -728,6 +757,7 @@ def _run_formal_pipeline_job(
         recall_prices_pending=recall_prices_pending,
         frozen_history=history,
         outstanding_pdfs=outstanding,
+        **({"weekend_evidence": weekend_evidence} if weekend_evidence is not None else {}),
     )
     logger.info(
         "SOP V3 Processed Digest Exported | digest=%s (%d B) | recall=%s (%d B)",

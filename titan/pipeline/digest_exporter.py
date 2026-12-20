@@ -242,6 +242,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
     }
     summary = {
         "eligible_unique_equities": len(all_movers),
+        "return_basis_review": getattr(staged, "mover_review", []),
         "nse_equity_rows": len(staged.nse_equity_rows),
         "bse_equity_rows": len(staged.bse_equity_rows),
         "top_gainers": top_gainers,
@@ -280,6 +281,35 @@ def _build_cohort_performance(outcome_ledger: OutcomeLedger) -> dict[str, Any]:
             "directional_hit_rate_display": display,
         }
     return formatted
+
+
+def _verified_recall(raw, day):
+    from titan.pipeline.weekly import recall_scoreable
+    try:
+        report = MissedMoverRecallReport.model_validate(raw)
+        return (report.session_date == day and raw.get("publication_verified") is True
+                and raw.get("mover_reference_verified") is True and recall_scoreable(report))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _review_history(rows, verified_days):
+    """Preserve raw displays separately. Prior compact summaries alone cannot prove publication."""
+    result = []
+    for source in rows:
+        row = dict(source)
+        valid = row.get("session_date") in verified_days
+        row["verified_for_weekly_scoring"] = valid
+        if not valid:
+            raw = dict(row.get("archived_displays") or {})
+            for key in list(row):
+                if key.startswith("top20_") or key == "missed_movers_count":
+                    if key not in raw:
+                        raw[key] = row[key]
+                    row[key] = None if key == "missed_movers_count" else "N/A"
+            row["archived_displays"] = raw
+        result.append(row)
+    return result
 
 
 def _collect_rolling_recall_history(staging_dir: Path, limit: int = 20) -> list[dict[str, Any]]:
@@ -358,6 +388,7 @@ def export_sop_v3_processed_artifacts(
     recall_prices_pending: bool = False,
     frozen_history: FrozenHistory | None = None,
     outstanding_pdfs: list[FreezeRecord] | None = None,
+    weekend_evidence: dict | None = None,
 ) -> tuple[Path, Path]:
     """
     Export the full decision evidence, recall and compatibility records:
@@ -738,6 +769,16 @@ def export_sop_v3_processed_artifacts(
             digest_payload["eod_history_restore"] = restored
     if getattr(staged_data, "route8_summary", None):
         digest_payload["route8"] = staged_data.route8_summary
+    if report.mode == RunMode.WEEKLY_REVIEW and weekend_evidence is not None:
+        digest_payload["weekend_reconciliation"] = weekend_evidence
+        update = weekend_evidence.get("report", {})
+        loaded = digest_payload["run_metadata"]["loaded_sources"]
+        loaded.extend(v["weekly"]["file"] for v in update.get("reference", {}).values())
+        loaded.extend(update.get("nse", {}).get("weekly", {}).get("files", {}))
+        loaded.extend("BSE " + k for k, v in update.get("bse", {}).items() if v["accepted"])
+        digest_payload["coverage_gaps"].extend(update.get("gaps", []))
+        if not update:
+            digest_payload["coverage_gaps"].append(weekend_evidence["reason"])
     digest_path = processed_dir / DIGEST_FILENAME
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
@@ -761,8 +802,9 @@ def export_sop_v3_processed_artifacts(
     pending_postmarket = report.mode == RunMode.POST_MARKET_REVIEW and not closed_daily and recall_report is None
     if recall_report is not None:
         latest_recall_block: dict[str, Any] | None = recall_report.model_dump()
-        recall_status = ("MOVERS_ONLY_NO_VERIFIED_PUBLICATION" if recall_report.publication_verified is False
-                         else "AVAILABLE")
+        recall_status = ("MOVERS_ONLY_NO_VERIFIED_PUBLICATION" if recall_report.publication_verified is not True
+                         else "AVAILABLE" if _verified_recall(latest_recall_block, session_date)
+                         else "MOVERS_ONLY_NO_VERIFIED_REFERENCE")
     elif closed_daily or pending_postmarket or recall_unavailable_reason:
         previous = prior_recall_doc.get("latest_postmarket_recall")
         prior_date = str(previous.get("session_date") or "") if isinstance(previous, dict) else ""
@@ -802,6 +844,41 @@ def export_sop_v3_processed_artifacts(
     eligible_dates = [d for d in merged_history_by_date if d < session_date or (d == session_date and not (closed_daily or pending_postmarket))]
     rolling_history = [merged_history_by_date[d] for d in sorted(eligible_dates, reverse=True)[:20]]
 
+    if report.mode == RunMode.WEEKLY_REVIEW:
+        from titan.pipeline.learning_inputs import verified_input
+        verified_days = set()
+        # Weekly reports have no discovery scan_window. Use observed coverage, never
+        # a later processing time or next-session cutoff, to admit learning inputs.
+        info = (weekend_evidence or {}).get("report") or {}
+        try:
+            proof_cutoff = min(datetime.fromisoformat(info["cutoff"]),
+                               datetime.fromisoformat(report.calendar_gate.cutoff_time_ist))
+            if proof_cutoff.tzinfo is None or info["weekly"]["day"] != session_date:
+                proof_cutoff = None
+        except (KeyError, TypeError, ValueError):
+            proof_cutoff = None
+        for item in history_from_disk:
+            day = item.get("session_date")
+            if not isinstance(day, str) or not proof_cutoff or day >= session_date:
+                continue
+            try:
+                if datetime.fromisoformat(day).date().isoformat() != day:
+                    continue
+                path = staging_dir / "pipeline-postmarket" / day / "recall_report.json"
+                raw = json.loads(verified_input(staging_dir, path, proof_cutoff))
+                if _verified_recall(raw, day):
+                    verified_days.add(day)
+            except (ValueError, OSError, KeyError, TypeError):
+                continue
+        rolling_history = _review_history(rolling_history, verified_days)
+        if rolling_history and not all(row["verified_for_weekly_scoring"] for row in rolling_history):
+            recall_status = "MOVERS_ONLY_UNVERIFIED_RECALL"
+        if latest_recall_block and (not isinstance(latest_recall_block, dict)
+                or latest_recall_block.get("session_date") not in verified_days
+                or not _verified_recall(latest_recall_block, latest_recall_block.get("session_date"))):
+            recall_status = "MOVERS_ONLY_UNVERIFIED_RECALL"
+            prior_recall_doc["weekly_unverified_source"] = latest_recall_block
+            latest_recall_block = None
     recall_payload: dict[str, Any] = {
         "schema_version": RECALL_SCHEMA_VERSION,
         "sop_version": SOP_VERSION_LOCK,
@@ -815,6 +892,8 @@ def export_sop_v3_processed_artifacts(
         "failure_category_counts": failure_counts,
         "rolling_sessions_history": rolling_history,
     }
+    if prior_recall_doc.get("weekly_unverified_source"):
+        recall_payload["weekly_unverified_source"] = prior_recall_doc["weekly_unverified_source"]
     if recall_unavailable_reason:
         recall_payload["current_session_recall_unavailable_reason"] = recall_unavailable_reason
     _atomic_write_json(recall_path, recall_payload)

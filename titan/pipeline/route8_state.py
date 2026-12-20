@@ -15,6 +15,8 @@ REFERENCE = "sop_v3_route8_reference.json"
 REFERENCE_SHA = "b8310914c016001abd537e52bd92ee699eb9fb62d96b3663ec88b9e79bb70522"
 ADDITIONS = "sop_v3_classification_additions.json"
 ADDITIONS_SHA = "aefa693ec6c1c38bcc217316a003da673f137d98984e43917567be9ea75421dc"
+SME = "sop_v3_sme_profiles.json"
+SME_SHA = "6b8f1fc36723ea1535c9b2f4ca48461cb9b10534a1d3c15cb7cb182d3927b9ef"
 FEED = "sop_v3_route8_inputs.json"
 CONTEXT = "sop_v3_route8_context.json"
 EXCEPTIONS = (OSError, ValueError, TypeError, LookupError, AttributeError, OverflowError)
@@ -60,16 +62,19 @@ def write(path, payload):
     return digest(raw)
 
 
-def additions(path, doc, cutoff):
+def additions(path, doc, cutoff, *, parent=None):
     """An independent late snapshot may add research paths. Never rewrite a decision."""
     raw = path.read_bytes()
-    if digest(raw) != ADDITIONS_SHA:
+    if digest(raw) != (ADDITIONS_SHA if parent is None else SME_SHA):
         raise ValueError("Unapproved additions receipt")
     change = json.loads(raw)
     prepared = stamp(change["prepared"])
     if (change["reference"] != REFERENCE_SHA or prepared > cutoff
             or set(change["rows"]) & doc["rows"].keys()):
         raise ValueError("Wrong parent, late or overlapping classification additions")
+    if parent is not None and (not parent or change.get("parent") != ADDITIONS_SHA
+                               or prepared < stamp(parent["prepared"])):
+        raise ValueError("Dated parent unavailable or mismatched")
     extra = {}
     for isin, row in change["rows"].items():
         p = row["path"]
@@ -106,6 +111,16 @@ def load_reference(data, cutoff):
                 doc["rows"].update(extra)
             except EXCEPTIONS as exc:
                 data.route8_errors.append("Supplementary classification withheld. " + str(exc)[:100])
+        if (folder / SME).is_file():
+            try:
+                parent = data.route8_additions
+                extra, change = additions(folder / SME, doc, cutoff, parent=parent)
+                # Retain independent evidence clocks and identify both original receipts.
+                data.route8_additions = dict(change, parent_prepared=parent["prepared"],
+                                             source_sha256=SME_SHA, rows=parent["rows"] | change["rows"])
+                doc["rows"].update(extra)
+            except EXCEPTIONS as exc:
+                data.route8_errors.append("SME classification withheld. " + str(exc)[:100])
         for i, r in doc["rows"].items():
             if not r["accepted_for_research"]:
                 continue
