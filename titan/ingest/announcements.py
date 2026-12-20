@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from titan.common.calendar_gate import IST, previous_trading_day
 from titan.common.identity import bse_disclosure, nse_disclosure
 from titan.common.nse_sources import WEB_ORIGIN
-from titan.ingest.filing_bodies import acquire, download
+from titan.ingest.filing_bodies import acquire, download, review_order
 from titan.ingest.reference_data import make_nse_session
 from titan.schemas.sop_v3_models import RouteStatus
 
@@ -105,7 +105,7 @@ def current_filings(directory, summary, ledger, cutoff, *, clock=lambda: datetim
         except (ValueError, OSError, KeyError, AttributeError, TypeError) as exc:
             details["bse_gap"] = type(exc).__name__
         # Work queue order affects retrieval only. No candidate is suppressed or ranked.
-        jobs.sort(key=lambda j: (str(j[1].get("CRITICALNEWS")) != "1", -j[3].timestamp(), j[0]))
+        jobs.sort(key=review_order)
         cache = [directory.parent.parent / "ingest-eod" / str(floor.date()),
                  directory.parent.parent / "ingest-morning" / day, directory]
         details["bodies_sha256"] = acquire(folder, jobs, fetch=fetch, start=floor, cutoff=cutoff,

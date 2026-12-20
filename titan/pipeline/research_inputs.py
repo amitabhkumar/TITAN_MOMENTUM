@@ -68,6 +68,16 @@ def deals(staged, detected):
     yield from venue_deals(staged, detected, "BSE", getattr(staged, "bse_deals", []))
 
 
+def bse_trade_security(staged, code, name):
+    index = getattr(staged, "bse_trade_listings", {})
+    sec = index.get(code)
+    if (sec and sec.exchange == "BSE" and sec.identity_state == "Verified"
+            and sec.ticker == code and sec.isin and sec.series and sec.scrip_code == code):
+        return sec
+    return unresolved("BSE", code, name, "No unique BSE trade listing for this code and series",
+                      conflict=code in index)
+
+
 def venue_deals(staged, detected, venue, rows):
     # The validated parser keeps the decimal as published, including fractional paise.
     records = [NseDeal(d.deal_date, d.deal_type, d.symbol, d.client_name, d.side,
@@ -79,8 +89,7 @@ def venue_deals(staged, detected, venue, rows):
         retrieved = instant(proof.get("retrieval_time_utc")) if proof.get("attempt_started_utc") else None
         validated = instant(proof.get("validated_at"))
         sec = (deal_security(staged, d.symbol, d.security_name) if venue == "NSE" else
-               staged.bse_announcement_listings.get(d.symbol) or unresolved(
-                   "BSE", d.symbol, d.security_name, "BSE trade without verified dated listing"))
+               bse_trade_security(staged, d.symbol, d.security_name))
         with localcontext() as ctx:
             ctx.prec = len(d.trade_price.as_tuple().digits) + len(str(d.quantity)) + 1
             amount = format(d.trade_price * d.quantity, "f")

@@ -100,6 +100,7 @@ class StagedSessionData:
     ca_events: list[dict[str, str]] = field(default_factory=list)
     loaded_sources: list[str] = field(default_factory=list)
     bse_announcement_listings: dict[str, SecurityIdentifier | None] = field(default_factory=dict)
+    bse_trade_listings: dict[str, SecurityIdentifier | None] = field(default_factory=dict)
     # Exact exchange listing and signal session, including series changes and cross-listings.
     momentum_by_listing: dict[tuple[str, str, str, str, str], MomentumEvidence] = field(default_factory=dict)
 
@@ -560,6 +561,15 @@ def _index_bse_announcements(data: StagedSessionData, master: Path | None) -> No
     by_code = data.bse_announcement_listings
 
     def add(bse: SecurityIdentifier) -> None:
+        # A disclosure can concern the whole issuer. A trade belongs to its actual venue.
+        # Retain a separate index, including conflicts, before issuer-level mapping.
+        code = bse.ticker
+        if code in data.bse_trade_listings:
+            prior_trade = data.bse_trade_listings[code]
+            if prior_trade is None or (prior_trade.isin, prior_trade.series) != (bse.isin, bse.series):
+                data.bse_trade_listings[code] = None
+        else:
+            data.bse_trade_listings[code] = bind(bse, code=code, source="BSE trade listing reference")
         if bse.ticker in by_code:
             prior = by_code[bse.ticker]
             if prior is not None and prior.isin != bse.isin:

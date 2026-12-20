@@ -77,6 +77,13 @@ def extract(body):
     return {"pages": pages, "source_passages": facts}
 
 
+def review_order(job):
+    """Spend the bounded current-session acquisition window on priority disclosures first."""
+    key, row, _, published = job
+    priority = classify_bse_notice(row)[3]
+    return (not priority, str(row.get("CRITICALNEWS")) != "1", -published.timestamp(), key)
+
+
 def eligible(row):
     reason, _, _, priority = classify_bse_notice(row)
     text = " ".join(str(row.get(k) or "") for k in ("HEADLINE", "MORE", "NEWSSUB", "SUBCATNAME"))
