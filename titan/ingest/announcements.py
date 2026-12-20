@@ -3,11 +3,12 @@ from datetime import datetime
 import re
 from hashlib import sha256
 import json
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from titan.common.calendar_gate import IST, previous_trading_day
 from titan.common.identity import bse_disclosure, nse_disclosure
 from titan.common.nse_sources import WEB_ORIGIN
+from titan.ingest.filing_browser import FilingBrowser
 from titan.ingest.filing_bodies import acquire, download, review_order
 from titan.ingest.reference_data import make_nse_session
 from titan.schemas.sop_v3_models import RouteStatus
@@ -73,11 +74,14 @@ def current_filings(directory, summary, ledger, cutoff, *, clock=lambda: datetim
     if known and prior < floor:
         details["gap"] = "Older watermark gap requires separate review"
     jobs = []
-    session = None
+    session = browser = None
     try:
         if fetch is None:
             session = make_nse_session()
+            browser = FilingBrowser()
             def fetch(url, limit):
+                if urlsplit(url).netloc in {"www.bseindia.com", "www.bseindia.in"}:
+                    return browser.fetch(url, limit)
                 return download(session, url, limit)
         try:
             details["nse"], jobs = nse_index(folder, start, cutoff, fetch, clock)
@@ -109,8 +113,11 @@ def current_filings(directory, summary, ledger, cutoff, *, clock=lambda: datetim
         cache = [directory.parent.parent / "ingest-eod" / str(floor.date()),
                  directory.parent.parent / "ingest-morning" / day, directory]
         details["bodies_sha256"] = acquire(folder, jobs, fetch=fetch, start=floor, cutoff=cutoff,
-                                           clock=clock, cache_dirs=tuple(dict.fromkeys(cache)))
+                                           clock=clock, cache_dirs=tuple(dict.fromkeys(cache)),
+                                           stopped=lambda venue: venue == "BSE" and browser is not None and browser.stopped)
         records = json.loads((folder / "bodies.json").read_bytes())
+        if browser is not None:
+            details["bse_browser"] = {"attempts": browser.attempts, "stopped": browser.stopped}
         details["by_venue"] = {}
         for venue in ("NSE", "BSE"):
             keys = {key for key, _, exchange, _ in jobs if exchange == venue}
@@ -124,5 +131,9 @@ def current_filings(directory, summary, ledger, cutoff, *, clock=lambda: datetim
         (folder / "manifest.json").write_text(json.dumps(details))
         return details
     finally:
-        if session is not None:
-            session.close()
+        try:
+            if browser is not None:
+                browser.close()
+        finally:
+            if session is not None:
+                session.close()

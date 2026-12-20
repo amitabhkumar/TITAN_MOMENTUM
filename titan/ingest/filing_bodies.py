@@ -108,11 +108,12 @@ def verified_cache(folders):
 
 
 def acquire(folder, jobs, *, fetch, start, cutoff, clock=lambda: datetime.now(IST),
-            max_files=30, max_bytes=48_000_000, cache_dirs=()):
+            max_files=30, max_bytes=48_000_000, cache_dirs=(), stopped=None):
     """Each job has a verified publication time. Never retry unchanged URLs within this run."""
     folder.mkdir(parents=True, exist_ok=True)
     index = folder / "bodies.json"
     records, seen = {}, {}
+    requests = 0
     cached = dict(verified_cache(cache_dirs))
     budget = min(max_bytes, MAX_PDF * max_files)
     for key, row, venue, published in jobs:
@@ -131,7 +132,6 @@ def acquire(folder, jobs, *, fetch, start, cutoff, clock=lambda: datetime.now(IS
                     (folder / (digest + ".pdf")).write_bytes(body)
                     (folder / (digest + ".json")).write_bytes(text)
                 records[key] = dict(proof, reused=True)
-                seen.setdefault(url, records[key])
                 continue
             except (ValueError, OSError, TypeError, KeyError):
                 pass
@@ -139,41 +139,64 @@ def acquire(folder, jobs, *, fetch, start, cutoff, clock=lambda: datetime.now(IS
             records[key] = {"gap": "Prior-window body missing from verified cache", "url": url}
             continue
         if url in seen:
-            records[key] = seen[url]
+            # Share one attempt only for the same published version. A later version
+            # at the same URL cannot inherit a prior failure or prior evidence.
+            stamp, result = seen[url]
+            if stamp == published:
+                records[key] = dict(result)
+            else:
+                records[key] = {"gap": "Shared URL with different publication time", "url": url}
             continue
-        if (len(seen) >= max_files or budget <= 0 or clock() > cutoff
-                or clock().astimezone(IST).date() != cutoff.astimezone(IST).date()):
+        if stopped is not None and stopped(venue):
+            records[key] = {"gap": "Exchange browser stopped after earlier transport failure", "url": url}
+            continue
+        now = clock()
+        if (requests >= max_files or budget <= 0 or now > cutoff or now < published
+                or now.astimezone(IST).date() != cutoff.astimezone(IST).date()):
             records[key] = {"gap": "Acquisition budget or cutoff reached", "url": url}
             continue
-        record = records[key] = seen[url] = {"url": url}
+        record = records[key] = {"url": url}
+        seen[url] = (published, record)
+        requests += 1
         limit = min(MAX_PDF, budget)
+        # Reserve the full allowance for an interrupted stream. When a complete
+        # body arrives, count the bytes received even if extraction fails.
+        charged = limit
         try:
             raw = fetch(url, limit)
             received = clock()
-            if len(raw) > limit or received > cutoff:
+            if not isinstance(raw, bytes) or len(raw) > limit:
                 raise ValueError("Outside acquisition limit")
-            payload = extract(raw)
+            charged = len(raw)
             digest = sha256(raw).hexdigest()
-            (folder / (digest + ".pdf")).write_bytes(raw)
+            if raw.startswith(b"%PDF-"):
+                (folder / (digest + ".pdf")).write_bytes(raw)
+                record["unreviewed_sha256"] = digest
+            else:
+                raise ValueError("Invalid PDF signature")
+            if not now <= received <= cutoff:
+                raise ValueError("Outside acquisition window")
+            payload = extract(raw)
             text = json.dumps(payload, ensure_ascii=False).encode()
             (folder / (digest + ".json")).write_bytes(text)
             finished = clock()
-            if finished > cutoff:
-                raise ValueError("Extraction completed after cutoff")
-            budget -= len(raw)
+            if not received <= finished <= cutoff:
+                raise ValueError("Extraction outside acquisition window")
+            record.pop("unreviewed_sha256")
             record.update(sha256=digest, extracted_sha256=sha256(text).hexdigest(),
                           retrieved_at=received.isoformat(), available_at=finished.isoformat())
         except Exception as exc:
-            # A failed read may have consumed the full allowance.
-            budget -= limit
             detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             record.update(gap=f"Original unavailable for review ({detail[:130]})")
+        finally:
+            budget -= charged
     index.write_text(json.dumps(records))
     return sha256(index.read_bytes()).hexdigest()
 
 
 def verified_body(folder: Path, record, cutoff, expected_url, published):
-    if not expected_url or record.get("url") != expected_url or not record.get("sha256"):
+    if (not expected_url or record.get("url") != expected_url or not record.get("sha256")
+            or record.get("unreviewed_sha256") or record.get("gap")):
         raise ValueError("No matching body")
     digest = record["sha256"]
     if not re.fullmatch("[0-9a-f]{64}", digest):
