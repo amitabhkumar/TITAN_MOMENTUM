@@ -400,7 +400,7 @@ def pledge_csv(page: Any, target: str, dest: Path, result: dict[str, Any], *, ve
     if control.count() != 1:
         raise ValueError("Pledge CSV export control missing or ambiguous")
     with timed(result, "download_event"):
-        with page.expect_download(timeout=45000) as pending:
+        with page.expect_download(timeout=65000) as pending:
             with timed(result, "export_click"):
                 control.click()
     with timed(result, "download_completion"):
@@ -1723,7 +1723,29 @@ def collect_one(context: Any, key: str, target: str, out: Path, from_date: str |
 
     try:
         if key == "pledges":
+            from titan.ingest.pledge_reconcile import reconcile_pledge
             pledge_with_reloads(page, target, dest, result)
+            audit = result["website"]
+            if result["status"] == "VALIDATED_SNAPSHOT":
+                result["status"] = "PARTIAL"
+                result["coverage"] = "Roster pending comparison with the browser response"
+                page_records = [x for x in responses if x.get("http_status") == 200
+                    and x.get("method") == "GET"
+                    and urlparse(x["url"]).netloc == "api.bseindia.com"
+                    and urlparse(x["url"]).path == "/BseIndiaAPI/api/GetCorpPledgeShareholding_ng/w"
+                    and sorted(parse_qsl(urlparse(x["url"]).query, keep_blank_values=True)) ==
+                        sorted((k, "") for k in ("COMPANY","Group","Status","Industryname","PledgeRange","DeriTrade"))]
+                if len(page_records) != 1 or blocks:
+                    raise ValueError("No unique unfiltered BSE browser receipt")
+                source = page_records[0]
+                snapshot = (dest / source["file"]).read_bytes()
+                raw = (dest / "pledges_official.csv").read_bytes()
+                proof = reconcile_pledge(raw, snapshot, audit)
+                if (proof["page_sha256"] != source["sha256"] or proof["rows"] != audit["rows"]
+                        or proof["csv_sha256"] != result["downloads"][0]["sha256"]):
+                    raise ValueError("Pledge source or row count changed")
+                audit.update(proof)
+                result.update(status="VALIDATED_SNAPSHOT", coverage=proof["scope"])
             return result
 
         with timed(result, "initial_page_load", dataset=key):

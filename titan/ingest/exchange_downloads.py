@@ -87,10 +87,10 @@ def bse_pledge_control(page, audit):
             audit.update(as_of=datetime.strptime(date,"%d %b %Y").date().isoformat(),
                          reported_count=int(count.replace(",","")),reported_crore=value)
         return bool(info and control.count()==1)
-    page.wait_for_load_state("load",timeout=30000)
-    page.get_by_role("img", name="loader", exact=True).first.wait_for(state="hidden", timeout=30000)
+    # Use the dated table itself as the readiness signal. Page load and the
+    # end of a spinner alone do not establish that the public data arrived.
     page.get_by_text(re.compile(r"No records found|As on,\s*\d{1,2} ", re.I)).filter(
-        visible=True).first.wait_for(state="visible", timeout=20000)
+        visible=True).first.wait_for(state="visible", timeout=95000)
     if not status():
         if audit.get("reported_count") or not audit["empty"]:
             control.first.wait_for(state="visible",timeout=15000)
@@ -101,6 +101,8 @@ def bse_pledge_control(page, audit):
             control.first.wait_for(state="visible",timeout=20000)
     if not status() or not audit.get("reported_count") or not audit.get("as_of"):
         raise ValueError("Missing dated BSE totals or ambiguous export")
+    if not page.locator("main table tbody tr").count():
+        raise ValueError("Dated summary but no BSE grid")
     return control
 
 
