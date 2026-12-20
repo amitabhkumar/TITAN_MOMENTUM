@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 from zipfile import BadZipFile
 
+from titan.ingest.exchange_downloads import master_source
 from titan.pipeline.route8_state import digest, stamp, EXCEPTIONS
 
 
@@ -74,7 +75,7 @@ def audit(folder, day, cutoff, identities):
                 base = folder/"nse_reports"
                 receipt = json.loads((base/"security_access_evidence.json").read_bytes())["master"]
                 if (receipt["file_date"] != day or receipt["status"] != "VALIDATED_DOWNLOAD"
-                        or receipt["source_url"] != "https://nsearchives.nseindia.com/content/cm/"+receipt["filename"]
+                        or not master_source(receipt, day)
                         or receipt["filename"] != Path(receipt["filename"]).name
                         or stamp(receipt["retrieved_at"]) > cutoff):
                     raise ValueError("Unverified NSE master")

@@ -129,7 +129,10 @@ def test_morning_cli_cutoff_continuity_and_lossless_research(inputs, tmp_path, m
             if e["triage"]["status"] == "pending"} == {p.event_id: p.exact_unanswered_question for p in report.pending_items}
     assert len(doc["watermarks"]) == len(doc["coverage"]["routes"]) == 9
     assert doc["coverage"]["routes"]["broker_research"]["status"] == "Unavailable"
-    assert doc["coverage"]["routes"]["sector_global_cues"]["status"] == "Partial"
+    # The frozen morning predates the authenticated four-layer file. Any
+    # promotional use of today's classifications in this replay is lookahead.
+    r8 = doc["coverage"]["routes"]["sector_global_cues"]
+    assert r8["status"] == "Unavailable" and r8["screened"] is None and r8["gaps"]
     assert all(m["peer_status"] == "Missing" and m["sector_status"] in ("Partial", "Missing") for m in doc["metrics"])
     assert all(a["session_permission"] == "Unknown" for a in doc["access"] if a["label"] == "Unknown")
     for name in ("research_queue", "raw_index", "source_receipts"):
@@ -147,21 +150,30 @@ def test_recovered_history_is_retrospective_only_and_quarantines_actions(inputs)
     data = load_staged_session_data(staging_root=root / "staging", ingest_job="ingest-morning",
                                     session_date=DAY, disclosure_cutoff=cutoff, price_cutoff=cutoff)
     t = run_discovery_triage(data, session_date=DAY, run_id="retrospective", cutoff=cutoff)
-    assert t.accounting.raw_items == t.accounting.unique_items == 1468
-    assert t.accounting.pending_items == 1445 and t.accounting.assessed_items == 0
+    # R29 resolves old ISINs on three non-bonus actions. Cross-event measures
+    # are quarantined. SHIVAMAUTO was the sole additional legacy momentum signal.
+    holds = {"SHIVAMAUTO": "2026-10-15", "NATCOPHARM": "2026-10-01", "HINDCOMPOS": "2026-10-16"}
+    instruments = {x.ticker:x for x in t.momentum_scan.listings if x.exchange == "NSE"}
+    assert all(not instruments[k].adjustment_verified and instruments[k].history_start == v
+               for k,v in holds.items())
+    assert not any(p.provenance.observed_at and p.security.ticker in holds for p in t.pending_items)
+    for k, value in {"TECHM":876.087, "PASHUPATI":34.588, "MOLDTKPAC":325.6125}.items():
+        assert instruments[k].adjustment_verified and abs(instruments[k].ma50-value)<1e-7
+    assert t.accounting.raw_items == t.accounting.unique_items == 1467
+    assert t.accounting.pending_items == 1444 and t.accounting.assessed_items == 0
     signals = {p.security.listing_id for p in t.pending_items if p.provenance.observed_at}
     hybrid = sum(p.security.listing_id in signals and p.is_consequential for p in t.pending_items
                  if not p.provenance.observed_at)
     assert hybrid > 0
-    assert Counter(c.route.value for c in t.candidates) == {"Momentum": 767, "Event": 676, "Hybrid": hybrid}
-    assert len({c.candidate_id for c in t.candidates}) == 1443 + hybrid
+    assert Counter(c.route.value for c in t.candidates) == {"Momentum": 766, "Event": 676, "Hybrid": hybrid}
+    assert len({c.candidate_id for c in t.candidates}) == 1442 + hybrid
     assert data.history_health["confirmed_calendar_sessions"] == 60
     assert set(data.history_health["counts"]) == {"NSE", "BSE", "delivery", "indices"}
     assert not (t.headline_decisions or t.flagged_decisions or t.rejected_thesis_items)
-    assert t.momentum_scan.metric_counts["ma50"] == 3009
-    assert t.momentum_scan.metric_counts["rvol20"] == 3554
+    assert t.momentum_scan.metric_counts["ma50"] == 3006
+    assert t.momentum_scan.metric_counts["rvol20"] == 3551
     excluded = [x for x in t.momentum_scan.listings if not x.adjustment_verified]
-    assert Counter(x.exchange for x in excluded) == {"BSE": 53, "NSE": 8}
+    assert Counter(x.exchange for x in excluded) == {"BSE": 53, "NSE": 11}
     assert all(x.issues[0].status == "Quarantined" and not x.returns and x.previous_close is None
                and x.ma20 is x.ma50 is x.breakout_20d is x.breakout_50d is x.rvol20 is None for x in excluded)
     assert not {x.isin for x in excluded} & {m.isin for m in data.build_market_mover_entries()}

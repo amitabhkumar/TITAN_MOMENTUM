@@ -4,6 +4,7 @@ import re
 import zlib
 from datetime import datetime, time
 
+from titan.ingest.exchange_downloads import master_source
 from titan.common.calendar_gate import IST
 from titan.ingest.nse_access import decode_master
 
@@ -18,7 +19,7 @@ def verified(day, raw, summary, cutoff):
     rec, = [r for r in datasets if r.get("filename") == name]
     when = datetime.fromisoformat(rec["retrieved_at"])
     if (rec["file_date"] != str(day) or rec["status"] != "VALIDATED_DOWNLOAD"
-            or rec["source_url"] != "https://nsearchives.nseindia.com/content/cm/" + name
+            or not master_source(rec, day)
             or when.utcoffset() is None or not datetime.combine(day, time(15, 30), IST) <= when <= cutoff
             or len(raw) != rec["bytes"] or hashlib.sha256(raw).hexdigest() != rec["sha256"]):
         raise ValueError("Invalid NSE dated master receipt")

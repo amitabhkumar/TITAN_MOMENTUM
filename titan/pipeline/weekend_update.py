@@ -10,6 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from titan.ingest.exchange_downloads import master_source
 from titan.common.calendar_gate import (
     IST, _load_calendar_year_metadata, load_exchange_calendar, next_trading_day, previous_trading_day,
 )
@@ -140,14 +141,14 @@ def reports(folder, meta, step, signal, target):
         name = rec["filename"]
         require(Path(name).name == name and name not in observed and rec["status"] == "VALIDATED_DOWNLOAD"
                 and official_url(rec["source_url"]) and lo <= stamp(rec["retrieved_at"]) <= hi
-                and urlsplit(rec["source_url"]).path.endswith("/" + name),
+                and (urlsplit(rec["source_url"]).path.endswith("/" + name) or master_source(rec, signal)),
                 "Unverified or duplicate NSE source")
         raw = (base / name).read_bytes()
         check_bytes(raw, rec)
         observed[name] = rec["sha256"]
         if name == f"NSE_CM_security_{signal:%d%m%Y}.csv.gz":
             require(rec["file_date"] == str(signal)
-                    and rec["source_url"] == "https://nsearchives.nseindia.com/content/cm/"+name, "Master date")
+                    and master_source(rec, signal), "Master date")
             master, plain = decode_master(raw)
             cm = rec
             require(len(master) == rec["rows"] and digest(plain) == rec["csv_sha256"]

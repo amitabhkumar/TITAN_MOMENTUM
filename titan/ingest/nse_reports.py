@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from titan.common.nse_sources import WEB_ORIGIN
 from titan.ingest.coverage import NineRouteCoverageBuilder
+from titan.ingest.exchange_downloads import master_source, nse_archive_download, nse_payload
 from titan.ingest.nse_access import decode_master, official_url, reconcile
 from titan.ledger.watermarks import WatermarkLedger
 from titan.schemas.sop_v3_models import AccessLabel, AccessStatus, RouteStatus
@@ -734,30 +735,40 @@ def fetch_nse_all_reports(
                         (output_dir / (name + ".part")).unlink(missing_ok=True)
 
                 master_name = "NSE_CM_security_" + target.strftime("%d%m%Y") + ".csv.gz"
-                master_url = "https://nsearchives.nseindia.com/content/cm/" + master_name
-                master_item: dict[str, Any] = dict(
-                    filename=master_name,
-                    file_date=target.isoformat(),
-                    status="STARTED",
-                    source_url=master_url,
-                )
+                audit: dict[str, Any] = {}
+                master_item: dict[str, Any] = dict(filename=master_name, file_date=target.isoformat(),
+                    status="STARTED", source_url=PAGE, browser_receipt=audit)
                 manifest["datasets"].append(master_item)
                 try:
-                    response = context.request.get(master_url, timeout=45000)
-                    if not response.ok or not official_url(response.url):
-                        raise ValueError("Master HTTP/source validation failed: " + str(response.status))
-                    payload = response.body()
+                    # Keep the other report cards untouched. Let the exchange handle the click.
+                    from urllib.parse import urlsplit
+                    download = nse_archive_download(page, target, audit)
+                    origin = urlsplit(download.url)
+                    if (download.failure() or origin.netloc != "www.nseindia.in" or origin.scheme != "https"
+                            or download.suggested_filename != master_name):
+                        raise ValueError("Invalid master download, source or filename")
+                    path = download.path()
+                    if not path or path.stat().st_size > 20000000:
+                        raise ValueError("Invalid master file size")
+                    payload = nse_payload(master_name, path.read_bytes(), target)
+                    acquired = datetime.now(IST).isoformat()
                     master_rows, raw_master = decode_master(payload)
-                    (output_dir / master_name).write_bytes(payload)
-                    master_item.update(
-                        status="VALIDATED_DOWNLOAD",
-                        rows=len(master_rows),
-                        bytes=len(payload),
-                        sha256=hashlib.sha256(payload).hexdigest(),
-                        csv_bytes=len(raw_master),
-                        csv_sha256=hashlib.sha256(raw_master).hexdigest(),
-                        retrieved_at=datetime.now(IST).isoformat(),
-                    )
+                    audit.update(filename=download.suggested_filename, received=acquired,
+                                 origin=origin.scheme, host=origin.hostname, sha256=hashlib.sha256(payload).hexdigest())
+                    master_item.update(rows=len(master_rows), bytes=len(payload), sha256=audit["sha256"],
+                        csv_bytes=len(raw_master), csv_sha256=hashlib.sha256(raw_master).hexdigest(),
+                        retrieved_at=acquired)
+                    if not master_source(master_item, target):
+                        raise ValueError("Invalid MII browser receipt")
+                    store = output_dir / master_name
+                    if store.exists() and store.read_bytes() != payload:
+                        raise ValueError("Existing dated master differs")
+                    if not store.exists():
+                        with store.open("xb") as fp:
+                            fp.write(payload)
+                    if store.read_bytes() != payload:
+                        raise ValueError("Master readback failed")
+                    master_item["status"] = "VALIDATED_DOWNLOAD"
                     if (output_dir / "reg1_interpreted.json").exists():
                         reg_records = json.loads((output_dir / "reg1_interpreted.json").read_text())["records"]
                         bands, evidence = [], []

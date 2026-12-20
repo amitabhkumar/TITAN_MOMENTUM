@@ -344,7 +344,7 @@ def _read_session_prices(
     # A current recovery attempt explicitly supersedes leftover files on a warm worker.
     summary_path = data.staging_dir / "ingest_summary.json"
     morning = data.staging_dir.parent.name == "ingest-morning"
-    receipt_sha = receipt_time = None
+    receipt_sha = receipt_time = reuse_source = None
     if data.staging_dir.parent.name == "ingest-eod" and summary_path.is_file():
         try:
             receipt = json.loads(summary_path.read_bytes())
@@ -377,6 +377,19 @@ def _read_session_prices(
                 use_dated = (row["status"] == "REUSED" and instant(receipt_time) is not None
                              and cutoff is not None and bool(receipt_sha)
                              and not (data.staging_dir / relative_path).exists())
+                # A restored morning tree may contain the original bytes without its
+                # price_sources sidecar. Only a documented REUSED row may borrow a
+                # dated receipt. Validate the local bytes, both hashes and both times.
+                local = data.staging_dir / relative_path
+                if (row["status"] == "REUSED" and instant(receipt_time) is not None
+                        and cutoff is not None and receipt_sha and local.is_file()
+                        and not any((local.parent / n).exists() for n in ("manifest.json", "price_sources.json"))):
+                    eod = data.staging_dir.parents[1] / "ingest-eod" / str(day)
+                    if eod not in dirs:
+                        raise ValueError("Original EOD folder absent from permitted sources")
+                    reuse_source = json.loads((eod / Path(relative_path).parent / "manifest.json").read_bytes())
+                    if not isinstance(reuse_source, dict):
+                        raise ValueError("Invalid EOD source receipt")
                 if not use_dated:
                     dirs = [data.staging_dir]
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
@@ -391,7 +404,7 @@ def _read_session_prices(
             else:
                 kinds = {parse_indices_close_csv: "indices", parse_bse_udiff_bhavcopy: "bse",
                          parse_equity_delivery_csv: "equity_delivery"}
-                raw, source_time = checked_price_file(path.parent, path.name, kinds[parser], day, cutoff)
+                raw, source_time = checked_price_file(path.parent, path.name, kinds[parser], day, cutoff, source=reuse_source)
                 if receipt_time and instant(receipt_time) != instant(source_time):
                     raise ValueError("morning source receipt time mismatch")
             if receipt_sha is not None and receipt_sha != hashlib.sha256(raw).hexdigest():

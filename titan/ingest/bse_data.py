@@ -385,14 +385,16 @@ def _check_pledge_rows(rows, code, pledged):
             raise ValueError("Unusable pledge measurements")
 
 
-def pledge_csv(page: Any, target: str, dest: Path, result: dict[str, Any]) -> None:
+def pledge_csv(page: Any, target: str, dest: Path, result: dict[str, Any], *, verified_control=None) -> None:
     # The currently labelled button contains a separate element titled Download.
     # Match the clickable ancestor once and support the older anchor markup.
-    control = page.locator(
-        'main button[aria-label="download file" i],main a[aria-label="download file" i],'
-        'main :is(a,button):has-text("CSV"),main :is(a,button)[title*="download" i],'
-        'main :is(a,button):has([title*="download" i]),main a:has(img[alt*="download" i])'
-    ).filter(visible=True)
+    control = verified_control
+    if control is None:
+        control = page.locator(
+            'main button[aria-label="download file" i],main a[aria-label="download file" i],'
+            'main :is(a,button):has-text("CSV"),main :is(a,button)[title*="download" i],'
+            'main :is(a,button):has([title*="download" i]),main a:has(img[alt*="download" i])'
+        ).filter(visible=True)
     with timed(result, "export_control_detection"):
         control.first.wait_for(state="visible", timeout=30000)
     if control.count() != 1:
@@ -585,34 +587,39 @@ def bounded_attempt(operation: Any, attempts: int, page: Any, history: list[dict
 
 
 def pledge_with_reloads(page: Any, target: str, dest: Path, result: dict[str, Any]) -> Any:
-    history = result.setdefault("attempt_history", [])
-    result["retry_policy"] = "3 total page/download attempts; 1s/2s backoff; no retry of access denial or invalid CSV"
-
-    def attempt(n: int) -> None:
-        response = (
-            page.goto(ROOT + SOURCES["pledges"][0], wait_until="domcontentloaded", timeout=40000)
-            if n == 1
-            else page.reload(wait_until="domcontentloaded", timeout=40000)
-        )
-        if response and response.status in [401, 403, 429]:
-            raise PermissionError("Pledge page denied access: " + str(response.status))
-        if response and response.status >= 500:
-            raise RuntimeError("Pledge response " + str(response.status))
+    """One page visit. A missing dated table is distinct from an explicit HTTP denial."""
+    from titan.ingest.exchange_downloads import bse_pledge_control
+    result["retry_policy"] = "One browser visit, one export, no direct requests"
+    audit = result.setdefault("website", {})
+    try:
+        response = page.goto(ROOT + SOURCES["pledges"][0], wait_until="domcontentloaded", timeout=40000)
+        audit["http_status"] = response.status if response else None
+        if response and response.status in (401, 403, 429):
+            raise PermissionError("Pledge page refused access: " + str(response.status))
+        if not response or not response.ok:
+            raise RuntimeError("Pledge page unavailable")
+        if page_blocked(page.locator("body").inner_text(timeout=10000)):
+            raise PermissionError("Pledge page access challenge")
+        with timed(result, "consolidated_pledge_csv_path"):
+            control = bse_pledge_control(page, audit)
+            audit["export_requested"] = True
+            pledge_csv(page, target, dest, result, verified_control=control)
+            audit["rows"] = result["exports"][0]["rows"]
+            audit["roster_verified"] = False
+            if audit["scope"] != "All" or audit["rows"] < audit["reported_count"]:
+                result.update(status="PARTIAL",coverage="Filtered or incomplete BSE CSV. Full roster unconfirmed.")
+    except PermissionError:
+        audit["issue"] = "access_denied"
+        raise
+    except Exception:
+        audit["issue"] = ("export_incomplete_or_invalid" if audit.get("export_requested") else
+                          "missing_export_control" if audit.get("as_of") else "missing_dated_table")
+        raise
+    finally:
         try:
-            if page_blocked(page.locator("body").inner_text(timeout=10000)):
-                raise PermissionError("Pledge page access challenge")
-            with timed(result, "consolidated_pledge_csv_path"):
-                pledge_csv(page, target, dest, result)
-        finally:
-            try:
-                (dest / ("page_attempt_%02d.json" % n)).write_text(json.dumps(snapshot_page(page), indent=2))
-            except Exception as e:
-                result.setdefault("diagnostic_errors", []).append(str(e))
-
-    if os.getenv("BSE_DIAGNOSTIC_SINGLE_PASS") == "1":
-        result["retry_policy"] = "NONE; diagnostic run"
-        return attempt(1)
-    return bounded_attempt(attempt, 3, page, history, "pledge_page_and_export")
+            (dest / "page_attempt_01.json").write_text(json.dumps(snapshot_page(page), indent=2))
+        except Exception as exc:
+            result.setdefault("diagnostic_errors", []).append(str(exc))
 
 
 def announcement_ui_response(
@@ -1716,14 +1723,7 @@ def collect_one(context: Any, key: str, target: str, out: Path, from_date: str |
 
     try:
         if key == "pledges":
-            try:
-                pledge_with_reloads(page, target, dest, result)
-            except PermissionError:
-                raise
-            except Exception as csv_err:
-                result["csv_fallback_reason"] = f"{type(csv_err).__name__}: {csv_err}"
-                with timed(result, "pledge_json_fallback"):
-                    pledge_json_fallback(page, dest, responses, result)
+            pledge_with_reloads(page, target, dest, result)
             return result
 
         with timed(result, "initial_page_load", dataset=key):
