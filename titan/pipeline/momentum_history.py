@@ -406,7 +406,8 @@ def _read_support(archive, signal_day, cutoff, root, result, specials):
     return folder, bridges
 
 
-def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> MomentumHistory:
+def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
+                          previous_only: bool = False) -> MomentumHistory:
     if cutoff.tzinfo is None:
         raise ValueError("Momentum evidence requires a timezone-aware cutoff")
     day = date.fromisoformat(staged.session_date)
@@ -452,7 +453,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
     cumulative = {}
     truncated = defaultdict(int)
     next_day = signal_day
-    for offset in range(51):
+    for offset in range(2 if previous_only else 51):
         day = next_day
         nse_isins = set()
         daily = {}

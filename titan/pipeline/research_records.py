@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from titan.common.identity import listing_id
 from titan.pipeline.listings import cash_access, bind
+from titan.pipeline.bse_surveillance import dated_flags
 from titan.pipeline.research_metrics import metric_snapshot, reported_turnover
 from titan.schemas.sop_v3_models import SecurityIdentifier
 
@@ -71,7 +72,7 @@ def security_record(sec, day, evidence):
                 identity_evidence_ids=[evidence] if sec.isin else [], identity_gap=sec.identity_gap)
 
 
-def access_record(data, sec, target, checked):
+def access_record(data, sec, target, checked, bse_flags=None):
     access = cash_access(data, sec)
     label = access.label.value if access.effective_date == target else "Unknown"
     permission = {"No known special constraint": "Permitted", "Unknown": "Unknown",
@@ -86,6 +87,9 @@ def access_record(data, sec, target, checked):
         elif sec.exchange == "BSE":
             checks = ["Check dated BSE scrip, series, REG1, ASM/GSM/ESM and notices",
                       "Confirm band, permitted sessions and any later changes"]
+            # A group change does not erase the dated scrip+ISIN observation.
+            if bse_flags and sec.isin and sec.scrip_code:
+                checks.extend(bse_flags.get((sec.scrip_code, sec.isin), ()))
     return dict(access_id="access." + sec.listing_id, listing_id=sec.listing_id, target_session=target,
                 instrument="Cash equity", label=label, checks_complete=access.checks_complete and label != "Unknown",
                 checked_at=checked, effective_date=access.effective_date if label != "Unknown" else None,
@@ -184,9 +188,10 @@ def records(report, data, route_keys, pins, day, target, prepared, movers, direc
             key = listing_id(row["exchange"], row["isin"] if row["exchange"] == "NSE" else row["symbol"], row["series"])
             if key in metrics:
                 signals.setdefault(key, []).append(tag)
+    bse_flags = dated_flags(getattr(data, 'staging_dir', None), day, report.scan_window.evidence_cutoff)
     return dict(events=events, evidence=evidence, warnings=warnings, candidates=candidates,
         securities=[security_record(s, day, "listing-index") for s in securities.values()],
-        access=[access_record(data, s, target, prepared) for s in securities.values()],
+        access=[access_record(data, s, target, prepared, bse_flags) for s in securities.values()],
         metrics=list(metrics.values()), market_movers=[
             dict(listing_id=k, metric_snapshot_id=metrics[k]["snapshot_id"], observations=v)
             for k, v in signals.items()])

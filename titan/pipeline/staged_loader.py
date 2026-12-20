@@ -7,6 +7,7 @@ and Top-20 missed-mover recall.
 """
 from __future__ import annotations
 import logging
+import math
 import re
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,9 @@ class StagedSessionData:
     nse_announcement_evidence: dict = field(default_factory=dict)
     linked_releases: dict = field(default_factory=dict)
     history_health: dict = field(default_factory=dict)
+    mover_cutoff: dt.datetime | None = None
+    mover_review: list[dict] = field(default_factory=list)
+    listing_dates: dict[tuple[str, str], str] = field(default_factory=dict)
     verified_delivery: dict = field(default_factory=dict)
     index_history: dict = field(default_factory=dict)
     bse_deals: list[NseDealRow] = field(default_factory=list)
@@ -166,27 +170,69 @@ class StagedSessionData:
         entries: list[MarketMoverEntry] = []
         seen_isins: set[str] = set()
 
-        if self.history_health and (self.momentum_by_listing or self.quarantined):
-            # When a price scan exists, use that exact primary listing and adjustment basis.
-            # A next-session security master must never expand the signal-day cohort.
+        self.mover_review.clear()
+        def hold(obs, reason):
+            self.mover_review.append(dict(exchange=obs.exchange, ticker=obs.ticker, series=obs.series,
+                                          isin=obs.isin, signal_session=obs.signal_session, close=obs.close,
+                                          reported_reference=obs.previous_close, open=obs.open, reason=reason))
+
+        observations = self.momentum_by_listing
+        # Post-market jobs can have dated EOD evidence but no discovery scan.
+        # Use the same verified history join, with only one preceding session.
+        if self.mover_cutoff and not self.history_health and not observations:
+            from titan.pipeline.momentum_history import read_momentum_history
+            from titan.pipeline.momentum import _listing_evidence
+            history = read_momentum_history(self, cutoff=self.mover_cutoff, previous_only=True)
+            observations = {}
+            for item in history.listings:
+                obs = _listing_evidence(item)
+                if obs:
+                    observations[obs.exchange, obs.ticker, obs.series, obs.isin, obs.signal_session] = obs
+            if not observations:
+                note = "Prior close evidence unavailable for the dated mover cohort"
+                if note not in self.price_load_errors:
+                    self.price_load_errors.append(note)
+
+        if self.mover_cutoff or (self.history_health and (observations or self.quarantined)):
+            signal = (previous_trading_day(self.session_date)
+                      if self.staging_dir.parent.name == "ingest-morning" else self.session_date)
+            dates = session_window(dt.date.fromisoformat(signal), 2)
+            prior = str(dates[1]) if len(dates) == 2 and str(dates[0]) == signal else None
+            current = {}
             for rows, venue in ((self.nse_equity_rows, "NSE"), (self.bse_equity_rows, "BSE")):
-                by_key = {(m.ticker, m.series, m.signal_session): m
-                          for m in self.momentum_by_listing.values() if m.exchange == venue}
                 for r in rows:
                     ticker = r.symbol if venue == "NSE" else r.scrip_code
-                    obs = by_key.get((ticker, r.series, r.bar.session_date))
-                    if not obs or obs.isin in seen_isins or not r.validation.is_valid:
-                        continue
-                    if venue == "BSE" and obs.isin != r.isin:
-                        continue
-                    if not obs.previous_close or obs.previous_close <= 0 or not obs.adjustment_verified:
-                        continue
+                    k = venue, ticker, r.series, r.bar.session_date
+                    current[k] = r if k not in current else None
+            for key, obs in observations.items():
+                venue, ticker = obs.exchange, obs.ticker
+                r = current.get((venue, ticker, obs.series, obs.signal_session))
+                if (key != (venue, ticker, obs.series, obs.isin, obs.signal_session)
+                        or obs.signal_session != signal or not r or not r.validation.is_valid
+                        or (venue == "BSE" and obs.isin != r.isin) or not r.bar.close
+                        or not math.isclose(obs.close, r.bar.close, rel_tol=1e-10)
+                        or key in self.quarantined or not obs.adjustment_verified):
+                    hold(obs, "Unverified signal bar, listing or adjustment basis")
+                    continue
+                listed = self.listing_dates.get((ticker, obs.isin)) if venue == "NSE" else None
+                if listed and listed >= signal:
+                    hold(obs, "Initial listing or future listing date. Check the opening and offer separately.")
+                    continue
+                if (not prior or obs.prior_sessions < 1 or obs.history_end != prior
+                        or not obs.previous_close or obs.previous_close <= 0
+                        or not math.isfinite(obs.previous_close) or "1" not in obs.returns
+                        or not math.isclose(obs.returns["1"], 100 * (obs.close / obs.previous_close - 1),
+                                            rel_tol=1e-8, abs_tol=1e-8)):
+                    hold(obs, "No verified close for the previous session on this listing and series")
+                    continue
+                if obs.isin not in seen_isins:
                     seen_isins.add(obs.isin)
                     entries.append(MarketMoverEntry(issuer_name=obs.issuer_name, exchange=venue, ticker=ticker,
                         series=r.series, isin=obs.isin, prev_close=obs.previous_close,
                         signal_bar=r.bar, rvol20=obs.rvol20))
             return entries
 
+        # Undated imports have no formal price cutoff. Still exclude known first-day references.
         nse_by_sym = self.nse_row_by_symbol()
         excluded = {key[3] for key in self.quarantined}
         if not self.nse_listings:
@@ -196,6 +242,11 @@ class StagedSessionData:
             if sec is None or sec.isin in excluded:
                 continue
             isin, issuer_name = sec.isin, sec.issuer_name
+            if self.listing_dates.get((sym, isin), "") >= row.bar.session_date:
+                self.mover_review.append(dict(exchange="NSE", ticker=sym, series=row.series, isin=isin,
+                    signal_session=row.bar.session_date, close=row.bar.close, open=row.bar.open,
+                    reported_reference=row.prev_close, reason="Initial listing or future listing date"))
+                continue
             evidence = self.momentum_by_listing.get(("NSE", row.symbol, row.series, isin, row.bar.session_date))
             prev_close = evidence.previous_close if evidence else row.prev_close
             if not row.validation.is_valid or prev_close is None or prev_close <= 0:
@@ -730,6 +781,7 @@ def load_staged_session_data(
         for folder in eod_search_dirs for group in ("nse_market_data", "bse_bhavcopy")
     ):
         price_cutoff = disclosure_cutoff
+    data.mover_cutoff = price_cutoff
     data.bse_equity_rows = _read_session_prices(
         eod_search_dirs, bundle_paths(day, "BSE")[0], day, parse_bse_udiff_bhavcopy, "BSE bhavcopy", data, price_cutoff,
     )
@@ -738,6 +790,15 @@ def load_staged_session_data(
     # 3. EQUITY_L -> UniverseRegistry (NSE)
     eq_l_file = ref_dir / "EQUITY_L.csv"
     if eq_l_file.exists():
+        for row in csv.DictReader(io.StringIO(eq_l_file.read_text(encoding="utf-8-sig")), skipinitialspace=True):
+            raw_date = (row.get("DATE OF LISTING") or "").strip()
+            if raw_date:
+                try:
+                    listed = dt.datetime.strptime(raw_date, "%d-%b-%Y").date()
+                except ValueError:
+                    continue
+                pair = ((row.get("SYMBOL") or "").strip(), (row.get("ISIN NUMBER") or "").strip())
+                data.listing_dates[pair] = str(listed)
         populate_universe_from_equity_l(
             eq_l_file.read_bytes(),
             data.universe,

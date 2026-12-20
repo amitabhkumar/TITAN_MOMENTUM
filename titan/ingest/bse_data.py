@@ -277,6 +277,62 @@ def query_url(url: str, **changes: Any) -> str:
     return urlunparse(p._replace(query=urlencode(q)))
 
 
+_ACTIVE_EQUITY = ("https://api.bseindia.com/BseIndiaAPI/api/ListofScripData_new/w?"
+                  "Group=&Scripcode=&segment=Equity&status=Active&scripName=")
+_ACTION_DEFAULT = ("https://api.bseindia.com/BseIndiaAPI/api/DefaultData/w?"
+                   "scripcode=&Fdate=&Purposecode=&TDate=&ddlcategorys=E&ddlindustrys=&segment=0&strSearch=D")
+
+
+def _same_request(url: str, expected: str) -> bool:
+    """Match the complete exchange query, including blank filters and duplicate keys."""
+    actual, wanted = urlparse(url), urlparse(expected)
+    return (actual.scheme == "https" and actual.netloc == "api.bseindia.com"
+            and actual.path == wanted.path and not actual.params and not actual.fragment
+            and sorted(parse_qsl(actual.query, keep_blank_values=True, strict_parsing=True))
+            == sorted(parse_qsl(wanted.query, keep_blank_values=True, strict_parsing=True)))
+
+
+def _reference_error(result: dict, expected: str) -> bool:
+    path = urlparse(expected).path
+    return bool(result.get("access_errors")) or any(
+        urlparse(f["url"]).path.lower() in (path.lower(), "/error_bse.html")
+        for f in result.get("network_failures", [])
+    )
+
+
+def _captured_reference(responses: list, dest: Path, expected: str, result: dict):
+    """Accept only an intact response from this page. A bad receipt never triggers a new request."""
+    matches = [r for r in responses if urlparse(r["url"]).path == urlparse(expected).path
+               and _same_request(r["url"], expected)]
+    if not matches:
+        return None
+    checked = None
+    for r in matches:
+        filename = r.get("file", "")
+        if (r.get("method") != "GET" or r.get("http_status") != 200 or r.get("capture_error")
+                or not re.fullmatch(r"response_[0-9]{3,}\.json", filename)
+                or r.get("content_type", "").split(";")[0].strip() != "application/json"):
+            raise ValueError("Invalid BSE reference capture or content type")
+        started = datetime.fromisoformat(result["started_at"])
+        stamp = datetime.fromisoformat(r["retrieved_at"])
+        if (started.utcoffset() is None or stamp.utcoffset() is None or not started <= stamp <= datetime.now(IST)
+                or stamp.astimezone(IST).date().isoformat() != result["requested_report_date"]):
+            raise ValueError("BSE reference outside acquisition window")
+        if (dest / filename).is_symlink() or (dest / filename).stat().st_size > MAX_BYTES:
+            raise ValueError("Invalid BSE reference file or size")
+        body = (dest / filename).read_bytes()
+        if any(r.get(k) != v for k, v in fingerprint(body).items()):
+            raise ValueError("BSE reference checksum or length mismatch")
+        if checked and checked[0] != body:
+            raise ValueError("Conflicting BSE responses for the same scope")
+        if not checked:
+            checked = (body, r)
+    raw, rec = checked
+    meta = {k: rec[k] for k in ("url", "retrieved_at", "http_status", "file", "bytes", "sha256")}
+    meta["captured_file"] = rec["file"]
+    return safe_json_bytes(raw), meta, raw
+
+
 def browser_json(page: Any, url: str, dest: Path, name: str) -> tuple[Any, dict[str, Any]]:
     if not official(url):
         raise ValueError("Non-official API")
@@ -288,6 +344,11 @@ def browser_json(page: Any, url: str, dest: Path, name: str) -> tuple[Any, dict[
         raise PermissionError("Official API denied access: " + str(x["status"]))
     if x["status"] != 200 or not official(x["url"]):
         raise ValueError("Unexpected API response " + str(x["status"]))
+    if name in ("explicit_security_master", "corporate_actions_window"):
+        if not _same_request(x["url"], url):
+            raise ValueError("BSE reference redirected outside requested scope")
+        if x["text"].lstrip().startswith("<"):
+            raise ValueError("BSE reference returned HTML instead of JSON")
     b = x["text"].encode()
     meta = write_blob(dest, name + ".json", b)
     return safe_json_bytes(b), dict(url=url, retrieved_at=now(), http_status=x["status"], **meta)
@@ -1136,7 +1197,14 @@ def adapt(
     if key == "pledges":
         pledge_csv(page, target, dest, result)
         return
-    if key == "security_master":
+    if key in ("security_master", "corporate_actions"):
+        endpoint = _ACTIVE_EQUITY if key == "security_master" else _ACTION_DEFAULT
+        if _reference_error(result, endpoint):
+            raise ValueError(f"{key} exchange request failed or reached a BSE error page")
+    if key == "security_master" and not any(
+            _same_request(r["url"], _ACTIVE_EQUITY)
+            for r in [*responses, *result.get("reference_requests", [])]
+            if urlparse(r["url"]).path == urlparse(_ACTIVE_EQUITY).path):
         page.locator("#ddlsegment").select_option("Equity")
         page.locator("#ddlstatus").select_option(label="Active")
         submit(page)
@@ -1192,36 +1260,64 @@ def adapt(
 
     if key in contracts:
         term, keys, scope = contracts[key]
-        try:
+        if key in ("security_master", "corporate_actions"):
+            if _reference_error(result, endpoint):
+                raise ValueError(f"{key} exchange request failed or reached a BSE error page")
+            expected = endpoint
+            if key == "corporate_actions":
+                start = date.fromisoformat(target) - timedelta(days=370)
+                end = date.fromisoformat(target) + timedelta(days=30)
+                expected = query_url(endpoint, Fdate=start.strftime("%Y%m%d"), TDate=end.strftime("%Y%m%d"),
+                                     strSearch="S")
+                result["requested_action_window"] = {"from": str(start), "to": str(end), "field": "Ex Date"}
+            capture = _captured_reference(responses, dest, expected, result)
+            if capture:
+                obj, r, raw = capture
+                if key == "corporate_actions":
+                    # The closed-session loader expects the same canonical file and original receipt time.
+                    r.update(write_blob(dest, "corporate_actions_window.json", raw))
+            elif any(_same_request(f["url"], expected) for f in result.get("reference_requests", [])):
+                raise ValueError(f"{key} request already issued without valid response")
+            elif key == "corporate_actions":
+                # Only the actual default equity query can establish the page's request contract.
+                if not _captured_reference(responses, dest, endpoint, result):
+                    raise ValueError("Required BSE equity action response not observed")
+                obj, r = browser_json(page, expected, dest, "corporate_actions_window")
+            elif any(urlparse(x["url"]).path == urlparse(endpoint).path for x in responses):
+                raise ValueError("BSE security master scope mismatch")
+            else:
+                # Existing explicit request is allowed only if no attempt or denial was observed.
+                obj, r = browser_json(page, endpoint, dest, "explicit_security_master")
+            stamp = datetime.fromisoformat(r["retrieved_at"])
+            if (stamp.utcoffset() is None or stamp.astimezone(IST).date().isoformat() != target
+                    or _reference_error(result, endpoint)):
+                raise ValueError(f"{key} response outside target date or failed reference request")
+            result["requests"] = [r]
+        else:
             r, obj = matched(responses, dest, term)
-        except ValueError:
-            known = {
-                "security_master": "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData_new/w?Group=&Scripcode=&segment=Equity&status=Active&scripName="
-            }
-            if key not in known or result.get("access_errors"):
-                raise
-            obj, m = browser_json(page, known[key], dest, "explicit_" + key)
-            result["requests"] = [m]
-            r = {"url": m["url"]}
         rows = obj.get("Table") if isinstance(obj, dict) else obj
         if key == "shareholding":
             obj, m = browser_json(page, query_url(r["url"], flag="6"), dest, "shareholding_one_year")
             result["requests"] = [m]
             rows = obj.get("Table")
             r = {"url": m["url"]}
-        if key == "corporate_actions":
-            start = date.fromisoformat(target) - timedelta(days=370)
-            end = date.fromisoformat(target) + timedelta(days=30)
-            obj, m = browser_json(
-                page,
-                query_url(r["url"], Fdate=start.strftime("%Y%m%d"), TDate=end.strftime("%Y%m%d"), strSearch="S"),
-                dest,
-                "corporate_actions_window",
-            )
-            result["requests"] = [m]
-            rows = obj.get("Table") if isinstance(obj, dict) else obj
-            r = {"url": m["url"]}
-            result["requested_action_window"] = {"from": start.isoformat(), "to": end.isoformat(), "field": "Ex Date"}
+        if key in ("security_master", "corporate_actions"):
+            require_rows(rows, keys)
+            if key == "security_master":
+                codes = [str(x["SCRIP_CD"]).strip() for x in rows]
+                if (len(set(codes)) != len(codes) or any(not re.fullmatch(r"\d{6}", code) for code in codes)
+                        or any(x["Status"] != "Active" for x in rows)):
+                    raise ValueError("Invalid or duplicate BSE active master record")
+                # Keep unexpected rows and identify them for the downstream eligibility filter.
+                result["master_exceptions"] = [code for code, x in zip(codes, rows)
+                    if x["Segment"] != "Equity" or not str(x["ISIN_NUMBER"] or "").strip()]
+                scope = "Active equity request. Raw rows retained. Check segment and ISIN before use."
+            elif any(not re.fullmatch(r"\d{6}", str(x["scrip_code"]).strip())
+                     or not str(x["Purpose"] or "").strip()
+                     or not re.fullmatch(r"\d{8}", str(x.get("exdate", "")))
+                     or datetime.strptime(str(x["Ex_date"]), "%d %b %Y").strftime("%Y%m%d") != str(x["exdate"])
+                     for x in rows):
+                raise ValueError("BSE action identifier, purpose or ex-date invalid")
         if key == "breadth":
             d = target.replace("-", "")
             obj, m = browser_json(page, query_url(r["url"], fromdate=d, todate=d), dest, "dated_breadth")
@@ -1432,7 +1528,13 @@ def adapt(
                             "Published VaR grouping file, not numerical VaR rates",
                         )
                     )
-                result.update(status="VALIDATED_SNAPSHOT" if result["exports"] else "PARTIAL")
+                if not files:
+                    result.update(status="NO_DOWNLOAD_FOUND",
+                                  coverage="Unavailable. No VaR file was captured. No grouping inferred.")
+                elif not result["exports"]:
+                    result.update(status="PARTIAL", coverage="No validated VaR group rows. Check the edition.")
+                else:
+                    result.update(status="VALIDATED_SNAPSHOT")
     elif key == "calendar":
         tables = page.locator("table").evaluate_all(
             """ts=>ts.map(t=>({caption:t.caption?.innerText||'',rows:[...t.rows].map(r=>[...r.cells].map(c=>c.innerText))}))"""
@@ -1534,6 +1636,14 @@ def collect_one(context: Any, key: str, target: str, out: Path, from_date: str |
         if r.status in [401, 403, 429]:
             blocks.append({"url": r.url, "status": r.status})
         ct = r.headers.get("content-type", "").lower()
+        if key in ("security_master", "corporate_actions") and (
+                urlparse(r.url).path.lower() == "/error_bse.html"
+                or (urlparse(r.url).path in (urlparse(_ACTIVE_EQUITY).path, urlparse(_ACTION_DEFAULT).path)
+                    and r.request.method == "GET" and "json" not in ct)):
+            result.setdefault("network_failures", []).append(
+                dict(url=r.url, failure="BSE error page or non-JSON reference", status=r.status,
+                     content_type=ct, at=now()))
+            return
         if (r.status >= 400 and r.request.resource_type in ("fetch", "xhr")) or (
             "json" in ct or "xml" in ct or "csv" in ct
         ):
@@ -1561,6 +1671,14 @@ def collect_one(context: Any, key: str, target: str, out: Path, from_date: str |
                 rec["capture_error"] = str(e)
             responses.append(rec)
 
+    if key in ("security_master", "corporate_actions"):
+        def track_reference(req: Any) -> None:
+            u = urlparse(req.url)
+            if (req.method == "GET" and u.netloc == "api.bseindia.com"
+                    and u.path in (urlparse(_ACTIVE_EQUITY).path, urlparse(_ACTION_DEFAULT).path)):
+                result.setdefault("reference_requests", []).append({"url": req.url, "at": now()})
+
+        page.on("request", track_reference)
     page.on("response", receive)
     page.on(
         "requestfailed",
