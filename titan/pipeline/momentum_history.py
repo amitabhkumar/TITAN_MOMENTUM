@@ -21,9 +21,10 @@ from titan.features.market_metrics import DailyOhlcvBar, _adjusted_bar, validate
 from titan.features.universe import classify_equity_segment, is_ordinary_equity
 from titan.ingest.bse_bhavcopy import csv_bytes, parse_bse_udiff_bhavcopy
 from titan.ingest.nse_market_data import parse_equity_delivery_csv
-from titan.ingest.reference_data import populate_universe_from_equity_l
+from titan.ingest.reference_data import populate_universe_from_equity_l, parse_ca_purpose
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.sop_v3_models import SecurityIdentifier
+from titan.storage.eod_history import session_window
 from titan.storage.nse_historical_identity import identity_master, udiff_name
 
 
@@ -230,7 +231,7 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
     """Verified NSE receipt covers splits/bonuses/rights in the collector's actual query window."""
     reference = folder / "reference_data"
     path = reference / f"ca_feed_{date.fromisoformat(folder.name):%d%m%Y}.csv"
-    events = defaultdict(list)
+    events, by_symbol = defaultdict(list), defaultdict(list)
     raw = _source(path, cutoff, root, result, "ca_feed")
     rec = _json(reference / "fetch_reference_data_summary.json")["fetches"]["ca_feed"]
     source = urlparse(rec["source_url"])
@@ -255,11 +256,45 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
                 factor = val
         key = row["isin"].strip().upper() or row["symbol"].strip().upper()
         events[key].append((ex, factor))
-    result.gaps.append(
-        "Adjustment evidence is limited to the dated NSE equity corporate-action feed; "
-        "BSE-only issuers and capital actions outside that feed lack full adjustment coverage."
-    )
-    return start, end, events
+        if row["isin"].strip() and row["symbol"].strip():
+            by_symbol[row["symbol"].strip().upper()].append(
+                (key, ex, factor if row["ca_type"] == "bonus" else None, row.get("purpose") or "")
+            )
+    result.gaps.append("NSE adjustment coverage is limited to the dated equity corporate-action feed.")
+    return start, end, events, by_symbol
+
+
+def _reconcile_actions(actions, by_symbol, daily, nse_isins, result):
+    """Never join different bars by ticker. Reconcile only the event against the signal master."""
+    by_name = defaultdict(set)
+    for exchange, symbol, _, isin in daily:
+        if exchange == "NSE":
+            by_name[symbol].add(isin)
+    for symbol, entries in by_symbol.items():
+        for source, ex, factor, purpose in entries:
+            for current in sorted(by_name.get(symbol, ())):
+                if current == source:
+                    continue
+                # Restrict carry to a unique ordinary-share bonus, a matching Indian issuer
+                # and security class, and the same factor independently parsed from the ratio.
+                kind, parsed, manual = parse_ca_purpose(purpose)
+                existing = actions[current] + actions[symbol]
+                safe = (len(by_name[symbol]) == 1 and source not in nse_isins
+                        and re.fullmatch(r"INE[A-Z0-9]{6}[0-9]{3}", source)
+                        and re.fullmatch(r"INE[A-Z0-9]{6}[0-9]{3}", current)
+                        and current[:9] == source[:9] and source[7:9] == "01"
+                        and re.fullmatch(r"(?i)bonus(?: issue)?\s+\d+\s*:\s*\d+", purpose.strip())
+                        and kind == "bonus" and not manual and factor is not None
+                        and parsed == factor and 0 < factor < 1
+                        and not any(day == ex for day, _ in existing))
+                if safe:
+                    actions[current].append((ex, factor))
+                    result.sources.append(f"{symbol} bonus {ex} {source} to {current} factor {factor}")
+                else:
+                    # Stop at the boundary. Leave every post-event observation intact.
+                    actions[current].append((ex, None))
+                    result.gaps.append(f"{symbol} {ex} changed action identifier {source} to {current}. "
+                                       "No cross-event history without confirmation.")
 
 
 def _restore_conflicts(archive: Path, staged: StagedSessionData, cutoff: datetime) -> dict:
@@ -276,6 +311,79 @@ def _restore_conflicts(archive: Path, staged: StagedSessionData, cutoff: datetim
         for day, issues in receipt["window"].get("conflicts", {}).items()
         for exchange, timestamp in issues.items()
     }
+
+
+def _bse_actions(staged, signal, cutoff, result):
+    """Only prove absence of actions. Never guess an adjustment factor from free text."""
+    run = _json(staged.staging_dir / "ingest_summary.json")
+    if run["date_tag"] != staged.session_date:
+        raise ValueError("wrong BSE action snapshot")
+    records = run["steps"]["bse_data"]["manifest"]["datasets"]
+    rec, = [r for r in records if r["dataset"] == "corporate_actions"]
+    req, = rec["requests"]
+    export, = rec["exports"]
+    item, = [f for f in export["files"] if f["file"] == "corporate_actions.csv"]
+    stamp = datetime.fromisoformat(rec["finished_at"])
+    source = urlparse(req["url"])
+    fetched = datetime.fromisoformat(req["retrieved_at"])
+    if fetched.utcoffset() is None or stamp.utcoffset() is None or fetched > stamp:
+        raise ValueError("BSE action acquisition time mismatch")
+    fields = parse_qs(source.query)
+    start, end = [datetime.strptime(fields[k][0], "%Y%m%d").date() for k in ("Fdate", "TDate")]
+    if (stamp.utcoffset() is None or stamp > cutoff or stamp.astimezone(IST).date().isoformat() != staged.session_date
+            or source.scheme != "https" or source.hostname != "api.bseindia.com"
+            or source.path != "/BseIndiaAPI/api/DefaultData/w" or fields.get("ddlcategorys") != ["E"]
+            or fields.get("scripcode") or fields.get("Purposecode") or fields.get("ddlindustrys")
+            or req["http_status"] != 200 or export["source_url"] != req["url"]
+            or rec["status"] != "VALIDATED_DATED_RECORDS" or rec["window_dates_match"] is not True
+            or rec["requested_report_date"] != staged.session_date or not start <= signal <= end
+            or any(len(v) != 1 for v in fields.values())
+            or fields.get("segment") != ["0"] or fields.get("strSearch") != ["S"]
+            or source.netloc != "api.bseindia.com"
+            or not set(fields) <= {"Fdate","TDate","segment","strSearch","ddlcategorys"}):
+        raise ValueError("incomplete BSE action source")
+    raw = (staged.staging_dir / "bse_data/corporate_actions/corporate_actions.csv").read_bytes()
+    rows = list(_csv(raw))
+    if not rows or len(rows) != export["rows"] or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+        raise ValueError("BSE action checksum or row count mismatch")
+    affected = set()
+    sessions = session_window(signal, 51)
+    if len(sessions) != 51:
+        raise ValueError("Incomplete calendar support for BSE window")
+    oldest = sessions[-1]
+    if start > oldest:
+        raise ValueError("BSE action window too short")
+    for row in rows:
+        code = row["scrip_code"].strip()
+        ex = datetime.strptime(row["exdate"], "%Y%m%d").date()
+        if not re.fullmatch(r"\d{6}", code) or not row["Purpose"].strip() or not start <= ex <= end:
+            raise ValueError("unidentified BSE action")
+        if oldest < ex <= signal:
+            affected.add(code)
+    result.sources.append("BSE corporate_actions.csv sha256=" + item["sha256"])
+    return start, affected
+
+
+# Optional image input. This directory is separate from normal-session history.
+_CONTINUITY_ROOT = Path(__file__).resolve().parents[1] / "calendars" / "continuity"
+
+
+def _special_chain(days, key, older_close, expected, fetch):
+    """Only test continuity. Never insert special-session observations into a baseline."""
+    if not days or not expected or not math.isfinite(expected) or expected <= 0:
+        return False
+    price = older_close
+    for special in days:
+        item = fetch(special, key[0]).get(key)
+        if item is None:
+            return False
+        _, bar, previous = item
+        if (not previous or not bar.close or not bar.volume or bar.volume <= 0
+                or not math.isfinite(bar.close) or bar.close <= 0
+                or not math.isclose(previous, price, rel_tol=1e-7, abs_tol=.005)):
+            return False
+        price = bar.close
+    return math.isclose(expected, price, rel_tol=1e-7, abs_tol=.005)
 
 
 def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> MomentumHistory:
@@ -303,14 +411,44 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
         result.gaps.append(f"Invalid EOD restore receipt: {exc}")
         return result
     try:
-        start, end, actions = _verified_copy(
+        start, end, actions, by_symbol = _verified_copy(
             staged.staging_dir, None if morning else archive / "NSE" / str(day), result,
             lambda folder, evidence: _ca(folder, signal_day, cutoff, root, evidence),
             conflict_at=None if morning else conflicts.get((str(day), "NSE")),
         )
     except _READ_ERRORS as exc:
         result.gaps.append(f"NSE corporate-action coverage unavailable at cutoff; raw comparisons unverified ({exc})")
-        start, end, actions = None, None, defaultdict(list)
+        start, end, actions, by_symbol = None, None, defaultdict(list), {}
+    try:
+        bse_start, bse_affected = _bse_actions(staged, signal_day, cutoff, result)
+    except _READ_ERRORS as exc:
+        bse_start, bse_affected = None, set()
+        result.gaps.append(f"BSE corporate-action evidence unavailable at cutoff ({exc})")
+    bridged = defaultdict(int)
+    special_cache = {}
+    special_dates = sorted(date.fromisoformat(d) for d in specials)
+    discontinuities = defaultdict(int)
+
+    def special_rows(special, venue):
+        slot = special, venue
+        if slot not in special_cache:
+            try:
+                staged_special = eod / str(special)
+                bundled = _CONTINUITY_ROOT / str(special)
+                # Prefer staged observations. Image support is for retrospective use from acquisition only.
+                fallback = bundled if bundled.is_dir() and not staged_special.exists() else staged_special
+                rows, _ = _verified_copy(
+                    fallback, archive / venue / str(special), result,
+                    lambda folder, proof: _daily(folder, special, venue, cutoff,
+                                                 _CONTINUITY_ROOT if folder == bundled else root, proof, set()),
+                    conflict_at=conflicts.get((str(special), venue)),
+                )
+            except _READ_ERRORS as exc:
+                result.gaps.append(f"{special} {venue} continuity evidence unavailable: {exc}")
+                rows = {}
+            special_cache[slot] = rows
+        return special_cache[slot]
+
     open_exchanges = {"NSE", "BSE"}
     active = {}
     newer_close = {}
@@ -335,6 +473,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                 result.gaps.append(f"{day} {exchange}: {exc}")
                 open_exchanges.remove(exchange)
         if offset == 0:
+            _reconcile_actions(actions, by_symbol, daily, nse_isins, result)
             by_isin = defaultdict(list)
             for key in daily:
                 by_isin[key[-1]].append(key)
@@ -348,6 +487,12 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                 sec, bar, prev = daily[key]
                 verified = bool(start and start <= day <= end and isin in nse_isins)
                 prev = prev if prev and math.isfinite(prev) and prev > 0 else None
+                if sec.exchange == "BSE":
+                    # A dated BSE report can establish no action. Do not infer a factor from free text.
+                    # An overlapping NSE action still requires resolution.
+                    if bse_start is not None:
+                        verified = bool(start and start <= day <= end and sec.ticker not in bse_affected
+                                        and not actions.get(isin))
                 listing = MomentumListing(sec, bar, [], prev, verified)
                 if any(ex == day for ex, _ in actions[isin] + actions[sec.ticker]):
                     # Validate the comparable previous close on the actual previous bar below.
@@ -357,6 +502,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                 newer_close[key] = prev
                 cumulative[key] = 1.0
         else:
+            between = tuple(d for d in special_dates if day < d < newer_day)
             for key, listing in list(active.items()):
                 if key not in daily:
                     truncated["listing absent, ineligible or invalid on prior session"] += 1
@@ -364,6 +510,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     continue
                 sec, bar, prev = daily[key]
                 factor = 1.0
+                transition = []
                 if listing.adjustment_verified:
                     if day < start:
                         truncated["corporate-action coverage boundary"] += 1
@@ -378,13 +525,19 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     factor = math.prod(transition)
                 expected = newer_close[key]
                 # Exchanges can report the previous close on its own basis or restate it on ex-date.
-                if not expected or not any(math.isclose(expected, c, rel_tol=1e-7, abs_tol=.005)
-                                           for c in (bar.close, bar.close * factor)):
+                direct = expected and any(math.isclose(expected, c, rel_tol=1e-7, abs_tol=.005)
+                                          for c in (bar.close, bar.close * factor))
+                # A first-lag gap could change the quoted reference price. Leave it quarantined.
+                if not direct and not (listing.prior and listing.adjustment_verified and not transition
+                                       and _special_chain(between, key, bar.close, expected, special_rows)):
+                    discontinuities[(day, newer_day, key[0])] += 1
                     truncated["previous-close basis mismatch"] += 1
                     if not listing.prior:
                         listing.prev_close = None
                     del active[key]
                     continue
+                if not direct:
+                    bridged[(day, newer_day, key[0])] += 1
                 cumulative[key] *= factor
                 try:
                     if not math.isfinite(cumulative[key]) or cumulative[key] <= 0:
@@ -407,6 +560,10 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
         if next_day.year not in calendar_years:
             result.gaps.append(f"No verified calendar for {next_day.year}")
             break
+    result.sources.extend(f"Continuity only {older} to {newer} {venue} matched listings: {total}"
+                          for (older, newer, venue), total in sorted(bridged.items()))
+    result.gaps.extend(f"{older} to {newer} {venue} previous-close mismatches: {total}"
+                       for (older, newer, venue), total in sorted(discontinuities.items()))
     for listing in result.listings:
         listing.prior.reverse()
         if listing.prior:
