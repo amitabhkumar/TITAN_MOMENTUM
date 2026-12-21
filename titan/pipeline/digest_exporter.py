@@ -38,7 +38,12 @@ def _access_label_str(access_obj: Any) -> str:
     if access_obj is None:
         return "Unknown"
     lbl = getattr(access_obj, "label", access_obj)
-    label = str(lbl.value if hasattr(lbl, "value") else lbl)
+    return str(lbl.value if hasattr(lbl, "value") else lbl)
+
+
+def _mover_access_label(access_obj: Any) -> str:
+    """Keep source-specific access decisions intact outside descriptive mover rows."""
+    label = _access_label_str(access_obj)
     if label in {"Unavailable", "Constrained"}:
         return label
     if label == "No known special constraint" and getattr(access_obj, "checks_complete", False):
@@ -305,7 +310,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
             "delivery_pct": nse_m.get("delivery_pct"),
             "rvol20": round(float(entry.rvol20), 2) if entry.rvol20 is not None else None,
             "sector": staged.symbol_sector_map.get(sym, "Unmapped"),
-            "access_label": _access_label_str(staged.access_by_symbol_series.get((sym, series))) if entry.exchange == "NSE" else "Unknown",
+            "access_label": _mover_access_label(staged.access_by_symbol_series.get((sym, series))) if entry.exchange == "NSE" else "Unknown",
         }
 
     all_movers = list(by_isin.values())

@@ -209,6 +209,14 @@ class MoverTests(unittest.TestCase):
         self.assertEqual(rows[0]['access_label'],'Unknown')
         self.assertTrue(rows[0]['turnover_is_proxy'])
 
+    def test_source_and_mover_access_are_distinct(self):
+        from titan.pipeline.digest_exporter import _access_label_str, _mover_access_label
+        source = Obj(label="No known special constraint")
+        self.assertEqual(_access_label_str(source), source.label)
+        self.assertEqual(_mover_access_label(source), "Unknown")
+        self.assertEqual(_mover_access_label(Obj(label="Unavailable")), "Unavailable")
+        self.assertEqual(_mover_access_label(Obj(label=source.label, checks_complete=True)), source.label)
+
     def test_missing_or_ambiguous_identity(self):
         e=mover('SME','NSE:SME',series='SM')
         a={('NSE','SME','SM',v,str(DAY)):Obj(isin=v,close=105.) for v in ('INE001A01018','INE002A01018')}
