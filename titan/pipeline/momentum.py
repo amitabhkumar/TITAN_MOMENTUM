@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 from typing import TYPE_CHECKING
 
 from titan.features.market_metrics import compute_signal_day_metrics
 from titan.pipeline.momentum_history import read_momentum_history
+from titan.pipeline.scan_validation import screen
 from titan.schemas.momentum import MomentumEvidence, MomentumObservation, MomentumScan
 from titan.schemas.sop_v3_models import PendingItem, SecurityIdentifier
 
@@ -81,12 +83,8 @@ def scan_momentum(
     listings = []
     observations = []
     pending = []
-    skipped = 0
-    for listing in history.listings:
-        row = _listing_evidence(listing)
-        if row is None:
-            skipped += 1
-            continue
+    checked, validation = screen(history, _listing_evidence)
+    for listing, row in checked:
         listings.append(row)
         counts = verified if row.adjustment_verified else provisional
         for name, field in _METRICS.items():
@@ -106,13 +104,20 @@ def scan_momentum(
             pending.append(_pending(observation, listing.security, observed_at))
 
     gaps = list(history.gaps)
-    if skipped:
-        gaps.append(f"{skipped} signal bars quarantined or from special sessions.")
+    gaps.extend(validation["notices"])
+    if any(verified[k] != n for k, n in validation["matched_counts"].items()):
+        raise ValueError("Refusing to publish inconsistent verified momentum counts")
+    log = logging.getLogger(__name__)
+    emit = log.warning if validation["status"] != "Matched" else log.info
+    emit("TITAN validation %s session=%s expected=%s checked=%s held=%s unmatched=%s counts=%s",
+         validation["status"], history.signal_session, validation["expected_primary"],
+         validation["verified"], len(validation["held"]), validation["unmatched_symbols_by_series"],
+         validation["matched_counts"])
     return MomentumScan(
         signal_session=history.signal_session, cutoff=cutoff, observed_at=observed_at, listing_count=len(listings),
         adjustment_verified_count=sum(row.adjustment_verified for row in listings),
         max_history=max((row.prior_sessions for row in listings), default=0), metric_counts=verified,
-        provisional_metric_counts=provisional, sources=history.sources, gaps=gaps,
+        provisional_metric_counts=provisional, sources=history.sources, gaps=gaps, validation=validation,
         observations=observations, listings=listings,
         verified_rvol20_by_listing={
             f"{row.exchange}/{row.ticker}/{row.series}/{row.isin}": row.rvol20

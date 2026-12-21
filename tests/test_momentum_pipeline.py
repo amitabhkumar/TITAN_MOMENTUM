@@ -154,6 +154,9 @@ def test_news_free_momentum_is_frozen_and_reused_by_next_morning(local_cli):
         scan = report["momentum_scan"]
         assert scan["signal_session"] == str(SIGNAL)
         assert "listings" not in scan
+        assert digest["momentum_scan"]["validation"] == scan["validation"]
+        assert scan["validation"]["version"] == "R46"
+        assert not scan["validation"]["held"]
         assert digest["momentum_scan"]["verified_rvol20_by_listing"] == scan["verified_rvol20_by_listing"]
         observations = {lead["evidence"]["ticker"]: lead for lead in scan["observations"]}
         assert set(observations) == set(SYMBOLS)

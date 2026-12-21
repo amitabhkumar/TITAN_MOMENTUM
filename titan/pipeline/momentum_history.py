@@ -23,6 +23,7 @@ from titan.ingest.bse_bhavcopy import csv_bytes, parse_bse_udiff_bhavcopy
 from titan.ingest.nse_market_data import parse_equity_delivery_csv
 from titan.ingest.reference_data import populate_universe_from_equity_l, parse_ca_purpose
 from titan.pipeline.staged_loader import StagedSessionData
+from titan.pipeline.scan_validation import SourceBook
 from titan.schemas.sop_v3_models import SecurityIdentifier
 from titan.storage.eod_history import session_window
 from titan.storage.nse_historical_identity import identity_master, udiff_name
@@ -41,6 +42,8 @@ class MomentumListing:
 class MomentumHistory:
     signal_session: str
     listings: list[MomentumListing] = field(default_factory=list)
+    reference: SourceBook | None = None
+    unmatched: set[tuple[str, str]] = field(default_factory=set)
     gaps: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
 
@@ -51,6 +54,7 @@ class _Evidence:
     hashes: dict[str, str] = field(default_factory=dict)
     gaps: list[str] = field(default_factory=list)
     received: datetime | None = None
+    unmatched: set[tuple[str, str]] = field(default_factory=set)
 
 
 _READ_ERRORS = (OSError, LookupError, TypeError, ValueError, OverflowError, csv.Error, AttributeError, BadZipFile)
@@ -84,6 +88,8 @@ def _verified_copy(raw_dir: Path, archived_dir: Path | None, result: MomentumHis
             raise ValueError("conflicting verified copies at the same acquisition time")
     result.sources.extend(evidence.sources)
     result.gaps.extend(evidence.gaps)
+    if raw_dir.name == result.signal_session:
+        result.unmatched.update(evidence.unmatched)
     result.gaps.extend(failures)
     return value
 
@@ -185,6 +191,8 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
         if exchange == "NSE":
             matches = symbols.get((row.symbol, row.series), [])
             if len(matches) != 1:
+                if row.series in {'EQ', 'BE', 'BZ', 'SM', 'ST'} and row.validation.is_valid:
+                    result.unmatched.add((row.symbol, row.series))
                 continue
             sec = matches[0]
             bar = row.bar.model_copy(update={"deliverable_qty": row.delivery_qty})
@@ -243,7 +251,8 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
     needed = {"symbol", "isin", "ca_type", "ex_date", "price_factor", "needs_manual_review"}
     if not needed.issubset(reader.fieldnames or []):
         raise ValueError("corporate-action columns missing")
-    for row in reader:
+    source_actions = list(reader)
+    for row in source_actions:
         ex = date.fromisoformat(row["ex_date"])
         if ex > signal_day:
             continue
@@ -261,7 +270,7 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
                 (key, ex, factor if row["ca_type"] == "bonus" else None, row.get("purpose") or "")
             )
     result.gaps.append("NSE adjustment coverage is limited to the dated equity corporate-action feed.")
-    return start, end, events, by_symbol
+    return start, end, events, by_symbol, source_actions
 
 
 def _reconcile_actions(actions, by_symbol, daily, nse_isins, result):
@@ -411,14 +420,14 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
         result.gaps.append(f"Invalid EOD restore receipt: {exc}")
         return result
     try:
-        start, end, actions, by_symbol = _verified_copy(
+        start, end, actions, by_symbol, source_actions = _verified_copy(
             staged.staging_dir, None if morning else archive / "NSE" / str(day), result,
             lambda folder, evidence: _ca(folder, signal_day, cutoff, root, evidence),
             conflict_at=None if morning else conflicts.get((str(day), "NSE")),
         )
     except _READ_ERRORS as exc:
         result.gaps.append(f"NSE corporate-action coverage unavailable at cutoff; raw comparisons unverified ({exc})")
-        start, end, actions, by_symbol = None, None, defaultdict(list), {}
+        start, end, actions, by_symbol, source_actions = None, None, defaultdict(list), {}, []
     try:
         bse_start, bse_affected = _bse_actions(staged, signal_day, cutoff, result)
     except _READ_ERRORS as exc:
@@ -449,6 +458,8 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
             special_cache[slot] = rows
         return special_cache[slot]
 
+    result.reference = SourceBook(session_window(signal_day, 51), start, end, source_actions,
+                                  bse_start, bse_affected, special_dates, special_cache)
     open_exchanges = {"NSE", "BSE"}
     active = {}
     newer_close = {}
@@ -472,6 +483,12 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
             except _READ_ERRORS as exc:
                 result.gaps.append(f"{day} {exchange}: {exc}")
                 open_exchanges.remove(exchange)
+        if result.reference is not None:
+            try:
+                result.reference.capture(day, daily, nse_isins)
+            except (ArithmeticError, ValueError, TypeError, LookupError, AttributeError) as error:
+                result.gaps.append(f"Reference capture unavailable on {day} ({type(error).__name__})")
+                result.reference = None
         if offset == 0:
             _reconcile_actions(actions, by_symbol, daily, nse_isins, result)
             by_isin = defaultdict(list)

@@ -67,6 +67,8 @@ class StagedSessionData:
     # Exact exchange listing and signal session, including series changes and cross-listings.
     momentum_by_listing: dict[tuple[str, str, str, str, str], MomentumEvidence] = field(default_factory=dict)
 
+    # None preserves callers outside normal discovery. Never resurrect held rows from raw prices.
+    momentum_holds: set[tuple[str, str, str]] | None = None
     price_load_errors: list[str] = field(default_factory=list)
     closed_bse_corporate_actions: dict[str, Any] | None = None
     bse_announcement_evidence: dict[str, Any] = field(default_factory=dict)
@@ -155,7 +157,7 @@ class StagedSessionData:
                 sym_to_isin[nse_rec.security.ticker] = (isin, nse_rec.security.issuer_name)
 
         for sym, row in nse_by_sym.items():
-            if sym in self.etf_symbols:
+            if sym in self.etf_symbols or ("NSE", sym, row.series) in (self.momentum_holds or ()):
                 continue
             isin, issuer_name = sym_to_isin.get(sym, (f"NSE:{sym}", sym))
             if isin.startswith("INF"):
@@ -179,6 +181,8 @@ class StagedSessionData:
             )
 
         for row in self.bse_equity_rows:
+            if ("BSE", row.scrip_code, row.series) in (self.momentum_holds or ()):
+                continue
             if not row.isin or row.isin.startswith("INF") or row.isin in seen_isins:
                 continue
             evidence = self.momentum_by_listing.get(("BSE", row.scrip_code, row.series, row.isin, row.bar.session_date))
