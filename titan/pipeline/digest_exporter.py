@@ -13,6 +13,7 @@ from titan.common.calendar_gate import next_trading_day, previous_trading_day
 from titan.outcomes.failures import FailureLedger, summarize_failures_by_category
 from titan.outcomes.recall import MissedMoverRecallReport
 from titan.outcomes.reconcile import OutcomeLedger, OutcomeRecord, summarize_cohort_performance
+from titan.features.universe import is_ordinary_equity
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.render.pdf_delivery import is_delivery_link
 from titan.schemas.sop_v3_models import FreezeRecord, PdfDeliveryState, RunMode, SOP_VERSION_LOCK, TitanRunReport
@@ -37,7 +38,12 @@ def _access_label_str(access_obj: Any) -> str:
     if access_obj is None:
         return "Unknown"
     lbl = getattr(access_obj, "label", access_obj)
-    return str(lbl.value if hasattr(lbl, "value") else lbl)
+    label = str(lbl.value if hasattr(lbl, "value") else lbl)
+    if label in {"Unavailable", "Constrained"}:
+        return label
+    if label == "No known special constraint" and getattr(access_obj, "checks_complete", False):
+        return label
+    return "Unknown"
 
 
 def _lookup_access(staged: StagedSessionData, symbol: str) -> Any:
@@ -192,16 +198,15 @@ def _load_bse_surveillance_counts(staging_dir: Path) -> dict[str, Any]:
     return out
 
 
-def _extract_nse_delivery_metrics(staged: StagedSessionData) -> dict[str, dict[str, Any]]:
-    by_sym: dict[str, dict[str, Any]] = {}
+def _extract_nse_delivery_metrics(staged: StagedSessionData) -> dict[tuple[str, str, str], dict[str, Any]]:
+    by_sym: dict[tuple[str, str, str], dict[str, Any]] = {}
+    ambiguous = set()
     for row in staged.nse_equity_rows:
         if not row.validation.is_valid:
             continue
         sym = row.symbol.strip().upper()
         series = row.series.strip().upper()
         if not sym:
-            continue
-        if sym in by_sym and series != "EQ":
             continue
         close = row.bar.close
         volume = row.bar.volume
@@ -218,13 +223,19 @@ def _extract_nse_delivery_metrics(staged: StagedSessionData) -> dict[str, dict[s
             if close is not None and prev_close is not None and float(prev_close) > 0
             else None
         )
-        by_sym[sym] = {
+        key = (sym, series, row.bar.session_date)
+        if key in by_sym or key in ambiguous:
+            ambiguous.add(key)
+            by_sym.pop(key, None)
+            continue
+        by_sym[key] = {
             "symbol": sym,
             "series": series,
             "close": round(float(close), 2) if close is not None else None,
             "prev_close": round(float(prev_close), 2) if prev_close is not None else None,
             "return_pct": ret_pct,
             "volume": int(volume) if volume is not None else None,
+            "turnover_is_proxy": row.turnover_lacs is None,
             "turnover_cr": round(float(turnover_cr), 2) if turnover_cr is not None else None,
             "delivery_pct": round(float(row.delivery_pct), 2) if row.delivery_pct is not None else None,
         }
@@ -236,21 +247,47 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
     mover_entries = staged.build_market_mover_entries() if hasattr(staged, "build_market_mover_entries") else []
 
     by_isin: dict[str, dict[str, Any]] = {}
+    excluded = []
     for entry in mover_entries:
         close = entry.signal_bar.close
         prev = entry.prev_close
         if close is None or not prev or prev <= 0:
             continue
         isin = entry.isin.strip().upper()
+        series = entry.series.strip().upper()
+        if entry.ticker.strip().upper().endswith(("-RE", "-RT")):
+            excluded.append(dict(symbol=entry.ticker, exchange=entry.exchange, series=series,
+                                 isin=isin, reason="Separate entitlement, not an ordinary share."))
+            continue
+        if isin.startswith("NSE:") and entry.exchange == "NSE":
+            symbol = entry.ticker.strip().upper()
+            # A unique validated listing observation must match symbol, date and series.
+            same = {code for (venue, sym, sr, code, day), obs in
+                    (getattr(staged, "momentum_by_listing", None) or {}).items()
+                    if (venue, sym, sr, day) == ("NSE", symbol, series, entry.signal_bar.session_date)
+                    and getattr(obs, "isin", None) == code and getattr(obs, "close", None) == close}
+            if len(same) == 1:
+                isin = next(iter(same))
+            else:
+                excluded.append(dict(symbol=symbol, exchange="NSE", series=series, isin=isin,
+                                     reason="Dated identity unresolved. Preserve for review."))
+                continue
+        if (not is_ordinary_equity(exchange=entry.exchange, series=series, isin=isin)
+                or isin[7:9] == "20"):
+            excluded.append(dict(symbol=entry.ticker, exchange=entry.exchange, series=series,
+                                 isin=isin, reason="Outside ordinary-equity scope. Preserve separately."))
+            continue
         # Keep NSE preferred over BSE when cross-listed, never mix prices
         if isin in by_isin and by_isin[isin]["exchange"] == "NSE" and entry.exchange != "NSE":
             continue
         sym = entry.ticker.strip().upper()
-        nse_m = nse_metrics.get(sym, {}) if entry.exchange == "NSE" else {}
+        nse_m = nse_metrics.get((sym, series, entry.signal_bar.session_date), {}) if entry.exchange == "NSE" else {}
         vol = entry.signal_bar.volume
         turnover_cr = nse_m.get("turnover_cr")
+        proxy = turnover_cr is None or nse_m.get("turnover_is_proxy", False)
         if turnover_cr is None and vol is not None:
             turnover_cr = round((float(close) * float(vol)) / 1e7, 2)
+        change = (float(close) / float(prev) - 1.0) * 100.0
         by_isin[isin] = {
             "symbol": sym,
             "issuer_name": entry.issuer_name,
@@ -260,32 +297,34 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
             "isin": isin,
             "prev_close": round(float(prev), 2),
             "close": round(float(close), 2),
-            "return_pct": round(((float(close) - float(prev)) / float(prev)) * 100.0, 2),
+            "return_pct": round(change, 2),
+            "return_pct_unrounded": change,
             "volume": int(vol) if vol is not None else None,
             "turnover_cr": turnover_cr,
+            "turnover_is_proxy": proxy and turnover_cr is not None,
             "delivery_pct": nse_m.get("delivery_pct"),
             "rvol20": round(float(entry.rvol20), 2) if entry.rvol20 is not None else None,
             "sector": staged.symbol_sector_map.get(sym, "Unmapped"),
-            "access_label": _access_label_str(_lookup_access(staged, sym)),
+            "access_label": _access_label_str(staged.access_by_symbol_series.get((sym, series))) if entry.exchange == "NSE" else "Unknown",
         }
 
     all_movers = list(by_isin.values())
-    top_gainers = sorted([m for m in all_movers if m["return_pct"] > 0], key=lambda x: x["return_pct"], reverse=True)[:30]
-    top_losers = sorted([m for m in all_movers if m["return_pct"] < 0], key=lambda x: x["return_pct"])[:30]
+    top_gainers = sorted([m for m in all_movers if m["return_pct_unrounded"] > 0], key=lambda x: x["return_pct_unrounded"], reverse=True)[:30]
+    top_losers = sorted([m for m in all_movers if m["return_pct_unrounded"] < 0], key=lambda x: x["return_pct_unrounded"])[:30]
     high_delivery = sorted(
         [
             m
             for m in all_movers
-            if m["delivery_pct"] is not None and m["delivery_pct"] >= 50.0 and abs(m["return_pct"]) >= 2.0
+            if m["delivery_pct"] is not None and m["delivery_pct"] >= 50.0 and abs(m["return_pct_unrounded"]) >= 2.0
         ],
-        key=lambda x: abs(x["return_pct"]),
+        key=lambda x: abs(x["return_pct_unrounded"]),
         reverse=True,
     )[:30]
     high_turnover = sorted(
         [
             m
             for m in all_movers
-            if m["turnover_cr"] is not None and abs(m["return_pct"]) >= 2.0
+            if m["turnover_cr"] is not None and abs(m["return_pct_unrounded"]) >= 2.0
         ],
         key=lambda x: float(x["turnover_cr"] or 0.0),
         reverse=True,
@@ -296,6 +335,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
     }
     summary = {
         "eligible_unique_equities": len(all_movers),
+        "outside_ordinary_equity": excluded,
         "nse_equity_rows": len(staged.nse_equity_rows),
         "bse_equity_rows": len(staged.bse_equity_rows),
         "top_gainers": top_gainers,
