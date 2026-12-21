@@ -287,6 +287,11 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
             continue
         sym = entry.ticker.strip().upper()
         nse_m = nse_metrics.get((sym, series, entry.signal_bar.session_date), {}) if entry.exchange == "NSE" else {}
+        if entry.exchange == "NSE" and getattr(staged, "momentum_holds", None) is not None:
+            # Never substitute the raw vendor percentage for a checked or unavailable value.
+            checked = staged.momentum_by_listing.get((entry.exchange, sym, series, isin, entry.signal_bar.session_date))
+            pct = checked.delivery_pct if checked is not None else None
+            nse_m = {**nse_m, "delivery_pct": round(pct, 2) if pct is not None else None}
         vol = entry.signal_bar.volume
         turnover_cr = nse_m.get("turnover_cr")
         proxy = turnover_cr is None or nse_m.get("turnover_is_proxy", False)

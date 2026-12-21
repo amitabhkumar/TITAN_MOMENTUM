@@ -27,8 +27,17 @@ def _listing(close, volume=100, *, prior_count=50, verified=True):
 
 
 def _scan(monkeypatch, listing):
+    # Supply independent source quotes to the estimator fixture before testing its triggers.
+    from titan.pipeline.scan_validation import SourceBook, identity
+    bars = [listing.signal, *reversed(listing.prior)]
+    days = [date.fromisoformat(b.session_date) for b in bars]
+    book = SourceBook(days, days[-1], days[0], [], None, set(), [], {})
+    for i, bar in enumerate(bars):
+        prev = bars[i+1].close if i+1 < len(bars) else None
+        book.capture(days[i], {identity(listing.security): (listing.security, bar, prev)},
+                     {listing.security.isin} if listing.adjustment_verified else set())
     history = SimpleNamespace(listings=[listing], signal_session=listing.signal.session_date,
-                              sources=["example-eod-source.csv"], gaps=[])
+                              sources=["example-eod-source.csv"], gaps=[], reference=book, unmatched=set())
     monkeypatch.setattr(momentum, "read_momentum_history", lambda staged, *, cutoff: history)
     return momentum.scan_momentum(None, cutoff=CUTOFF, observed_at=CUTOFF + timedelta(hours=1))
 

@@ -55,8 +55,19 @@ class PdfPublicationReceipt(BaseModel):
     pdf_link: str
 
 
+class ScanCounts(BaseModel):
+    """Small same-mode coverage baseline in the existing, revision-bound index."""
+    mode: Literal["MORNING_SCAN", "EVENING_DISCOVERY"]
+    signal_session: date
+    listings: int = Field(ge=0)
+    ma50: int = Field(ge=0)
+    rvol20: int = Field(ge=0)
+    delivery_pct: int = Field(ge=0)
+
+
 class FrozenHistory(BaseModel):
     target_date: str
+    scan_counts: dict[str, ScanCounts] = Field(default_factory=dict)
     parent_filename: str | None = None
     parent_freeze: FreezeRecord | None = None
     recovery_basename: str | None = None
@@ -73,6 +84,7 @@ class FrozenHistory(BaseModel):
 
 class _Header(BaseModel):
     source_id: str
+    counts: ScanCounts | None = None
     revision: str
     basename: str
     final: bool = False
@@ -323,6 +335,15 @@ def save_final_frozen_summary(client: GoogleDriveClient, frozen_dir: Path, repor
     cards = report.headline_decisions + report.flagged_decisions
     header = _Header(source_id=str(item["id"]), revision=_revision(item), basename=record.artifact_basename,
                      record=record, final=True, decision_count=len(cards), unverified_link_claim=unsupported)
+    # Take counts from the same bytes whose digest was checked, never from a later in-memory report.
+    if report.momentum_scan is not None:
+        stored = json.loads(raw)
+        scan = stored.get("momentum_scan") or {}
+        if (scan.get("validation") or {}).get("version") == "R46" and scan.get("signal_session"):
+            metrics = scan["metric_counts"]
+            header.counts = ScanCounts(mode=stored["mode"], signal_session=scan["signal_session"],
+                                       listings=scan["listing_count"], ma50=metrics["ma50"],
+                                       rvol20=metrics["rvol20"], delivery_pct=metrics["delivery_pct"])
     _save(client, client.ensure_folder(_INDEX), header, cards)
     return True
 
@@ -486,6 +507,10 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
         header = headers[stem]
         record = header.record if stem not in ambiguous else None
         if record:
+            if (header.final and header.counts is not None and record.durably_frozen
+                    and record.json_state == JsonFreezeState.VERIFIED and record.json_file_id == header.source_id
+                    and record.json_sha256 and stem[11:21] < target and f"_{header.counts.mode}_" in stem):
+                result.scan_counts[stem] = header.counts
             result.freeze_records.append(record)
             if header.publication:
                 result.publications[stem] = header.publication

@@ -170,6 +170,10 @@ def momentum_route_coverage(routes: list[RouteCoverage], scan: MomentumScan) -> 
             output.append(route)
             continue
         keys, remaining = metrics[route.route_id]
+        if scan.validation:
+            remaining += (f" Validation {scan.validation['status']}. "
+                          f"Held identities {len(scan.validation['held'])}. "
+                          f"Coverage comparison {scan.validation.get('comparison', 'Unavailable')}.")
         measured = any(scan.metric_counts.get(k, 0) or scan.provisional_metric_counts.get(k, 0) for k in keys)
         counts = ", ".join(
             f"{k}={scan.metric_counts.get(k, 0)}/{scan.provisional_metric_counts.get(k, 0)}"

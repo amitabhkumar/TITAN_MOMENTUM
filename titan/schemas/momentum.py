@@ -59,3 +59,4 @@ class MomentumScan(BaseModel):
     # The scan uses the full rows in memory. Freeze dated signals and a compact RVOL lookup.
     listings: list[MomentumEvidence] = Field(default_factory=list, exclude=True)
     verified_rvol20_by_listing: dict[str, float] = Field(default_factory=dict)
+    validation: dict = Field(default_factory=dict)

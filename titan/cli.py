@@ -31,6 +31,7 @@ from titan.outcomes.recall import MarketMoverEntry, evaluate_missed_mover_recall
 from titan.outcomes.reconcile import OutcomeLedger, summarize_cohort_performance
 from titan.pipeline.morning import PreOpenObservation, resolve_parent_evening_run
 from titan.pipeline.digest_exporter import export_sop_v3_processed_artifacts
+from titan.pipeline.scan_validation import monitor
 from titan.pipeline.discovery import run_discovery_triage
 from titan.pipeline.filing_reviews import load_bse_filing_reviews
 from titan.pipeline.staged_loader import load_staged_session_data
@@ -421,6 +422,7 @@ def _run_formal_pipeline_job(
             include_momentum=gate.is_trading_day,
         )
         if triage.momentum_scan is not None:
+            monitor(triage.momentum_scan, history, mode.value, observed_cutoff)
             routes_matrix = momentum_route_coverage(routes_matrix, triage.momentum_scan)
         filings = staged_data.bse_announcement_evidence
         filing_status = filings.get("status", "UNAVAILABLE")

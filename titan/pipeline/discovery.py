@@ -425,8 +425,17 @@ def run_discovery_triage(
     momentum_scan = None
     technical_items: list[PendingItem] = []
     staged.momentum_by_listing.clear()
+    staged.momentum_holds = None
     if include_momentum and cutoff is not None:
         momentum_scan, technical_items = scan_momentum(staged, cutoff=cutoff, observed_at=observed_at)
+        staged.momentum_holds = set()
+        for key in momentum_scan.validation["held"]:
+            venue, tail = key.split("/", 1)
+            symbol, series, _ = tail.rsplit("/", 2)
+            staged.momentum_holds.add((venue, symbol, series))
+        for key in momentum_scan.validation["unmatched_symbols"]:
+            symbol, series = key.rsplit("/", 1)
+            staged.momentum_holds.add(("NSE", symbol, series))
         staged.momentum_by_listing = {
             (row.exchange, row.ticker, row.series, row.isin, row.signal_session): row
             for row in momentum_scan.listings
