@@ -1,0 +1,22 @@
+name: Isolated TITAN archive and mover tests
+on:
+  push:
+    branches:
+      - 'validation/r44-once-1976ef9'
+permissions:
+  contents: read
+jobs:
+  tests:
+    if: github.event.created == true && github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '1976ef98fd96a79b09c1966cac5261aa0172103b'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --retries 0 --disable-pip-version-check -q -r requirements.txt
+      - run: python -m pytest -q -p no:cacheprovider --tb=short
