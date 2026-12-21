@@ -109,3 +109,34 @@ class ActionCoverage(unittest.TestCase):
         for fault in ('scope','hash','rows','late','filter'):
             with self.subTest(fault=fault),self.assertRaises(ValueError):
                 self.read_actions(fault)
+
+
+class ChangedIdentity(unittest.TestCase):
+    def reconcile(self, source='INE001A01018', factor=.4, purpose='Bonus 3:2', listed=False, duplicate=False):
+        from collections import defaultdict
+        report = history_module.MomentumHistory(str(DAY))
+        current = 'INE001A01026'
+        events = defaultdict(list)
+        if duplicate:
+            events[current].append((DAY, factor))
+        master = {current}
+        if listed:
+            master.add(source)
+        history_module._reconcile_actions(
+            events, {'EXAMPLE':[(source,DAY,factor,purpose)]},
+            {('NSE','EXAMPLE','EQ',current):None}, master, report)
+        return events[current]
+
+    def test_old_ordinary_bonus(self):
+        self.assertEqual(self.reconcile(),[(DAY,.4)])
+
+    def test_changed_security_cannot_borrow_unproven_factor(self):
+        for kw in [dict(source='INE002A01018'),dict(source='INE001A02018'),
+                   dict(factor=.5),dict(purpose='Rights 3:2'),dict(listed=True),
+                   dict(purpose='Bonus 3:2 and other issue'),dict(duplicate=True),
+                   dict(purpose='Special Dividend', factor=None)]:
+            with self.subTest(kw=kw):
+                self.assertIn((DAY,None),self.reconcile(**kw))
+
+    def test_same_isin_never_duplicated(self):
+        self.assertEqual(self.reconcile(source='INE001A01026'),[])

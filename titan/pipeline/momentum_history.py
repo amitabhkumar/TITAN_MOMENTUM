@@ -21,7 +21,7 @@ from titan.features.market_metrics import DailyOhlcvBar, _adjusted_bar, validate
 from titan.features.universe import classify_equity_segment, is_ordinary_equity
 from titan.ingest.bse_bhavcopy import csv_bytes, parse_bse_udiff_bhavcopy
 from titan.ingest.nse_market_data import parse_equity_delivery_csv
-from titan.ingest.reference_data import populate_universe_from_equity_l
+from titan.ingest.reference_data import populate_universe_from_equity_l, parse_ca_purpose
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.sop_v3_models import SecurityIdentifier
 from titan.storage.eod_history import session_window
@@ -231,7 +231,7 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
     """Verified NSE receipt covers splits/bonuses/rights in the collector's actual query window."""
     reference = folder / "reference_data"
     path = reference / f"ca_feed_{date.fromisoformat(folder.name):%d%m%Y}.csv"
-    events = defaultdict(list)
+    events, by_symbol = defaultdict(list), defaultdict(list)
     raw = _source(path, cutoff, root, result, "ca_feed")
     rec = _json(reference / "fetch_reference_data_summary.json")["fetches"]["ca_feed"]
     source = urlparse(rec["source_url"])
@@ -256,8 +256,45 @@ def _ca(folder: Path, signal_day: date, cutoff: datetime, root: Path, result: _E
                 factor = val
         key = row["isin"].strip().upper() or row["symbol"].strip().upper()
         events[key].append((ex, factor))
+        if row["isin"].strip() and row["symbol"].strip():
+            by_symbol[row["symbol"].strip().upper()].append(
+                (key, ex, factor if row["ca_type"] == "bonus" else None, row.get("purpose") or "")
+            )
     result.gaps.append("NSE adjustment coverage is limited to the dated equity corporate-action feed.")
-    return start, end, events
+    return start, end, events, by_symbol
+
+
+def _reconcile_actions(actions, by_symbol, daily, nse_isins, result):
+    """Never join different bars by ticker. Reconcile only the event against the signal master."""
+    by_name = defaultdict(set)
+    for exchange, symbol, _, isin in daily:
+        if exchange == "NSE":
+            by_name[symbol].add(isin)
+    for symbol, entries in by_symbol.items():
+        for source, ex, factor, purpose in entries:
+            for current in sorted(by_name.get(symbol, ())):
+                if current == source:
+                    continue
+                # Restrict carry to a unique ordinary-share bonus, a matching Indian issuer
+                # and security class, and the same factor independently parsed from the ratio.
+                kind, parsed, manual = parse_ca_purpose(purpose)
+                existing = actions[current] + actions[symbol]
+                safe = (len(by_name[symbol]) == 1 and source not in nse_isins
+                        and re.fullmatch(r"INE[A-Z0-9]{6}[0-9]{3}", source)
+                        and re.fullmatch(r"INE[A-Z0-9]{6}[0-9]{3}", current)
+                        and current[:9] == source[:9] and source[7:9] == "01"
+                        and re.fullmatch(r"(?i)bonus(?: issue)?\s+\d+\s*:\s*\d+", purpose.strip())
+                        and kind == "bonus" and not manual and factor is not None
+                        and parsed == factor and 0 < factor < 1
+                        and not any(day == ex for day, _ in existing))
+                if safe:
+                    actions[current].append((ex, factor))
+                    result.sources.append(f"{symbol} bonus {ex} {source} to {current} factor {factor}")
+                else:
+                    # Stop at the boundary. Leave every post-event observation intact.
+                    actions[current].append((ex, None))
+                    result.gaps.append(f"{symbol} {ex} changed action identifier {source} to {current}. "
+                                       "No cross-event history without confirmation.")
 
 
 def _restore_conflicts(archive: Path, staged: StagedSessionData, cutoff: datetime) -> dict:
@@ -374,14 +411,14 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
         result.gaps.append(f"Invalid EOD restore receipt: {exc}")
         return result
     try:
-        start, end, actions = _verified_copy(
+        start, end, actions, by_symbol = _verified_copy(
             staged.staging_dir, None if morning else archive / "NSE" / str(day), result,
             lambda folder, evidence: _ca(folder, signal_day, cutoff, root, evidence),
             conflict_at=None if morning else conflicts.get((str(day), "NSE")),
         )
     except _READ_ERRORS as exc:
         result.gaps.append(f"NSE corporate-action coverage unavailable at cutoff; raw comparisons unverified ({exc})")
-        start, end, actions = None, None, defaultdict(list)
+        start, end, actions, by_symbol = None, None, defaultdict(list), {}
     try:
         bse_start, bse_affected = _bse_actions(staged, signal_day, cutoff, result)
     except _READ_ERRORS as exc:
@@ -436,6 +473,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                 result.gaps.append(f"{day} {exchange}: {exc}")
                 open_exchanges.remove(exchange)
         if offset == 0:
+            _reconcile_actions(actions, by_symbol, daily, nse_isins, result)
             by_isin = defaultdict(list)
             for key in daily:
                 by_isin[key[-1]].append(key)
