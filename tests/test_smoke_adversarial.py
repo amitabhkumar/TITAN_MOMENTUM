@@ -17,8 +17,8 @@ from tests.pdf_storage import DriveLinkPdfStorage
 from titan.schemas.sop_v3_models import AccessLabel, DecisionBucket, ReportCompleteness, RouteStatus, TitanRunReport
 
 
-def test_smoke_sop12_overflow_displacement_and_sop11_restriction_routing(tmp_path: Path) -> None:
-    """14 active bullish catalysts + 2 restricted stocks -> 5 Headline, 5 Flagged, 4 Rejected, 2 Developing/Restriction."""
+def test_unassessed_trades_preserve_restrictions_and_do_not_fill_capacity(tmp_path: Path) -> None:
+    """All sixteen trades retain their evidence and any restriction without forced placement."""
     staging = tmp_path / "staging"
     run_dir = staging / "ingest-eod" / "2026-12-04"
     (run_dir / "reference_data").mkdir(parents=True)
@@ -82,17 +82,12 @@ def test_smoke_sop12_overflow_displacement_and_sop11_restriction_routing(tmp_pat
     staged = load_staged_session_data(staging_root=staging, ingest_job="ingest-eod", session_date="2026-12-04")
     res = run_discovery_triage(staged, session_date="2026-12-04", run_id="RUN_OVERFLOW")
 
-    assert len(res.headline_decisions) == 5
-    assert len(res.flagged_decisions) == 5
-    assert len(res.rejected_thesis_items) == 4
-    assert len(res.developing_restriction_items) == 2
-    assert res.accounting.unique_items == 16
-    assert res.accounting.assessed_items == 16
-    assert all(d.bucket == DecisionBucket.REJECTED_THESIS and d.rejection_reason for d in res.rejected_thesis_items)
-    assert all(
-        d.access_status.label in (AccessLabel.CONSTRAINED, AccessLabel.UNAVAILABLE)
-        for d in res.developing_restriction_items
-    )
+    assert not res.headline_decisions and not res.flagged_decisions
+    assert not res.developing_restriction_items and not res.rejected_thesis_items
+    assert res.accounting.unique_items == res.accounting.pending_items == 16
+    assert res.accounting.assessed_items == 0
+    assert sum("Trading access Constrained" in p.event_summary for p in res.pending_items) == 2
+    assert all(p.direction == "Pending" and p.is_consequential for p in res.pending_items)
 
 
 def test_smoke_quarantined_ohlcv_and_malformed_announcements_fail_closed(tmp_path: Path) -> None:

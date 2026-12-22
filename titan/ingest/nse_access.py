@@ -365,7 +365,8 @@ def reconciled_record_to_access_status(
     )
 
     if (
-        "MASTER_DELETED" in master_blockers
+        rec.get("trading_access") in ("Blocked", "Unavailable")
+        or "MASTER_DELETED" in master_blockers
         or "MASTER_NORMAL_MARKET_SUSPENDED" in master_blockers
         or "MASTER_NORMAL_MARKET_NOT_ELIGIBLE" in master_blockers
         or "SUSPENDED" in reg1_blockers
@@ -391,12 +392,23 @@ def reconciled_record_to_access_status(
             notes=f"Surveillance/TFT constraints active ({'; '.join(stages) or series}).",
         )
 
-    if not master or rec.get("band_snapshot_status") == "UNKNOWN":
+    if (
+        not master or master_blockers or reg1_blockers or master.get("unknown")
+        or not series or constraints.get("unknown_inputs")
+        or band_status(band_raw) == "UNKNOWN"
+        or rec.get("band_snapshot_status") != band_status(band_raw)
+        or rec.get("trading_access") != AccessLabel.NO_KNOWN_CONSTRAINT.value
+        or rec.get("pending_checks") != []
+        or not rec.get("target_date")
+        or rec.get("reg1_effective_date") != rec["target_date"]
+        or rec.get("band_effective_date") != rec["target_date"]
+        or rec.get("band_effective_status") != "ROW_MATCH_VERIFIED"
+    ):
         return AccessStatus(
             label=AccessLabel.UNKNOWN,
             fno_ban_only=in_fno_ban,
             price_band=band_raw,
-            notes="Security master or complete band row missing/unknown.",
+            notes="Dated trading access is unverified or has outstanding checks.",
         )
 
     return AccessStatus(

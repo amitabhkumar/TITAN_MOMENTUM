@@ -14,6 +14,7 @@ from titan.features.universe import compute_release_lineage_id
 from titan.pipeline.bse_triage import classify_bse_notice
 from titan.pipeline.filing_reviews import BseFilingReview, eligible_review
 from titan.pipeline.momentum import scan_momentum
+from titan.pipeline.deal_evidence import pending_deals
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.momentum import MomentumScan
 from titan.schemas.sop_v3_models import (
@@ -21,59 +22,15 @@ from titan.schemas.sop_v3_models import (
     AccessStatus,
     AssessedDecision,
     CohortType,
-    ConfidenceLevel,
     DecisionBucket,
     Direction,
     ExtensionReview,
-    MaterialityLevel,
     PendingItem,
     RoutineItem,
     SecurityIdentifier,
     SetupType,
-    SurpriseStatus,
     UniqueItemAccounting,
 )
-
-ROUTINE_KEYWORDS: tuple[tuple[str, str], ...] = (
-    ("trading window", "Routine insider trading window closure/reopening intimation."),
-    ("newspaper", "Routine newspaper publication of financial/statutory notice."),
-    ("loss of share certificate", "Routine duplicate/lost share certificate intimation."),
-    ("investor meet", "Routine analyst/institutional investor meeting schedule."),
-    ("schedule of analyst", "Routine analyst/institutional investor meeting schedule."),
-    ("postal ballot", "Routine postal ballot procedural notice."),
-    ("registrar", "Routine registrar/share transfer agent administrative update."),
-    ("compliance certificate", "Routine SEBI LODR periodic compliance certificate."),
-)
-
-BEARISH_KEYWORDS: tuple[str, ...] = (
-    "resignation",
-    "penalty",
-    "show cause",
-    "default",
-    "downgrade",
-    "fire",
-    "plant shutdown",
-    "loss widens",
-    "sebi order",
-    "fraud",
-)
-
-BULLISH_KEYWORDS: tuple[str, ...] = (
-    "order",
-    "contract",
-    "award",
-    "acquisition",
-    "usfda",
-    "approval",
-    "expansion",
-    "capex",
-    "buyback",
-    "bonus",
-    "joint venture",
-    "tie-up",
-    "profit",
-)
-
 
 @dataclass
 class DiscoveryTriageResult:
@@ -85,32 +42,6 @@ class DiscoveryTriageResult:
     developing_restriction_items: list[AssessedDecision] = field(default_factory=list)
     rejected_thesis_items: list[AssessedDecision] = field(default_factory=list)
     momentum_scan: MomentumScan | None = None
-
-
-def _match_routine_reason(headline: str) -> str | None:
-    low = headline.lower()
-    for kw, reason in ROUTINE_KEYWORDS:
-        if kw in low:
-            return reason
-    return None
-
-
-def _infer_direction(headline: str, *, deal_side: str | None, prior_ret_pct: float | None) -> Direction:
-    if deal_side == "BUY":
-        return Direction.BULLISH
-    if deal_side == "SELL":
-        return Direction.BEARISH
-    low = headline.lower()
-    if any(kw in low for kw in BEARISH_KEYWORDS):
-        return Direction.BEARISH
-    if any(kw in low for kw in BULLISH_KEYWORDS):
-        return Direction.BULLISH
-    if prior_ret_pct is not None:
-        if prior_ret_pct >= 2.0:
-            return Direction.BULLISH
-        if prior_ret_pct <= -2.0:
-            return Direction.BEARISH
-    return Direction.UNCERTAIN
 
 
 def _resolve_security_and_return(
@@ -224,27 +155,10 @@ def run_discovery_triage(
             "notice": ann, "review": review, "triage": triage, "preference": preference,
             "lineage_id": lineage_id, "scrip_code": scrip, "symbol": None,
             "headline": headline or "Exchange filing with no subject supplied",
-            "public_time": public_time, "setup_type": SetupType.EVENT, "deal_side": None,
+            "public_time": public_time, "setup_type": SetupType.EVENT,
         }
 
     raw_events: list[dict[str, Any]] = list(bse_events.values())
-    for idx, deal in enumerate(staged.nse_deals, start=1):
-        headline = (
-            f"NSE {deal.deal_type.replace('_', ' ').title()}: "
-            f"{deal.client_name} {deal.side} {deal.quantity:,} shares @ {deal.trade_price:.2f}"
-        )
-        raw_events.append(
-            {
-                "source": "NSE_BULK_BLOCK_DEALS",
-                "raw_id": f"DEAL_{idx}_{deal.symbol}",
-                "scrip_code": None,
-                "symbol": deal.symbol,
-                "headline": headline,
-                "public_time": f"Trade date {deal.deal_date}; exchange publication time unverified",
-                "setup_type": SetupType.EVENT,
-                "deal_side": deal.side,
-            }
-        )
 
     routine_items: list[RoutineItem] = []
     pending_items: list[PendingItem] = []
@@ -269,10 +183,7 @@ def run_discovery_triage(
         decision_id = f"DEC-{run_id}-{seq:04d}"
         notice = ev.get("notice")
         attachment = ev.get("attachment", "")
-        if notice is not None:
-            routine_reason, question, why, priority = ev["triage"]
-        else:
-            routine_reason = _match_routine_reason(ev["headline"])
+        routine_reason, question, why, priority = ev["triage"]
 
         if sec and routine_reason and review is None:
             routine_items.append(RoutineItem(
@@ -282,7 +193,7 @@ def run_discovery_triage(
             ))
             continue
 
-        if sec is None or (notice is not None and review is None):
+        if sec is None or review is None:
             if notice is None or routine_reason:
                 question = "Which eligible exchange listing and ISIN match this source identifier?"
                 why = "The issuer identity or ordinary-equity eligibility remains unverified."
@@ -330,9 +241,7 @@ def run_discovery_triage(
                 notes="No REG1/price-band snapshot matched for security; fail-closed Unverified.",
             )
 
-        direction = review.direction if review else _infer_direction(
-            ev["headline"], deal_side=ev["deal_side"], prior_ret_pct=prior_ret,
-        )
+        direction = review.direction
         ret_val = prior_ret if prior_ret is not None else 0.0
         ext_review = ExtensionReview(
             prior_rise_pct=prior_ret,
@@ -353,22 +262,7 @@ def run_discovery_triage(
             else (DecisionBucket.FLAGGED if direction == Direction.UNCERTAIN else DecisionBucket.HEADLINE)
         )
 
-        if review:
-            assessment = review.assessment_fields()
-        else:
-            # Retain the existing structured NSE deal assessment.
-            assessment = {
-                "verified_facts": f"[{ev['source']}] {ev['headline']}",
-                "economic_flow_mechanism": "Institutional block/bulk liquidity transfer.",
-                "strongest_opposing_case": "Event may already be priced in or face intraday supply at open.",
-                "unresolved_evidence": "Awaiting pre-open order-book depth and follow-through volume.",
-                "materiality_level": MaterialityLevel.MEDIUM,
-                "materiality_denominator": "Staged EOD turnover / exchange disclosure",
-                "surprise_status": SurpriseStatus.PLAUSIBLE,
-                "confidence": ConfidenceLevel.MEDIUM if direction != Direction.UNCERTAIN else ConfidenceLevel.LOW,
-                "confidence_reason": "Hydrated from verified primary exchange feed with EOD price context.",
-                "ranking_tradeoff_and_displacement": "Ranked by catalyst direction clarity and 1D price/flow magnitude.",
-            }
+        assessment = review.assessment_fields()
         card = AssessedDecision(
             decision_id=decision_id,
             event_id=event_id,
@@ -392,6 +286,9 @@ def run_discovery_triage(
         else:
             score = abs(ret_val) + (5.0 if direction != Direction.UNCERTAIN else 0.0)
             candidate_pool.append((score, card))
+
+    # An exchange trade row has no completed issuer assessment. Preserve it as evidence.
+    pending_items.extend(pending_deals(staged, run_id))
 
     # Enforce SOP-12 placement caps: max 5 Headline (Bullish/Bearish only), max 5 Flagged, rest RejectedThesis
     candidate_pool.sort(key=lambda item: item[0], reverse=True)
