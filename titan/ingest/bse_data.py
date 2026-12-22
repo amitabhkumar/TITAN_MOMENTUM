@@ -588,7 +588,16 @@ def announcement_ui_response(
         count = int(value)
         expected = result.setdefault("expected_rows", count)
         if count != expected:
-            raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
+            # Allow only a bounded increase on the original forward traversal.
+            # The return traversal must independently reproduce the entire final list.
+            width = result.get("first_page_rows")
+            if (not width or width != 50 or backward or n == 1 or count < expected
+                    or count - result.get("initial_rows", expected) >= width
+                    or (count - 1) // width != (expected - 1) // width):
+                raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
+            result.setdefault("initial_rows", expected)
+            result["expected_rows"] = count
+            result.setdefault("row_count_changes", []).append(dict(page=n, before=expected, after=count))
         if not isinstance(obj["Table"], list) or (count == 0) != (obj["Table"] == []):
             raise ValueError("Announcement rows inconsistent with official ROWCNT")
         if count > len(obj["Table"]):
@@ -598,6 +607,48 @@ def announcement_ui_response(
         return obj
     finally:
         write_blob(dest, label + "_after_dom.json", json.dumps(snapshot_page(page), ensure_ascii=False).encode())
+
+
+def verify_announcement_growth(forward, returning, target):
+    """Prove that the only change was insertion of newer records at the front.
+
+    Each entry is (reported total, page rows). The turning page belongs to
+    both traversals. Neither extra navigation nor speculative records are used.
+    """
+    if len(forward) < 2 or len(forward) != len(returning):
+        raise ValueError("Incomplete announcement traversal")
+    total = forward[-1][0]
+    if not 0 < total - forward[0][0] < 50 or len(forward) != (total + 49) // 50:
+        raise ValueError("Unbounded announcement growth")
+    final = []
+    for j, (count, items) in enumerate(returning):
+        if count != total or len(items) != min(50, total - 50 * j):
+            raise ValueError("Incomplete return page or unstable announcement count")
+        final.extend(items)
+    ids, stamps = set(), []
+    for item in final:
+        key = str(item.get("NEWSID") or "").strip().lower()
+        if (not key or key in ids or not re.fullmatch(r"[0-9]{6}", str(item.get("SCRIP_CD") or ""))
+                or str(item.get("NEWS_DT"))[:10] != target):
+            raise ValueError("Invalid or duplicate announcement identity")
+        ids.add(key)
+        stamp = datetime.fromisoformat(str(item.get("DissemDT") or ""))
+        if stamp.tzinfo is not None or stamp.date().isoformat() != target or "T" not in item["DissemDT"]:
+            raise ValueError("Invalid announcement publication date")
+        if stamps and stamp > stamps[-1]:
+            raise ValueError("Announcement order changed")
+        stamps.append(stamp)
+    previous = forward[0][0]
+    for j, (count, items) in enumerate(forward):
+        offset = total - count
+        start = 50 * j + offset
+        if (not previous <= count <= total or len(items) != min(50, count - 50 * j)
+                or items != final[start:start + len(items)]):
+            raise ValueError("Forward announcements do not match the final list")
+        if offset and stamps[offset - 1] <= stamps[offset]:
+            raise ValueError("Ambiguous announcement insertion time")
+        previous = count
+    return final
 
 
 def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -653,12 +704,28 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
         write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(list(unique.values()), ensure_ascii=False).encode())
 
     add(rows)
+    result["first_page_rows"] = len(rows)
+    forward = [(expected, rows)]
     for n in range(2, pages + 1):
         obj = fetch(n, "ann_page_%03d" % n)
-        add(require_rows(obj.get("Table"), ["NEWSID", "SCRIP_CD", "NEWS_DT"]))
+        batch = require_rows(obj.get("Table"), ["NEWSID", "SCRIP_CD", "NEWS_DT"])
+        forward.append((result["expected_rows"], batch))
+        add(batch)
     check = obj
+    returning = [forward[-1]]
     for n in range(pages - 1, 0, -1):
         check = fetch(n, "ann_recheck_%03d" % n)
+        if result.get("row_count_changes"):
+            batch = require_rows(check.get("Table"), ["NEWSID", "SCRIP_CD", "NEWS_DT"])
+            returning.append((result["expected_rows"], batch))
+    if result.get("row_count_changes"):
+        final = verify_announcement_growth(forward, returning[::-1], target)
+        result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
+                      pagination_stable=True, unique_ids=True, record_dates_match=True,
+                      reconciliation="Verified newer prefix and stable return traversal",
+                      boundary_overlaps=duplicate_count, duplicate_records=0)
+        write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(final, ensure_ascii=False).encode())
+        return final
     if pages == 1:
         check = fetch(1, "ann_page_001_recheck")
     stable = [x["NEWSID"] for x in check["Table"]] == [x["NEWSID"] for x in rows]
@@ -717,7 +784,9 @@ def announcement_pages(
         expected_rows=sum(d["expected_rows"] for d in days),
         captured_unique_rows=len(seen), duplicate_records=sum(d["duplicate_records"] for d in days),
         pagination_stable=True, record_dates_match=True, unique_ids=True,
-        coverage="All unique rows reconciled to stable official ROWCNT; publication times retained; material attachments remain research work",
+        coverage=("Newer prefix verified against stable return ROWCNT; material attachments remain research work"
+                  if any(d.get("row_count_changes") for d in days)
+                  else "All unique rows reconciled to stable official ROWCNT; publication times retained; material attachments remain research work"),
     )
 
 
