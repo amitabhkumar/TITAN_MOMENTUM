@@ -308,6 +308,11 @@ def _run_ingest_job(
         encoding="utf-8",
     )
 
+    if gate.is_trading_day and job in ("ingest-morning", "ingest-eod"):
+        from titan.pipeline.morning_coverage import record_window
+
+        record_window(staging_dir, job, gate.session_date)
+
     completed_gate = mark_completed(gate)
     logger.info(
         "Completed '%s' for %s | status=%s | staging=%s | start=%s | end=%s",
