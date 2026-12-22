@@ -588,13 +588,16 @@ def announcement_ui_response(
         count = int(value)
         expected = result.setdefault("expected_rows", count)
         if count != expected:
-            # Allow only a bounded increase on the original forward traversal.
-            # The return traversal must independently reproduce the entire final list.
+            # A single late increase on the way back still permits the
+            # scheduled page-one check. No extra page requests or retries.
             width = result.get("first_page_rows")
-            if (not width or width != 50 or backward or n == 1 or count < expected
+            if (not width or width != 50 or n == 1 or count < expected
+                    or (backward and result.get("row_count_changes"))
                     or count - result.get("initial_rows", expected) >= width
                     or (count - 1) // width != (expected - 1) // width):
                 raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
+            if backward:
+                result["return_increase_at"] = n
             result.setdefault("initial_rows", expected)
             result["expected_rows"] = count
             result.setdefault("row_count_changes", []).append(dict(page=n, before=expected, after=count))
@@ -648,6 +651,54 @@ def verify_announcement_growth(forward, returning, target):
         if offset and stamps[offset - 1] <= stamps[offset]:
             raise ValueError("Ambiguous announcement insertion time")
         previous = count
+    return final
+
+
+def reconcile_late_prefix(forward, returning, target):
+    """Verify the intact forward list plus one bounded, evidenced prefix.
+
+    The return list is ordered from page one to the turning page. Its new
+    page one is mandatory. No missing row is inferred. Every observed
+    earlier and later slice must match byte-for-field, including the edges.
+    """
+    if len(forward) < 3 or len(returning) != len(forward):
+        raise ValueError("Incomplete return traversal")
+    old, new = forward[0][0], returning[0][0]
+    delta = new - old
+    if (not 0 < delta < 50 or returning[1][0] != new or
+            (old + 49) // 50 != len(forward) or (new + 49) // 50 != len(forward)
+            or returning[-1] != forward[-1]):
+        raise ValueError("Unproven return increase")
+    original = []
+    for j, (total, batch) in enumerate(forward):
+        if total != old or len(batch) != min(50, old - j * 50):
+            raise ValueError("Invalid original page")
+        original.extend(batch)
+    final = returning[0][1][:delta] + original
+    if len(final) != new:
+        raise ValueError("Missing new records")
+    seen = set()
+    stamps = []
+    for row in final:
+        key = str(row.get("NEWSID") or "").strip().lower()
+        stamp = str(row.get("DissemDT") or "")
+        if (not key or key in seen or not re.fullmatch(r"[0-9]{6}", str(row.get("SCRIP_CD") or ""))
+                or str(row.get("NEWS_DT") or "")[:10] != target or not stamp.startswith(target + "T")):
+            raise ValueError("Invalid late announcement identity or date")
+        t = datetime.fromisoformat(stamp)
+        if t.tzinfo is not None or (stamps and t > stamps[-1]):
+            raise ValueError("Invalid late announcement publication order")
+        seen.add(key)
+        stamps.append(t)
+    if stamps[delta - 1] <= stamps[delta]:
+        raise ValueError("Ambiguous late announcement insertion")
+    previous = new
+    for j, (total, batch) in enumerate(returning):
+        source = final if total == new else original
+        if (total not in (old, new) or total > previous
+                or source[j * 50:(j + 1) * 50] != batch):
+            raise ValueError("Return announcement slice disagrees")
+        previous = total
     return final
 
 
@@ -715,9 +766,15 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
     returning = [forward[-1]]
     for n in range(pages - 1, 0, -1):
         check = fetch(n, "ann_recheck_%03d" % n)
-        if result.get("row_count_changes"):
-            batch = require_rows(check.get("Table"), ["NEWSID", "SCRIP_CD", "NEWS_DT"])
-            returning.append((result["expected_rows"], batch))
+        returning.append((result["expected_rows"], check["Table"]))
+    if result.get("return_increase_at"):
+        final = reconcile_late_prefix(forward, returning[::-1], target)
+        result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
+                      pagination_stable=False, unique_ids=True, record_dates_match=True,
+                      reconciliation="Stable original plus verified late prefix across observed slices",
+                      prefix_count=len(final) - expected, duplicate_records=0)
+        write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(final, ensure_ascii=False).encode())
+        return final
     if result.get("row_count_changes"):
         final = verify_announcement_growth(forward, returning[::-1], target)
         result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
@@ -783,8 +840,10 @@ def announcement_pages(
         status="VALIDATED_DATED_RECORDS",
         expected_rows=sum(d["expected_rows"] for d in days),
         captured_unique_rows=len(seen), duplicate_records=sum(d["duplicate_records"] for d in days),
-        pagination_stable=True, record_dates_match=True, unique_ids=True,
-        coverage=("Newer prefix verified against stable return ROWCNT; material attachments remain research work"
+        pagination_stable=all(d["pagination_stable"] for d in days), record_dates_match=True, unique_ids=True,
+        coverage=("Late prefix reconciled. Count changed on return. Attachment review is separate."
+                  if any(d.get("return_increase_at") for d in days)
+                  else "Newer prefix verified against stable return ROWCNT; material attachments remain research work"
                   if any(d.get("row_count_changes") for d in days)
                   else "All unique rows reconciled to stable official ROWCNT; publication times retained; material attachments remain research work"),
     )
