@@ -49,6 +49,12 @@ def snapshot(directory: Path, job: str, day: str) -> dict:
              and not manifest.get("date_plan", {}).get("announcement_window_truncated"),
              "Truncated source window")
     daily, = [d for d in record["daily_reconciliation"] if d["date"] == day]
+    if not daily.get("status"):
+        reason = str(record.get("error") or "")
+        shift = re.search(r"Announcement ROWCNT changed from [0-9]+ to [0-9]+ on page [0-9]+", reason)
+        raise ValueError(shift.group() if shift else "Incomplete dated announcement receipt")
+    if daily.get("return_increase_at") and not daily.get("pagination_stable"):
+        raise ValueError("Late prefix recorded separately. The original cutoff cannot be certified.")
     _require(daily["status"] == "VALIDATED_DATED_RECORDS" and daily["pagination_stable"] is True
              and daily["unique_ids"] is True and daily["record_dates_match"] is True
              and daily["duplicate_records"] == 0 and daily["expected_rows"] == daily["captured_unique_rows"],

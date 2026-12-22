@@ -128,3 +128,30 @@ def test_scope(tmp_path):
     assert check(root, AM)["status"] == "EARLY_CAPTURE"
     with pytest.raises(ValueError):
         snapshot(root / AM / DAY, PM, DAY)
+
+
+@pytest.mark.parametrize("error,expected", [
+    ("ValueError: Announcement ROWCNT changed from 125 to 126 on page 2",
+     "Announcement ROWCNT changed from 125 to 126 on page 2"),
+    ("miscellaneous exception", "Incomplete dated announcement receipt"),
+])
+def test_failed_page_has_clear_reason_without_exposing_raw_error(tmp_path, error, expected):
+    root = tmp_path / "staging"
+    stage(root, PM, [notice("a")])
+    source = root / PM / DAY / "ingest_summary.json"
+    summary = json.loads(source.read_text())
+    entry = summary["steps"]["bse_data"]["manifest"]["datasets"][0]
+    entry["error"] = error
+    entry["daily_reconciliation"][0].pop("status")
+    source.write_text(json.dumps(summary))
+    result = check(root, PM)
+    assert result["status"] == "UNAVAILABLE"
+    assert result["reason"] == expected
+
+
+def test_late_prefix_never_backdates_the_cutoff(tmp_path):
+    root = tmp_path / "staging"
+    stage(root, PM, [notice("a")], bad={"return_increase_at": 2, "pagination_stable": False})
+    result = check(root, PM)
+    assert result["status"] == "UNAVAILABLE"
+    assert "original cutoff cannot be certified" in result["reason"]
