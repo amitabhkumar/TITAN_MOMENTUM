@@ -4,7 +4,7 @@ from typing import Literal
 from titan.schemas.sop_v3_models import AccessLabel, AccessStatus
 
 TFT_SERIES_BY_EXCHANGE: dict[str, set[str]] = {
-    "NSE": {"BE", "BZ", "ST"},
+    "NSE": {"BE", "BZ", "ST", "SZ"},
     "BSE": {"T", "XT", "Z", "ZP", "MT"},
 }
 

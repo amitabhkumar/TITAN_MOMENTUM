@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlparse
 
+from titan.features.restrictions import TFT_SERIES_BY_EXCHANGE
 from titan.features.universe import UniverseRegistry
 from titan.schemas.sop_v3_models import AccessLabel, AccessStatus
 
@@ -360,8 +361,11 @@ def reconciled_record_to_access_status(
         rule_val = r.get("rule", "") if isinstance(r, dict) else str(r)
         if rule_val and rule_val != "GSM_IDENTIFIED_STAGE_0":
             stages.append(rule_val)
-    tft = series in {"BE", "BZ", "ST", "SM"} or any(
-        r.get("trade_for_trade") for r in (constraints.get("rules") or [])
+    # NSE's series legend distinguishes rolling SM from trade-for-trade ST/SZ.
+    # A specific surveillance rule can still impose gross settlement.
+    tft = series in TFT_SERIES_BY_EXCHANGE["NSE"] or any(
+        isinstance(r, dict) and r.get("trade_for_trade") is True
+        for r in (constraints.get("rules") or [])
     )
 
     if (

@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
+from titan.features.restrictions import TFT_SERIES_BY_EXCHANGE
 from titan.ingest.coverage import NineRouteCoverageBuilder
 from titan.ingest.nse_access import decode_master, official_url, reconcile
 from titan.ledger.watermarks import WatermarkLedger
@@ -470,8 +471,11 @@ def map_reg1_to_access_status(
         if raw_val and raw_val != "100" and meaning and meaning != "Unknown":
             stages.append(meaning)
 
-    tft = series in {"BE", "BZ", "ST", "SM", "T", "XT", "Z", "ZP", "MT"} or any(
-        r.get("trade_for_trade") for r in (constraints.get("rules") or [])
+    # NSE's series legend distinguishes rolling SM from trade-for-trade ST/SZ.
+    # A specific surveillance rule can still impose gross settlement.
+    tft = series in TFT_SERIES_BY_EXCHANGE["NSE"] or any(
+        isinstance(r, dict) and r.get("trade_for_trade") is True
+        for r in (constraints.get("rules") or [])
     )
 
     if "SUSPENDED" in blockers or "INACTIVE" in blockers:
@@ -491,6 +495,13 @@ def map_reg1_to_access_status(
             tft_gross_delivery=tft,
             price_band=price_band,
             notes=f"REG1 surveillance/TFT constraints active ({'; '.join(stages) or series}){extra}.",
+        )
+
+    if series == "SM":
+        return AccessStatus(
+            label=AccessLabel.UNKNOWN,
+            price_band=price_band,
+            notes="SM alone establishes neither trade-for-trade nor dated access.",
         )
 
     if unknown_inputs or interpreted_record.get("snapshot_status") == "Unknown":
@@ -539,6 +550,66 @@ def validate(payload: bytes, name: str) -> dict[str, Any]:
         sha256=hashlib.sha256(payload).hexdigest(),
         columns=header,
     )
+
+
+def dated_sme_snapshot(
+    output_dir: Path,
+    datasets: list[dict[str, Any]],
+    target: date,
+    joined: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Audit the complete SME file separately from effective change notices and permissions."""
+    from collections import Counter
+
+    name = f"sme_bands_complete_{target:%d%m%Y}.csv"
+    result: dict[str, Any] = {
+        "file": name, "snapshot_date": target.isoformat(), "matched": 0,
+        "scope": "Dated SME file only. No trading permission or change notice inferred.",
+    }
+    receipts = [r for r in datasets if r.get("filename") == name]
+    if len(receipts) != 1:
+        return dict(result, status="MISSING_OR_AMBIGUOUS_RECEIPT")
+    receipt = receipts[0]
+    try:
+        source = receipt.get("source_url") or ""
+        if (receipt.get("status") != "VALIDATED_DOWNLOAD"
+                or receipt.get("file_date") != target.isoformat()
+                or not official_url(source) or not urlparse(source).path.endswith("/" + name)):
+            return dict(result, status="UNVERIFIED_RECEIPT")
+        payload = (output_dir / name).read_bytes()
+        meta = validate(payload, name)
+        if any(receipt.get(k) != v for k, v in meta.items()):
+            return dict(result, status="RECEIPT_MISMATCH")
+        if meta["columns"] != ["Symbol", "Series", "Name", "Band", "Remarks"]:
+            return dict(result, status="UNRECOGNIZED_LAYOUT")
+        rows = list(csv.DictReader(io.StringIO(payload.decode("utf-8-sig"))))
+    except (ValueError, OSError, csv.Error, TypeError, AttributeError):
+        return dict(result, status="UNREADABLE_SNAPSHOT")
+    from titan.ingest.nse_access import band_status
+
+    source_counts = Counter((r["Symbol"], r["Series"]) for r in rows)
+    reg_counts = Counter((r["symbol"], r["series"]) for r in joined)
+    target_rows = {(r["symbol"], r["series"]): r for r in joined}
+    counts: Counter[str] = Counter()
+    findings = []
+    for row in rows:
+        key = row["Symbol"], row["Series"]
+        rec = target_rows.get(key)
+        if not all(key) or source_counts[key] != 1 or reg_counts[key] > 1:
+            status = "AMBIGUOUS"
+        elif not rec:
+            status = "NO_REG1_KEY"
+        elif rec.get("target_date") != target.isoformat() or rec.get("reg1_effective_date") != target.isoformat():
+            status = "DATE_MISMATCH"
+        elif (band_status(row["Band"]) != "FIXED_PERCENT_BAND"
+              or row["Band"] != rec.get("band_percent_raw")):
+            status = "INVALID_OR_CONFLICTING_BAND"
+        else:
+            status = "DATED_FILE_MATCH"
+        counts[status] += 1
+        findings.append(dict(symbol=key[0], series=key[1], band=row["Band"], status=status))
+    return dict(result, status="CHECKED", source_url=source, sha256=meta["sha256"],
+                counts=dict(counts), matched=counts["DATED_FILE_MATCH"], rows=findings)
 
 
 def filedate(name: str) -> date:
@@ -776,6 +847,9 @@ def fetch_nse_all_reports(
                                     target_date=target_effective.isoformat(),
                                     master=master_item,
                                     records=joined,
+                                    sme_band_snapshot=dated_sme_snapshot(
+                                        output_dir, manifest["datasets"], target_effective, joined
+                                    ),
                                 ),
                                 indent=2,
                             )
