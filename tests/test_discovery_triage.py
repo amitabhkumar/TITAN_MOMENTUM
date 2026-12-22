@@ -68,13 +68,13 @@ def test_discovery_triage_dedup_routine_and_pipeline_evening_freeze(tmp_path: Pa
     assert res.accounting.raw_items == 5  # 4 BSE announcements + 1 NSE bulk deal
     assert res.accounting.unique_items == 4  # 1 duplicate collapsed
     assert res.accounting.routine_items == 1
-    assert res.accounting.pending_items == 2
-    assert res.accounting.assessed_items == 1
-    assert len(res.headline_decisions) == 1
-    assert res.headline_decisions[0].direction == Direction.BULLISH
-    assert "Alpha Fund" in res.headline_decisions[0].verified_facts
-    assert {p.source_record_id for p in res.pending_items} == {"N1", "N3"}
-    assert res.headline_decisions[0].extension_review.requires_extension_review is True  # +5.0%
+    assert res.accounting.pending_items == 3
+    assert res.accounting.assessed_items == 0
+    assert not res.headline_decisions and not res.flagged_decisions
+    deal, = [p for p in res.pending_items if p.source == "NSE_BULK_BLOCK_DEALS"]
+    assert "Alpha Fund" in deal.event_summary and "Extension review required" in deal.event_summary
+    assert deal.direction == "Pending" and deal.is_consequential
+    assert {p.source_record_id for p in res.pending_items if p != deal} == {"N1", "N3"}
 
     # End-to-end pipeline-evening freezes populated report & delivers linked PDF
     rc = _run_formal_pipeline_job(
@@ -95,6 +95,6 @@ def test_discovery_triage_dedup_routine_and_pipeline_evening_freeze(tmp_path: Pa
         if not p.name.endswith(".freeze_receipt.json")
     ]
     rep = TitanRunReport.model_validate_json(frozen_files[0].read_text(encoding="utf-8"))
-    assert len(rep.headline_decisions) == 1
+    assert not rep.headline_decisions and not rep.flagged_decisions
     assert len(rep.routine_items) == 1
-    assert len(rep.pending_items) == 2
+    assert len(rep.pending_items) == 3

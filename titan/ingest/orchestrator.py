@@ -199,8 +199,8 @@ def _build_default_plan(
             explicit_date = None  # The scan date and the prior price date have different meanings.
             if now_ist.time() <= time(8, 30):
                 recovery = [
-                    ("nse_market_data", "NSE_BHAVCOPY_EOD", 1, lambda d: morning_close(d, "NSE", now_ist)),
-                    ("bse_bhavcopy", "BSE_BHAVCOPY_EOD", 1, lambda d: morning_close(d, "BSE", now_ist)),
+                    ("nse_market_data", "NSE_BHAVCOPY_EOD", 1, lambda d: morning_close(d, "NSE", now_ist, coverage_builder)),
+                    ("bse_bhavcopy", "BSE_BHAVCOPY_EOD", 1, lambda d: morning_close(d, "BSE", now_ist, coverage_builder)),
                 ]
         return [*recovery,
             (

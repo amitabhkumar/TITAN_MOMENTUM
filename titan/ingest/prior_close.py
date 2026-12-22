@@ -11,6 +11,8 @@ from zipfile import BadZipFile
 from titan.common.calendar_gate import IST, previous_trading_day
 from titan.ingest import bse_bhavcopy, nse_market_data
 from titan.storage.eod_history import bundle_paths
+from titan.ingest.coverage import NineRouteCoverageBuilder
+from titan.schemas.sop_v3_models import RouteStatus
 
 
 def checked_price_file(folder: Path, name: str, kind: str, day: date, cutoff: datetime) -> tuple[bytes, str]:
@@ -35,7 +37,29 @@ def checked_price_file(folder: Path, name: str, kind: str, day: date, cutoff: da
     return body, acquired.isoformat()
 
 
-def morning_close(out: Path, exchange: str, clock: datetime) -> dict:
+def record_close_sources(builder: NineRouteCoverageBuilder, day: date, rows: dict) -> None:
+    """Report successful morning inputs without claiming complete route coverage."""
+    feeds = {
+        "equity_delivery": ("NSE", (1, 2, 3, 4)),
+        "bse": ("BSE", (1, 2, 4)),
+        "indices": ("NSE", (8,)),
+    }
+    for kind, (exchange, routes) in feeds.items():
+        row = rows.get(kind) or {}
+        if row.get("status") not in {"REUSED", "DOWNLOADED"} or not row.get("acquired_at"):
+            continue
+        if len(str(row.get("sha256") or "")) != 64 or not row.get("file"):
+            continue
+        for route in routes:
+            builder.record_route(
+                route, status=RouteStatus.PARTIAL,
+                source=f"{exchange} {row['file']} ({row['status']}, {day})",
+                window=f"Prior trading session {day}",
+            )
+
+
+def morning_close(out: Path, exchange: str, clock: datetime,
+                  coverage_builder: NineRouteCoverageBuilder | None = None) -> dict:
     """Reuse a checked receipt or make one collection for the missing files of this exchange."""
     day = date.fromisoformat(previous_trading_day(clock.date().isoformat()))
     cutoff = datetime.combine(clock.date(), time(8, 30), IST)
@@ -77,5 +101,7 @@ def morning_close(out: Path, exchange: str, clock: datetime) -> dict:
             else:
                 rows[kind] = {"file": name, "status": "DOWNLOADED", "acquired_at": acquired,
                               "sha256": hashlib.sha256(body).hexdigest()}
+    if coverage_builder is not None:
+        record_close_sources(coverage_builder, day, rows)
     return {"status": "COMPLETE" if all(r["status"] != "UNAVAILABLE" for r in rows.values()) else "PARTIAL_OR_BLOCKED",
             "report_date": str(day), "files": rows}

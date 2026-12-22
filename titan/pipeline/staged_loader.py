@@ -73,6 +73,10 @@ class StagedSessionData:
     closed_bse_corporate_actions: dict[str, Any] | None = None
     bse_announcement_evidence: dict[str, Any] = field(default_factory=dict)
 
+    # A dated master can identify a traded SME that EQUITY_L does not contain.
+    # Keep these records separate from the price universe and all model features.
+    deal_listing_isins: dict[tuple[str, str, str], set[str]] = field(default_factory=dict)
+
     def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
         """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
         out: dict[str, NseEquityDeliveryRow] = {}
@@ -706,6 +710,12 @@ def load_staged_session_data(
             ser = str(rec.get("series") or "").strip().upper()
             if sym and ser:
                 data.access_by_symbol_series[(sym, ser)] = reconciled_record_to_access_status(rec)
+                master = rec.get("master_snapshot") or {}
+                report_day = payload.get("report_date")
+                if (report_day and master.get("symbol") == sym and master.get("series") == ser
+                        and re.fullmatch(r"INE[A-Z0-9]{8}[0-9]", str(master.get("isin") or ""))):
+                    key = (report_day, sym, ser)
+                    data.deal_listing_isins.setdefault(key, set()).add(master["isin"])
         data.loaded_sources.append(access_file.name)
 
     # 6. NSE Bulk & Block Deals
