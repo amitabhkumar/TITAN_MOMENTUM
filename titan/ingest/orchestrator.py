@@ -232,7 +232,7 @@ def _build_default_plan(
                 "BSE_CORPORATE_ANNOUNCEMENTS",
                 5,
                 lambda d: bse_data.run_bse_data_ingest(
-                    datasets=BSE_MORNING_DATASETS,
+                    datasets=BSE_MORNING_DATASETS, late_reference=True,
                     explicit_date=explicit_date,
                     now_ist=now_ist,
                     output_dir=d,
