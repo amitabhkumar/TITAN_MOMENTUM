@@ -521,6 +521,7 @@ def _run_formal_pipeline_job(
                 recall_rep.top20_losers_recall.headline_recall_display,
             )
 
+    parent_research = None
     # Morning continuity check (SOP-13)
     if mode == RunMode.MORNING_SCAN and gate.is_trading_day:
         previous_evening = (date.fromisoformat(session_date) - timedelta(days=1)).isoformat()
@@ -534,6 +535,25 @@ def _run_formal_pipeline_job(
             cutoff=observed_cutoff, drive_freeze=history.parent_freeze if history is not None else None,
         )
         logger.info("SOP-13 Morning Continuity | session=%s | parent=%s", session_date, parent_res.parent_run_id)
+        if drive_client is not None and parent_res.parent_report and history and history.parent_freeze:
+            from titan.pipeline.research_updates import load_parent_research
+            try:
+                parent_research = load_parent_research(
+                    client=drive_client, parent=parent_res.parent_report,
+                    raw=(frozen_storage.base_dir / history.parent_filename).read_bytes(),
+                    receipt=history.parent_freeze, cutoff=observed_cutoff,
+                    target=session_date, current=triage, staged=staged_data,
+                )
+            except OSError:
+                parent_research = {"status": "PARENT_READ_FAILED", "retain_all_pending": True}
+            logger.info("Prior research | status=%s", parent_research["status"])
+            prior_open = parent_research.get("carried_open", [])
+            if prior_open:
+                completeness = ReportCompleteness.PRELIMINARY
+                history_notes.append(f"Parent research has {len(prior_open)} open questions. See the digest worklist.")
+            if parent_research.get("retain_all_pending"):
+                completeness = ReportCompleteness.PRELIMINARY
+                history_notes.append("Prior research was not verified. Retain the full pending queue.")
         if parent_res.continuity_warning:
             logger.warning("%s", parent_res.continuity_warning)
             missing_morning_parent = True
@@ -676,6 +696,7 @@ def _run_formal_pipeline_job(
         recall_prices_pending=recall_prices_pending,
         frozen_history=history,
         outstanding_pdfs=outstanding,
+        parent_research=parent_research,
     )
     logger.info(
         "SOP V3 Processed Digest Exported | digest=%s (%d B) | recall=%s (%d B)",

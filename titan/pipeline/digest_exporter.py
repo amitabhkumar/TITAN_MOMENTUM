@@ -462,6 +462,7 @@ def export_sop_v3_processed_artifacts(
     recall_prices_pending: bool = False,
     frozen_history: FrozenHistory | None = None,
     outstanding_pdfs: list[FreezeRecord] | None = None,
+    parent_research: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """
     Build and atomically write the two compact ChatGPT-ready SOP V3.0 JSONs:
@@ -749,6 +750,15 @@ def export_sop_v3_processed_artifacts(
     }
 
     if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY):
+        if report.mode == RunMode.MORNING_SCAN and parent_research is not None:
+            triage = digest_payload["triage_summary"]
+            triage["parent_research"] = parent_research
+            if parent_research["status"] == "INTEGRATED":
+                required = parent_research["current_worklist"]["review_required"]
+                triage["review_queue_ids"] = list(dict.fromkeys(
+                    [p["pending_id"] for p in parent_research["carried_open"]] + list(required)
+                ))
+                triage["review_queue_count"] = len(triage["review_queue_ids"])
         announcements = digest_payload["incoming_evidence"]["bse_announcements"]
         announcements["count_scope"] = "Staged rows admitted to this scan before deduplication."
         announcements["acquisition"] = (staged_data.bse_announcement_evidence if staged_data else None) or {
