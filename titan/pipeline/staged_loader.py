@@ -83,6 +83,7 @@ class StagedSessionData:
     sector_issues: list[dict] = field(default_factory=list)
     industry_context: dict = field(default_factory=dict)
     nse_access_comparison: tuple[dict, dict] | None = None
+    market_references: dict = field(default_factory=dict)
 
     def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
         """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
@@ -720,6 +721,7 @@ def load_staged_session_data(
             if sym and ser:
                 data.access_by_symbol_series[(sym, ser)] = reconciled_record_to_access_status(rec)
                 master = rec.get("master_snapshot") or {}
+                data.market_references[(sym, ser)] = rec
                 report_day = payload.get("report_date")
                 if (report_day and master.get("symbol") == sym and master.get("series") == ser
                         and re.fullmatch(r"INE[A-Z0-9]{8}[0-9]", str(master.get("isin") or ""))):
