@@ -759,6 +759,13 @@ def export_sop_v3_processed_artifacts(
                     [p["pending_id"] for p in parent_research["carried_open"]] + list(required)
                 ))
                 triage["review_queue_count"] = len(triage["review_queue_ids"])
+                work = parent_research["current_worklist"]
+                aliases = work.get("deal_review_aliases", {})
+                triage["review_case_ids"] = list(dict.fromkeys(
+                    aliases.get(pid, pid) for pid in triage["review_queue_ids"]
+                ))
+                triage["review_case_count"] = len(triage["review_case_ids"])
+                triage["unresolved_filing_count"] = len(work.get("unmatched_filings", []))
         announcements = digest_payload["incoming_evidence"]["bse_announcements"]
         announcements["count_scope"] = "Staged rows admitted to this scan before deduplication."
         announcements["acquisition"] = (staged_data.bse_announcement_evidence if staged_data else None) or {

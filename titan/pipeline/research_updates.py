@@ -104,7 +104,7 @@ def _validated(doc, parent, receipt, published, target):
     return reviews
 
 
-def _changes(staged):
+def _changes(staged, unmatched):
     """Never treat unavailable disclosure evidence as proof of no change."""
     flags = defaultdict(set)
     if staged is None:
@@ -115,7 +115,22 @@ def _changes(staged):
     for row in staged.bse_announcements:
         code = str(row.get("SCRIP_CD") or "").strip()
         sec = staged.bse_announcement_listings.get(code)
-        flags[(sec.isin if sec else None) or "*"].add("filing")
+        if sec and re.fullmatch(r"IN[A-Z0-9]{9}[0-9]", sec.isin or ""):
+            flags[sec.isin].add("filing")
+            continue
+        news = str(row.get("NEWSID") or "").strip()
+        if (staged.bse_announcement_evidence.get("status") != "VERIFIED_EXPORT"
+                or not re.fullmatch(r"\d{6}", code)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", news)):
+            flags["*"].add("unverified filing identity")
+            continue
+        # An unlinked notice is a separate unresolved question. Keep a global
+        # decision hold without asserting that every issuer made this filing.
+        name = str(row.get("SLONGNAME") or "").strip()
+        unmatched.append({"scrip_code": code, "news_id": news, "issuer": name})
+        flags[code].add("possible filing")
+        if name and _company(name):
+            flags["issuer:" + _company(name)].add("possible filing")
     for row in staged.ca_events:
         keys = {k.strip().lower(): str(v or "").strip() for k, v in row.items()}
         # Corporate actions can be reported with the previous ISIN.
@@ -144,11 +159,51 @@ def _filings(doc, reviews):
     return items
 
 
+def _company(name):
+    return re.sub(r"(?:limited|ltd)$", "", re.sub(r"[^a-z0-9]", "", name.casefold()))
+
+
+def _deal_key(p):
+    # A symbol or issuer name alone never links two unresolved questions.
+    if p.source != "NSE_BULK_BLOCK_DEALS" or p.security.exchange != "NSE":
+        return None
+    refs = (p.source_record_id or "").split("|")
+    match = re.search(r"(?:bulk|block)_deals #\d+ ", p.event_summary)
+    if (not match or not p.security.ticker or p.security.ticker == "UNKNOWN"
+            or not all(re.fullmatch(r"\d{4}-\d{2}-\d{2}/(?:bulk|block)_deals/\d+", ref)
+                       for ref in refs)):
+        return None
+    return p.security.ticker, p.source_record_id, p.event_summary[match.start():]
+
+
+def _deal_aliases(previous, current):
+    old = defaultdict(list)
+    fresh = defaultdict(list)
+    for group, rows in ((old, previous), (fresh, current)):
+        for p in rows:
+            key = _deal_key(p)
+            if key:
+                group[key].append(p)
+    aliases = {}
+    for key in old.keys() & fresh.keys():
+        if len(old[key]) != 1 or len(fresh[key]) != 1:
+            continue
+        before, after = old[key][0], fresh[key][0]
+        if (before.pending_id != after.pending_id and re.fullmatch(r"INE[A-Z0-9]{8}[0-9]", before.security.isin)
+                and after.security.isin == "UNRESOLVED:" + after.security.ticker
+                and after.security.series == "UNKNOWN"):
+            # Both raw IDs and the new identity question survive. No security
+            # fields or access labels are copied across the series transition.
+            aliases[after.pending_id] = before.pending_id
+    return aliases
+
+
 def _worklist(parent, reviews, current, staged, filings):
     old = _index(parent.pending_items, lambda p: p.pending_id)
     previous = _obs(parent)
     fresh = _obs(current)
-    flags = _changes(staged)
+    unmatched = []
+    flags = _changes(staged, unmatched)
     for filing in filings:
         for pid in filing["pending_ids"]:
             flags[old[pid].security.isin].add("supplemental filing")
@@ -164,6 +219,7 @@ def _worklist(parent, reviews, current, staged, filings):
         x = reviews[pid]
         s = p.security
         reasons = flags["*"] | flags[s.isin] | flags[s.ticker]
+        reasons |= flags["issuer:" + _company(s.issuer_name or "")]
         # Only observation time may differ. The complete typed evidence must agree.
         if (p.model_dump(exclude={"event_summary"}) != old[pid].model_dump(exclude={"event_summary"})
                 or p.event_summary.rsplit(" Observed ", 1)[0] != old[pid].event_summary.rsplit(" Observed ", 1)[0]
@@ -179,7 +235,16 @@ def _worklist(parent, reviews, current, staged, filings):
             review[pid] = sorted(reasons)
         else:
             reused.append(pid)
-    return {"reused_ids": reused, "review_required": review, "current_pending": len(current_rows)}
+    aliases = _deal_aliases([old[k] for k in old if reviews[k]["disposition"] == "Pending"],
+                            current_rows.values())
+    # Keep regulatory verification open. Do not re-read an unchanged price
+    # assessment solely because an independent access check remains.
+    access_only = [pid for pid, reasons in review.items() if reasons == ["check access"]]
+    return {"reused_ids": reused, "review_required": review, "current_pending": len(current_rows),
+            "access_only_ids": access_only,
+            "unmatched_filings": unmatched, "unresolved_identity_hold": bool(unmatched),
+            "reuse_scope": "Prior evidence only. No trading permission or forecast credit.",
+            "deal_review_aliases": aliases}
 
 
 def load_parent_research(*, client, parent, raw, receipt, cutoff, target, current, staged):
