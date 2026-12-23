@@ -1922,6 +1922,7 @@ def run_bse_data_ingest(
     coverage_builder: NineRouteCoverageBuilder | None = None,
     allow_nonempty: bool = True,
     closure_disclosures: bool = False,
+    late_reference: bool = False,
 ) -> dict[str, Any]:
     """Programmatic SOP V3.0 entrypoint for BSE multi-source acquisition."""
     clock = (now_ist or datetime.now(IST)).astimezone(IST)
@@ -2010,6 +2011,10 @@ def run_bse_data_ingest(
                     if n == "announcements" and date_plan.get("announcement_window_truncated"):
                         x["announcement_window_truncated"] = True
                     results.append(x)
+                if late_reference and not closure_disclosures:
+                    from titan.ingest.late_bse import recover
+                    date_plan["late_reference"] = recover(
+                        context, output_dir, clock, explicit_date, results, collect_one)
         except Exception as e:
             seen = {x["dataset"] for x in results}
             results += [{"dataset": n, "status": "FAILED", "error": str(e)} for n in names if n not in seen]

@@ -1,0 +1,28 @@
+name: Isolated R68 regression suite
+on:
+  push:
+    branches: [repair/r68-late-reference]
+    paths: ['.github/workflows/r68-isolated.yml', 'titan/**', 'tests/**']
+permissions:
+  contents: read
+jobs:
+  suite:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: echo "b439ad3912eb8b80164b13d4000e7fc2acbb23c40c5b04240678867892140fc2  titan/pipeline/digest_exporter.py" | sha256sum --check
+      - run: echo "31b918803c0940cc4e9a05f80c51d123173b6d2a13a21443f03d4556a847f685  titan/ingest/orchestrator.py" | sha256sum --check
+      - run: echo "d5dfabdd3e333803716f3be5b8f29f7459db0edbbc35d614d15fbf4201f48d22  titan/ingest/bse_data.py" | sha256sum --check
+      - run: echo "eb96ef09a6d68f6dc613fa48693993e8e4eb576717019e30118549a5a46a4493  titan/ingest/late_bse.py" | sha256sum --check
+      - run: echo "70feac77640b693686d45120fac2cb634e0ed882c2b55ab0bfec16046f5583c6  tests/test_late_bse.py" | sha256sum --check
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - run: python -B -m pytest -q -p no:cacheprovider
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
