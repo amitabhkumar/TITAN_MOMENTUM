@@ -277,6 +277,7 @@ def fetch_symbol_sector_map(
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     seen_symbols: set[str] = set()
+    memberships = set()
     loaded_indices: list[str] = []
     failed_indices: list[str] = []
 
@@ -310,8 +311,11 @@ def fetch_symbol_sector_map(
                 if not sym or sym == "NAN":
                     continue
                 has_members = True
-                if sym in seen_symbols:
+                isin = str(rec.get(isin_col) or "").strip().upper() if isin_col else ""
+                key = (sym, isin, index_name)
+                if key in memberships:
                     continue
+                memberships.add(key)
                 seen_symbols.add(sym)
                 rows.append(
                     {
@@ -340,7 +344,8 @@ def fetch_symbol_sector_map(
         "status": "partial" if failed_indices else "ok",
         "file": "symbol_sector_map.csv",
         "path": str(out_path),
-        "unique_symbols": len(rows),
+        "unique_symbols": len(seen_symbols),
+        "constituent_rows": len(rows),
         "indices_loaded": len(loaded_indices),
         "indices_expected": len(SECTOR_INDICES),
         "indices_failed": failed_indices,
@@ -596,7 +601,7 @@ def run_reference_data_ingest(
         coverage_builder.record_route(
             8,
             status=RouteStatus.PARTIAL if sec_rows else RouteStatus.UNAVAILABLE,
-            source=f"NSE Sector Constituents ({sec_info.get('status', 'missing')}, {cov_str}; global/index cues pending)",
+            source=f"NSE Sector Constituents ({sec_info.get('status', 'missing')}, {cov_str} downloaded before identity checks, global/index cues pending)",
         )
 
     statuses = {v["status"] for v in results["fetches"].values()}

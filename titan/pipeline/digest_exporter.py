@@ -463,6 +463,7 @@ def export_sop_v3_processed_artifacts(
     frozen_history: FrozenHistory | None = None,
     outstanding_pdfs: list[FreezeRecord] | None = None,
     parent_research: dict[str, Any] | None = None,
+    observed_cutoff: datetime | None = None,
 ) -> tuple[Path, Path]:
     """
     Build and atomically write the two compact ChatGPT-ready SOP V3.0 JSONs:
@@ -477,10 +478,12 @@ def export_sop_v3_processed_artifacts(
 
     # --- 1. Sector map honest coverage (Gate 4) ---
     universe_equities = len(getattr(staged_data.universe, "_by_isin", {})) if staged_data else 0
+    if staged_data and staged_data.nse_reference_count:
+        universe_equities = staged_data.nse_reference_count
     mapped_symbols = len(staged_data.symbol_sector_map) if staged_data else 0
     if universe_equities > 0 and mapped_symbols > 0:
         cov_pct: float | None = round(100.0 * mapped_symbols / universe_equities, 2)
-        cov_status = "COMPLETE" if cov_pct >= 95.0 else "PARTIAL"
+        cov_status = "COMPLETE" if mapped_symbols == universe_equities and not staged_data.sector_issues else "PARTIAL"
     elif mapped_symbols > 0:
         cov_pct = None
         cov_status = "PARTIAL"
@@ -717,6 +720,9 @@ def export_sop_v3_processed_artifacts(
         },
         "routes_coverage": [r.model_dump() for r in report.routes_coverage],
         "sector_map_coverage": sector_map_coverage,
+        "index_memberships": staged_data.sector_memberships if staged_data else {},
+        "index_membership_holds": staged_data.sector_issues if staged_data else [],
+        "historical_industry": (staged_data.industry_context if staged_data else {}) or {"status": "UNAVAILABLE"},
         "market_context": market_context,
         "market_movers": market_movers,
         "incoming_evidence": {
@@ -841,6 +847,19 @@ def export_sop_v3_processed_artifacts(
         if restored is not None:
             digest_payload["eod_history_restore"] = restored
     digest_path = processed_dir / DIGEST_FILENAME
+    if not closed_daily and report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY):
+        from titan.pipeline.session_evidence import audit
+        evening = report.mode == RunMode.EVENING_DISCOVERY
+        if staged_data:
+            from titan.pipeline.sector_evidence import sectoral_coverage
+            digest_payload["sectoral_indices"] = sectoral_coverage(
+                staged_data, session_date if evening else previous_trading_day(session_date))
+        digest_payload["nse_session_evidence"] = audit(
+            staged_data, report, session_date if evening else previous_trading_day(session_date),
+            next_trading_day(session_date) if evening else session_date, digest_path,
+            frozen_history.parent_freeze if frozen_history else None, observed_cutoff,
+            evening, parent_research,
+        )
     _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
