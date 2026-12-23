@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import StrictBool, AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from titan.common.calendar_gate import IST
 from titan.schemas.sop_v3_models import ConfidenceLevel, Direction, MaterialityLevel, SurpriseStatus
@@ -33,6 +33,9 @@ class BseFilingReview(BaseModel):
     isin: str = Field(pattern=r"^INE[A-Z0-9]{9}$")
     attachment: str = Field(pattern=r"^[\w.-]+\.[\w]+$")
     reviewed_at: AwareDatetime
+    # Archive-only imports opt into a non-forecast record. Extra fields are
+    # forbidden by older readers, so they cannot accidentally score this input.
+    research_only: StrictBool = False
     document_locator: Text
     verified_facts: Text
     economic_flow_mechanism: Text
