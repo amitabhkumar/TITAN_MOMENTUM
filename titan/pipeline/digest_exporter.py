@@ -863,6 +863,10 @@ def export_sop_v3_processed_artifacts(
         from titan.pipeline.review_register import register
         digest_payload["review_register"] = register(
             report, parent_research if not evening else None, digest_payload["nse_session_evidence"])
+        from titan.pipeline.evidence_tasks import evidence_tasks
+        digest_payload["evidence_tasks"] = evidence_tasks(
+            report, staged_data, digest_payload["review_register"], digest_payload["nse_session_evidence"],
+            digest_payload["incoming_evidence"]["bse_announcements"]["rows"], observed_cutoff)
     _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---

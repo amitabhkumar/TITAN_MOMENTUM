@@ -1,0 +1,26 @@
+name: Isolated R67 regression suite
+on:
+  push:
+    branches: [repair/r67-source-checks]
+    paths: ['.github/workflows/r67-isolated.yml', 'titan/**', 'tests/**']
+permissions:
+  contents: read
+jobs:
+  suite:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: echo "0fc3cd6a48e831f9400f63190b1891e2fe6189744721984777961b4cfb8daaf0  titan/pipeline/digest_exporter.py" | sha256sum --check
+      - run: echo "7381698109142678246220d8c9e68fcc923204e8e5db00998590fe7ad5ecd57a  titan/pipeline/evidence_tasks.py" | sha256sum --check
+      - run: echo "2ce2004a15d40ea9eb0642a0d32a41e4f6a7a476a9195869389901c2447aaf51  tests/test_evidence_tasks.py" | sha256sum --check
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - run: python -B -m pytest -q -p no:cacheprovider
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
