@@ -344,6 +344,8 @@ def fetch_etf_list(
     r = sess.get(url, timeout=30)
     r.raise_for_status()
     payload = r.json()
+    if live:
+        url = r.url
     data = payload.get("data", []) if isinstance(payload, dict) else []
     rows: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -373,6 +375,8 @@ def fetch_etf_list(
         "sha256": _sha256(raw),
         "source_url": url,
     }
+    if live and isinstance(payload, dict) and "as_of" in payload:
+        result.update(as_of=payload["as_of"], raw_count=payload["raw_count"])
     if uploader:
         result["remote_id"] = uploader(fname, raw, "text/csv")
     return result

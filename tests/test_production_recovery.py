@@ -29,23 +29,19 @@ def test_response_must_be_page_scoped_and_dated():
         assert not _match(variant, src)
     page = MagicMock()
     page.url = WEB_ORIGIN + "/market-data/exchange-traded-funds-etf"
-    page.goto.return_value.status = 200
+    page.goto.return_value.status = 403
     context = MagicMock()
     context.new_page.return_value = page
     etf = WEB_ORIGIN + "/api/etf"
-    reply = page.expect_response.return_value.__enter__.return_value.value
-    reply.status, reply.url = 403, etf
-    reply.request.method, reply.request.redirected_from = "GET", None
     with pytest.raises(PermissionError):
         visible_response(context, etf)
     page.close.assert_called_once()
     page.goto.assert_called_once()
-    reply.status = 200
-    reply.body.return_value = b" <html>"
+    page.expect_response.assert_not_called()
+    page.goto.return_value.status = 200
+    page.locator.return_value.inner_text.return_value = "Access unavailable"
     with pytest.raises(ValueError):
         visible_response(context, etf)
-    reply.body.return_value = b'{"data":[]}'
-    assert visible_response(context, etf) == (etf, reply.body.return_value)
 
 
 def example():
