@@ -419,6 +419,14 @@ def _run_formal_pipeline_job(
 
     triage = None
     if mode in (RunMode.EVENING_DISCOVERY, RunMode.MORNING_SCAN) and staged_data is not None:
+        if not closed_discovery and staged_data.nse_reference_count:
+            sector_route = next(r for r in routes_matrix if r.route_id == 8)
+            sector_route.source += (
+                f" | Verified index symbols {len(staged_data.symbol_sector_map)}/{staged_data.nse_reference_count}"
+                f" after identity checks, {len(staged_data.sector_issues)} rows held."
+            )
+            if staged_data.sector_issues and sector_route.status == RouteStatus.DONE:
+                sector_route.status = RouteStatus.PARTIAL
         triage = run_discovery_triage(
             staged_data, session_date=session_date, run_id=run_id,
             reviews=load_bse_filing_reviews(staging_dir.parent / "processed"),
@@ -684,6 +692,10 @@ def _run_formal_pipeline_job(
     )
 
     processed_dir = staging_dir.parent / "processed"
+    if (mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY) and not closed_discovery
+            and staged_data and staged_data.nse_reference_count):
+        from titan.pipeline.sector_evidence import historical_context
+        staged_data.industry_context = historical_context(drive_client, staged_data, observed_cutoff)
     digest_path, recall_summary_path = export_sop_v3_processed_artifacts(
         processed_dir=processed_dir,
         report=_final_report,
@@ -697,6 +709,7 @@ def _run_formal_pipeline_job(
         frozen_history=history,
         outstanding_pdfs=outstanding,
         parent_research=parent_research,
+        observed_cutoff=observed_cutoff,
     )
     logger.info(
         "SOP V3 Processed Digest Exported | digest=%s (%d B) | recall=%s (%d B)",

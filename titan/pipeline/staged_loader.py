@@ -77,6 +77,13 @@ class StagedSessionData:
     # Keep these records separate from the price universe and all model features.
     deal_listing_isins: dict[tuple[str, str, str], set[str]] = field(default_factory=dict)
 
+    nse_reference_isins: dict[str, str] = field(default_factory=dict)
+    nse_reference_count: int = 0
+    sector_memberships: dict[str, list[str]] = field(default_factory=dict)
+    sector_issues: list[dict] = field(default_factory=list)
+    industry_context: dict = field(default_factory=dict)
+    nse_access_comparison: tuple[dict, dict] | None = None
+
     def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
         """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
         out: dict[str, NseEquityDeliveryRow] = {}
@@ -654,11 +661,6 @@ def load_staged_session_data(
 
     sec_map_file = ref_dir / "symbol_sector_map.csv"
     if sec_map_file.exists():
-        for r in csv.DictReader(io.StringIO(sec_map_file.read_text(encoding="utf-8-sig"))):
-            sym = (r.get("symbol") or "").strip().upper()
-            idx_name = (r.get("sector_index_name") or "").strip()
-            if sym and idx_name:
-                data.symbol_sector_map[sym] = idx_name
         data.loaded_sources.append(sec_map_file.name)
 
     ca_file = _first_match(ref_dir, "ca_feed_*.csv")
@@ -683,6 +685,9 @@ def load_staged_session_data(
         )
         data.loaded_sources.append(eq_l_file.name)
 
+    from titan.pipeline.sector_evidence import join_memberships
+    join_memberships(data, eq_l_file, sec_map_file)
+
     # 4. NSE Market Data (sec_bhavdata_full + ind_close_all)
     data.nse_equity_rows = _read_session_prices(
         eod_search_dirs, bundle_paths(day, "NSE")[0], day, parse_equity_delivery_csv, "NSE bhavcopy", data, price_cutoff,
@@ -705,6 +710,10 @@ def load_staged_session_data(
     access_file = run_dir / "nse_reports" / "security_access_evidence.json"
     if access_file.exists():
         payload = json.loads(access_file.read_text(encoding="utf-8"))
+        from titan.common.calendar_gate import next_trading_day
+        from titan.pipeline.session_evidence import session_rows
+        target = session_date if morning else next_trading_day(session_date)
+        data.nse_access_comparison = session_rows(payload, day.isoformat(), target)
         for rec in payload.get("records") or []:
             sym = str(rec.get("symbol") or "").strip().upper()
             ser = str(rec.get("series") or "").strip().upper()

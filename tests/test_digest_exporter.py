@@ -37,7 +37,7 @@ def _seed_morning_staging(staging_root: Path, session_date: str = "2026-12-07") 
     )
     (run_dir / "reference_data" / "symbol_sector_map.csv").write_text(
         "symbol,isin,sector_index_name,sector_effective_date,source_url\n"
-        "INFY,INE009A01021,NIFTY IT,2026-12-07,https://nseindia.com\n",
+        "INFY,INE009A01021,NIFTY IT,2026-12-07,https://nsearchives.nseindia.com/content/indices/ind_niftyitlist.csv\n",
         encoding="utf-8",
     )
     (run_dir / "reference_data" / "ca_feed_07122026.csv").write_text(
