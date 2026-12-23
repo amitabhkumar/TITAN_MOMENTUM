@@ -677,6 +677,50 @@ class GoogleDriveStateSync:
                         pruned += 1
         return pruned
 
+    def _push_staging(self, tasks):
+        """Use independent transports only for the large daily diagnostic batches.
+        Parent creation is serial. Hold manifests until every content write has returned.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import local
+
+        def upload(client, item):
+            folder, path = item
+            client.upsert_bytes(folder, path.name, path.read_bytes(), mimetype=self._guess_mimetype(path))
+
+        if (self._job not in ("run-evening", "run-morning") or len(tasks) < 16
+                or type(self.client) is not GoogleDriveClient):
+            for item in tasks:
+                upload(self.client, item)
+            return
+        config = GDriveConfig.from_env()
+        if not config or config.root_folder_id != self.client.root_folder_id:
+            for item in tasks:
+                upload(self.client, item)
+            return
+        workers = local()
+        def send(item):
+            if not hasattr(workers, "client"):
+                workers.client = GoogleDriveClient(build_drive_service(config), config.root_folder_id)
+            upload(workers.client, item)
+
+        manifests = []
+        batch = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for item in tasks:
+                if item[1].name in STAGING_MANIFEST_NAMES or item[1].name == "manifest.json":
+                    manifests.append(item)
+                    continue
+                batch.append(pool.submit(send, item))
+                if len(batch) == 2:
+                    for future in batch:
+                        future.result()
+                    batch.clear()
+            for future in batch:
+                future.result()
+        for item in sorted(manifests, key=lambda pair: pair[1].name == "ingest_summary.json"):
+            upload(self.client, item)
+
     def sync_up(
         self,
         *,
@@ -708,6 +752,7 @@ class GoogleDriveStateSync:
 
         manifests_pushed = 0
         staging_files_pushed = 0
+        staging_tasks = []
         folder_cache: dict[tuple[str, ...], str] = {}
         if self.staging_dir.exists():
             for p in sorted(self.staging_dir.rglob("*")):
@@ -726,21 +771,19 @@ class GoogleDriveStateSync:
                 if target_folder is None:
                     target_folder = self.client.ensure_path(list(cache_key))
                     folder_cache[cache_key] = target_folder
-                self.client.upsert_bytes(
-                    target_folder,
-                    p.name,
-                    raw,
-                    mimetype=self._guess_mimetype(p),
-                )
+                staging_tasks.append((target_folder, p))
                 staging_files_pushed += 1
                 if p.name in STAGING_MANIFEST_NAMES:
                     manifests_pushed += 1
 
+        self._push_staging(staging_tasks)
         processed_dir = self.staging_dir.parent / "processed"
         processed_files_pushed = 0
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
             for p in sorted(processed_dir.glob("*.json")):
+                if p.name.startswith(("sop_v3_open_questions_", "sop_v3_admitted_", "sop_v3_primary_")):
+                    continue  # Private inputs are immutable. Preserve their availability time.
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name == "sop_v3_bse_filing_reviews.json":
                     continue
                 self.client.upsert_bytes(

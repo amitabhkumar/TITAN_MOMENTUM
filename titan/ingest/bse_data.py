@@ -1225,6 +1225,14 @@ def collect_regulatory(page: Any, dest: Path, snap: dict[str, Any], target: str,
     try:
         receipt = download_dated_report(page, dest, SCRIP_URL, "regulatory_files", target)
         result["downloads"].append(receipt)
+        members = receipt.get("validation", {}).get("members", [])
+        observed = [Path(x["name"]).name.upper() for x in members
+                    if Path(x["name"]).name.upper().startswith("BSE_EQ_SCRIP_")]
+        if len(observed) == 1 and re.fullmatch(r"BSE_EQ_SCRIP_[0-9]{8}\.CSV", observed[0]):
+            observed_day = datetime.strptime(observed[0], "BSE_EQ_SCRIP_%d%m%Y.CSV").date().isoformat()
+            if observed_day < target:
+                result.update(edition_state="PENDING_PUBLICATION", observed_edition=observed_day,
+                              publication_gap="Earlier SCRIP edition. Retain the original receipt for the morning check.")
         tables = regulatory_tables((dest / receipt["file"]).read_bytes(), target)
         members = extract_reference_files(dest, [receipt])
         lookup = {Path(m["member"]).name.casefold(): m for m in members}
