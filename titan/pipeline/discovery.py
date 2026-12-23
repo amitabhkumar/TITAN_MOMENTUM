@@ -185,6 +185,15 @@ def run_discovery_triage(
         attachment = ev.get("attachment", "")
         routine_reason, question, why, priority = ev["triage"]
 
+        if routine_reason and review is None and (attachment or source_documents.get(
+                (ev["scrip_code"], ev["raw_id"]))):
+            # Procedural metadata is valid for collection ordering. It cannot
+            # vouch for additional business inside an unread attachment.
+            routine_reason = None
+            question = (f"Does the attachment for {ev['headline']} contain another event, "
+                        "such as a capital action or a dated board decision?")
+            why = "A procedural headline can omit material business in the attached filing."
+
         if sec and routine_reason and review is None:
             routine_items.append(RoutineItem(
                 item_id=f"RTN-{seq:04d}", lineage_id=lineage_id, security=sec,
@@ -256,9 +265,10 @@ def run_discovery_triage(
         market_ctx = staged.build_market_context(sector_name)
 
         is_restricted = access.label in (AccessLabel.CONSTRAINED, AccessLabel.UNAVAILABLE)
+        register_only = is_restricted or review.research_only
         initial_bucket = (
             DecisionBucket.DEVELOPING_RESTRICTION
-            if is_restricted
+            if register_only
             else (DecisionBucket.FLAGGED if direction == Direction.UNCERTAIN else DecisionBucket.HEADLINE)
         )
 
@@ -278,10 +288,10 @@ def run_discovery_triage(
             extension_review=ext_review,
             access_status=access,
             **assessment,
-            cohort=CohortType.PRE_OPEN_ISSUED,
+            cohort=CohortType.FROZEN_UNISSUED if register_only else CohortType.PRE_OPEN_ISSUED,
         )
 
-        if is_restricted:
+        if register_only:
             developing_items.append(card)
         else:
             score = abs(ret_val) + (5.0 if direction != Direction.UNCERTAIN else 0.0)
@@ -290,7 +300,7 @@ def run_discovery_triage(
     # An exchange trade row has no completed issuer assessment. Preserve it as evidence.
     pending_items.extend(pending_deals(staged, run_id))
 
-    # Enforce SOP-12 placement caps: max 5 Headline (Bullish/Bearish only), max 5 Flagged, rest RejectedThesis
+    # Preserve the existing ordering and caps. Overflow is unissued research.
     candidate_pool.sort(key=lambda item: item[0], reverse=True)
     headline_decisions: list[AssessedDecision] = []
     flagged_decisions: list[AssessedDecision] = []
@@ -302,14 +312,13 @@ def run_discovery_triage(
         elif len(flagged_decisions) < 5:
             flagged_decisions.append(card.model_copy(update={"bucket": DecisionBucket.FLAGGED}))
         else:
-            rejected_thesis_items.append(
-                card.model_copy(
-                    update={
-                        "bucket": DecisionBucket.REJECTED_THESIS,
-                        "rejection_reason": "Displaced by higher-ranked candidates under SOP-12 top-5/top-5 caps.",
-                    }
-                )
-            )
+            developing_items.append(card.model_copy(update={
+                "bucket": DecisionBucket.DEVELOPING_RESTRICTION,
+                "cohort": CohortType.FROZEN_UNISSUED,
+                "ranking_tradeoff_and_displacement": (
+                    "Assessed overflow. No publication slot. " + card.ranking_tradeoff_and_displacement
+                ),
+            }))
 
     assessed_total = (
         len(headline_decisions)
