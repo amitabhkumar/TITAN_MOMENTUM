@@ -17,6 +17,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Verify the research guard test input
+        run: echo "3c6d5e0550eade7bb97534bde9e9505abeb6e156ac56914203e82203c92effe8  tests/test_research_register.py" | sha256sum --check
       - run: python -m pip install --disable-pip-version-check -r requirements.txt
       - run: python -B -m pytest -q -p no:cacheprovider
         env:
