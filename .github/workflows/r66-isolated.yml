@@ -1,0 +1,25 @@
+name: Isolated R66 regression suite
+on:
+  push:
+    branches: [repair/r66-review-continuity]
+    paths: ['.github/workflows/r66-isolated.yml', 'titan/**', 'tests/**']
+permissions:
+  contents: read
+jobs:
+  suite:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify the review register test input
+        run: echo "9bafd32c480242cd157d1e05a12961570a1e91b4eb0479aa3458f4d07b57d951  tests/test_review_register.py" | sha256sum --check
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - run: python -B -m pytest -q -p no:cacheprovider
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
