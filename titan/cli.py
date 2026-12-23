@@ -696,6 +696,10 @@ def _run_formal_pipeline_job(
             and staged_data and staged_data.nse_reference_count):
         from titan.pipeline.sector_evidence import historical_context
         staged_data.industry_context = historical_context(drive_client, staged_data, observed_cutoff)
+    if (mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY)
+            and not closed_discovery and staged_data):
+        from titan.pipeline.review_followup import load_questions
+        staged_data.open_questions = load_questions(drive_client, observed_cutoff)
     digest_path, recall_summary_path = export_sop_v3_processed_artifacts(
         processed_dir=processed_dir,
         report=_final_report,
