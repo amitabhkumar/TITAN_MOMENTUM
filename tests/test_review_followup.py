@@ -176,3 +176,29 @@ class FollowUpTest(unittest.TestCase):
         second["ref"] = DAY + "/block_deals/1"
         info = process(stage, data)["review"]["ownership"]
         assert info["records"]["q"]["clients"][0]["reported_difference"] is None
+
+    def test_cross_venue_and_mixed_date_holds(self):
+        stage, data = inputs()
+        buy = {"client": "Example", "ref": DAY + "/bulk_deals/1", "side": "BUY", "quantity": 20}
+        sell = dict(buy, side="SELL", ref=DAY + "/BSE/bulk/1")
+        data["evidence_tasks"]["ownership"]["q"] = {"state": "HOLDINGS_REQUIRED", "legs": [buy, sell]}
+        own = process(stage, data)["review"]["ownership"]["records"]["q"]
+        assert own["clients"][0]["overlap_review"] and own["clients"][0]["reported_difference"] is None
+        sell["ref"] = "2024-04-02/BSE/bulk/1"
+        own = process(stage, data)["review"]["ownership"]["records"]["q"]
+        assert own["state"] == "SESSION_HOLD"
+
+    def test_adjustment_and_bar_must_match(self):
+        stage, data = inputs()
+        key = ("NSE", "SYNTH", "SZ", CODE, DAY)
+        ev = Obj(exchange="NSE", ticker="SYNTH", series="SZ", isin=CODE, signal_session=DAY,
+                 close=12, volume=1200, previous_close=10, adjustment_verified=False,
+                 rvol20=2.0, delivery_pct=10, ma50=11)
+        stage.momentum_by_listing[key] = ev
+        assert process(stage, data)["market"]["routes"]["2"]["adjusted_rvol20"]["NSE"] == 0
+        ev.adjustment_verified = True
+        assert process(stage, data)["market"]["routes"]["2"]["adjusted_rvol20"]["NSE"] == 1
+        ev.volume += 1
+        routes = process(stage, data)["market"]["routes"]
+        assert "history_conflict" in routes["1"]["by_venue"]["NSE"]["exceptions"]
+        assert routes["4"]["ma50"]["NSE"] == 0
