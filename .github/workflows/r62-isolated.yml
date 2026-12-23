@@ -2,7 +2,7 @@ name: Isolated R62 regression suite
 on:
   push:
     branches: [repair/r62-filing-archive]
-    paths: ['.github/workflows/r62-isolated.yml']
+    paths: ['.github/workflows/r62-isolated.yml', 'titan/**', 'tests/**']
 permissions:
   contents: read
 jobs:

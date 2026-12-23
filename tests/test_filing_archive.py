@@ -260,3 +260,68 @@ def test_metadata_cache_is_bound_to_object(tmp_path):
     store.download_bytes = MagicMock(side_effect=real)
     assert run(store, rows, lambda _: pytest.fail())["counts"]["reused"] == 1
     assert all(c.args != (key,) for c in store.download_bytes.call_args_list)
+
+
+def test_large_original_survives_interrupted_extraction(tmp_path, monkeypatch):
+    monkeypatch.setattr(ar, "DEFER_TEXT_BYTES", 1)
+    store = Memory()
+    items = capture(tmp_path, [row()])
+    key = ar.request_key(items[0])
+    original = pdf()
+    process_text = ar.sample
+
+    def stop(reader):
+        assert key + ".source.zip" in store.objects
+        raise TimeoutError
+
+    monkeypatch.setattr(ar, "sample", stop)
+    with pytest.raises(TimeoutError):
+        run(store, items, lambda _: original)
+    saved = store.objects[key + ".source.zip"]
+    with ZipFile(BytesIO(saved)) as bundle:
+        assert bundle.read("original.pdf") == original
+        assert json.loads(bundle.read("receipt.json"))["text_deferred"]
+    monkeypatch.setattr(ar, "sample", process_text)
+    result = run(store, [], lambda _: pytest.fail())
+    assert result["counts"] == {"reused": 1}
+    assert result["deferred_text"] == {"saved": 1, "remaining": 0}
+    assert saved == store.objects[key + ".source.zip"]
+    sidecar = json.loads(store.objects[key + ".text.json"])
+    assert sidecar["sha256"] == ar.checksum(original)
+    assert sidecar["sparse_pages"] == [1] and not sidecar["assessed"]
+    assert not sidecar["forecast_credit"] and sidecar["text_sample_only"]
+    assert run(store, items, lambda _: pytest.fail())["deferred_text"]["saved"] == 0
+
+
+def test_capture_precedes_large_file_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(ar, "DEFER_TEXT_BYTES", 1)
+    store = Memory()
+    items = two(tmp_path)
+    result = run(store, items, budget=40)
+    assert result["counts"]["saved"] == 2
+    assert result["deferred_text"] == {"saved": 0, "remaining": 2}
+    assert result["pending_review"] and not result["forecast_credit"]
+    result = run(store, [], lambda _: pytest.fail())
+    assert result["deferred_text"] == {"saved": 2, "remaining": 0}
+
+
+def test_large_original_hash_before_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(ar, "DEFER_TEXT_BYTES", 1)
+    store = Memory()
+    items = capture(tmp_path, [row()])
+    run(store, items, budget=40)
+    key = ar.request_key(items[0])
+    store.objects[key + ".source.zip"] += b"changed"
+    with pytest.raises(ValueError, match="hash"):
+        run(store, [], lambda _: pytest.fail())
+    assert key + ".text.json" not in store.objects
+
+
+def test_deferred_source_for_shared_link(tmp_path, monkeypatch):
+    monkeypatch.setattr(ar, "DEFER_TEXT_BYTES", 1)
+    store = Memory()
+    rows = capture(tmp_path, [row(), dict(row("y"), ATTACHMENTNAME="x.pdf")])
+    collect = MagicMock(return_value=pdf())
+    result = run(store, rows, collect)
+    assert result["counts"] == {"saved": 2, "shared_url": 1}
+    assert collect.call_count == 1 and result["deferred_text"]["saved"] == 2

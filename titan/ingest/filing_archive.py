@@ -23,6 +23,7 @@ LOG = logging.getLogger(__name__)
 JOBS = {"run-morning": "ingest-morning", "run-evening": "ingest-eod"}
 FILE = re.compile(r"[A-Za-z0-9_-]{1,160}\.pdf", re.I)
 MAX_BYTES = 32 * 1024 * 1024
+DEFER_TEXT_BYTES = 2 * 1024 * 1024
 VERSION = "TITAN_FILING_ARCHIVE_1"
 
 
@@ -149,15 +150,7 @@ def read_capture(folder, day, start):
     return merge_rows(rows), dict(issues)
 
 
-def evidence(item, raw):
-    """Archive the unaltered PDF, the extraction and a trace. Never emit reviewer approval."""
-    from pypdf import PdfReader
-    if (not isinstance(raw, bytes) or not 10 < len(raw) <= MAX_BYTES
-            or not raw.startswith(b"%PDF-") or b"%%EOF" not in raw[-4096:]):
-        raise ValueError("Malformed or oversized attachment")
-    reader = PdfReader(BytesIO(raw), strict=False)
-    if reader.is_encrypted or not len(reader.pages):
-        raise ValueError("Unreadable PDF")
+def sample(reader):
     excerpts, sparse = [], []
     for number, page in enumerate(reader.pages):
         if number >= 25:
@@ -169,9 +162,22 @@ def evidence(item, raw):
         if len("".join(text.split())) < 80:
             sparse.append(number + 1)
         excerpts.append(text[:12000])
+    return excerpts, sparse
+
+
+def evidence(item, raw, *, deferred=False):
+    """Archive the unaltered PDF, the extraction and a trace. Never emit reviewer approval."""
+    from pypdf import PdfReader
+    if (not isinstance(raw, bytes) or not 10 < len(raw) <= MAX_BYTES
+            or not raw.startswith(b"%PDF-") or b"%%EOF" not in raw[-4096:]):
+        raise ValueError("Malformed or oversized attachment")
+    reader = PdfReader(BytesIO(raw), strict=False)
+    if reader.is_encrypted or not len(reader.pages):
+        raise ValueError("Unreadable PDF")
+    excerpts, sparse = ([], []) if deferred else sample(reader)
     review = dict(schema=VERSION, row=item, sha256=checksum(raw), bytes=len(raw),
                   saved_for_review_at=stamp(), pages=len(reader.pages), sparse_pages=sparse,
-                  text_sample_only=True, assessed=False, forecast_credit=False)
+                  text_deferred=deferred, text_sample_only=True, assessed=False, forecast_credit=False)
     buf = BytesIO()
     with ZipFile(buf, "w", ZIP_STORED) as bundle:
         bundle.writestr("original.pdf", raw)
@@ -220,7 +226,12 @@ class Archive:
         return state["pending"], state["since"]
 
     def recorded(self, item):
-        name = request_key(item) + ".zip"
+        key = request_key(item)
+        name = key + ".zip"
+        if key + ".source.zip" in self.files:
+            if name in self.files:
+                raise ValueError("Ambiguous source receipts")
+            name = key + ".source.zip"
         if name not in self.files:
             return False
         info = self.files[name]
@@ -236,6 +247,34 @@ class Archive:
                     or proof["sha256"] != checksum(bundle.read("original.pdf"))):
                 raise ValueError("Archived evidence inconsistent")
         return True
+
+
+def finish_text(archive, deadline, stopped):
+    """Extract from durable originals only after collection. Source receipts never change."""
+    from pypdf import PdfReader
+    queue = sorted(name.removesuffix(".source.zip") for name in archive.files
+                   if re.fullmatch(r"[a-f0-9]{64}\.source\.zip", name)
+                   and name.removesuffix(".source.zip") + ".text.json" not in archive.files)
+    done = 0
+    for key in queue:
+        if stopped or time.monotonic() + 45 >= deadline:
+            break
+        with ZipFile(BytesIO(archive.read(key + ".source.zip"))) as bundle:
+            proof = json.loads(bundle.read("receipt.json"))
+            raw = bundle.read("original.pdf")
+        if (not proof["text_deferred"] or proof["schema"] != VERSION
+                or request_key(proof["row"]) != key or proof["sha256"] != checksum(raw)):
+            raise ValueError("Inconsistent deferred text source")
+        reader = PdfReader(BytesIO(raw), strict=False)
+        if len(reader.pages) != proof["pages"]:
+            raise ValueError("Page count changed")
+        excerpts, sparse = sample(reader)
+        archive.put(key + ".text.json", pack(dict(
+            schema=VERSION, key=key, sha256=proof["sha256"], pages=proof["pages"],
+            page_text=excerpts, sparse_pages=sparse, text_sample_only=True,
+            assessed=False, forecast_credit=False, extracted_at=stamp())))
+        done += 1
+    return dict(saved=done, remaining=len(queue)-done)
 
 
 def process(items, issues, day, archive, collect, deadline):
@@ -289,7 +328,8 @@ def process(items, issues, day, archive, collect, deadline):
             failure = "NonPDF"
             break
         try:
-            data = evidence(item, raw)
+            deferred = len(raw) >= DEFER_TEXT_BYTES
+            data = evidence(item, raw, deferred=deferred)
         except Exception as exc:
             # Preserve an independent error receipt for malformed or encrypted bodies.
             memo = dict(schema=VERSION, row=item, reason=type(exc).__name__,
@@ -299,10 +339,12 @@ def process(items, issues, day, archive, collect, deadline):
             visited[item["url"]] = None
             continue
         # Drive exceptions propagate. Do not make another request following an uncertain upload.
-        archive.put(request_key(item) + ".zip", data)
-        visited[item["url"]] = request_key(item) + ".zip"
+        name = request_key(item) + (".source.zip" if deferred else ".zip")
+        archive.put(name, data)
+        visited[item["url"]] = name
         counts["saved"] += 1
-    result = dict(schema=VERSION, day=day, prior_issues=issues, counts=dict(counts),
+    text = finish_text(archive, deadline, failure)
+    result = dict(schema=VERSION, day=day, prior_issues=issues, counts=dict(counts), deferred_text=text,
                   remaining=len(eligible)+len(holds)-counts["saved"], stopped=failure,
                   pending_review=True, forecast_credit=False, finished=stamp())
     archive.put("status-" + key + ".json", pack(result))
