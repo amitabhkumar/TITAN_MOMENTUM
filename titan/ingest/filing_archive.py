@@ -277,7 +277,38 @@ def finish_text(archive, deadline, stopped):
     return dict(saved=done, remaining=len(queue)-done)
 
 
-def process(items, issues, day, archive, collect, deadline):
+def attention(directory, day):
+    """Match the current private watch to the current digest. Never use a company-name match."""
+    path = Path(directory).parents[4] / "processed" / "sop_v3_latest_session_digest.json"
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_bytes())
+    history = payload.get("research_follow_up", {}).get("review", {}).get("history", {})
+    if (payload.get("run_metadata", {}).get("session_date") != day
+            or history.get("status") != "LOADED"):
+        return {}
+    watch = {q["isin"] for q in history["items"]}
+    seen = defaultdict(set)
+    for row in payload["incoming_evidence"]["bse_announcements"]["rows"]:
+        if row.get("symbol_match") == "ISIN" and row.get("isin") in watch:
+            key = str(row.get("scrip_code", ""))
+            if re.fullmatch(r"[0-9]{6}", key):
+                seen[key].add(row["isin"])
+    return {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
+
+
+def prioritized(items, watch):
+    """Only change retrieval order, retaining all pending tasks and their original tiers."""
+    def order(item):
+        if item["code"] not in watch:
+            return 2
+        relevant = re.search(r"29\s*\(2\)|sast|acquisition|disposal|settlement|clarif|"
+                             r"corrigendum|transcript|revis|insider trading", item.get("subject", ""), re.I)
+        return 0 if relevant else 1
+    return sorted(items, key=order)
+
+
+def process(items, issues, day, archive, collect, deadline, *, watch=None):
     old, since = archive.previous()
     # New installations start with the first live day. Do not backfill historical filings.
     since = since or day
@@ -301,6 +332,8 @@ def process(items, issues, day, archive, collect, deadline):
             counts["reused"] += 1
         else:
             eligible.append(item)
+    if watch:
+        eligible = prioritized(eligible, watch)
     key = datetime.now(IST).strftime("%Y%m%d%H%M%S%f")
     archive.put("plan-" + key + ".json", pack(dict(
         schema=VERSION, day=day, since=since, issues=issues, captured=items, pending=eligible + holds,
@@ -308,7 +341,7 @@ def process(items, issues, day, archive, collect, deadline):
     visited = {}
     failure = None
     for item in eligible:
-        if time.monotonic() + 30 >= deadline:
+        if collect is None or time.monotonic() + 30 >= deadline:
             failure = "Budget"
             break
         if item["url"] in visited and visited[item["url"]] is None:
@@ -360,9 +393,23 @@ def run(directory, day, start, budget):
     if not config:
         raise ValueError("Missing storage")
     store = Archive(GoogleDriveClient(build_drive_service(config), config.root_folder_id))
-    with Browser() as reader:
-        status = process(items, issues, day, store, reader.download, deadline)
+    try:
+        watch = attention(directory, day)
+    except (KeyError, IndexError, OSError, ValueError, AttributeError, TypeError):
+        LOG.warning("TITAN_FILING_WATCH unavailable")
+        watch = {}
+    if time.monotonic() + 50 >= deadline:
+        status = process(items, issues, day, store, None, deadline, watch=watch)
+    else:
+        with Browser() as reader:
+            status = process(items, issues, day, store, reader.download, deadline, watch=watch)
     LOG.warning("TITAN_FILING_STATUS %s", json.dumps(status))
+
+
+def filing_limit(started, observed):
+    """Bound the worker by the 30 minute task deadline with startup and exit headroom."""
+    elapsed = (observed - started).total_seconds()
+    return max(0, min(300, int(1800 - 30 - elapsed))) if elapsed >= 0 else 0
 
 
 def after_sync(job, root, day, started):
@@ -370,9 +417,8 @@ def after_sync(job, root, day, started):
     try:
         if job not in JOBS or day != started.date().isoformat():
             return
-        left = 34 * 60 - (datetime.now(IST) - started).total_seconds()
-        limit = min(300, int(left))
-        if limit < 60:
+        limit = filing_limit(started, datetime.now(IST))
+        if limit < 30:
             LOG.warning("TITAN_FILING_DEFERRED budget")
             return
         directory = root / JOBS[job] / day / "bse_data" / "announcements"

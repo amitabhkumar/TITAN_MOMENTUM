@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from titan.common.nse_sources import WEB_ORIGIN, CA_PATH
 from titan.features.universe import UniverseRegistry
 from titan.ingest.coverage import NineRouteCoverageBuilder
 from titan.ledger.watermarks import WatermarkLedger
@@ -128,6 +129,10 @@ class _PlaywrightContextSession:
         headers: dict[str, str] | None = None,
         timeout: float = 30,
     ) -> _PlaywrightResponse:
+        if url.startswith((WEB_ORIGIN + "/api/etf", WEB_ORIGIN + CA_PATH)):
+            from titan.ingest.reference_browser import visible_response
+            received, body = visible_response(self._context, url)
+            return _PlaywrightResponse(200, body, received)
         # Preserve Chromium's native User-Agent / sec-ch-ua headers so Akamai _abck cookies match
         merged = {
             k: v
@@ -158,44 +163,15 @@ def make_nse_session() -> requests.Session:
 
 @contextmanager
 def _open_live_nse_session() -> Any:
-    """Open a Chromium browser context warmed on nseindia.com, falling back to requests."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except Exception:
-        yield make_nse_session()
-        return
-
-    headless_mode = os.getenv("PLAYWRIGHT_HEADLESS", "false").lower() == "true"
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=headless_mode,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                ],
-            )
-            try:
-                context = browser.new_context()
-                page = context.new_page()
-                page.set_default_timeout(45000)
-                page.goto("https://www.nseindia.com/", wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(2500)
-                try:
-                    page.goto(
-                        "https://www.nseindia.com/market-data/live-equity-market",
-                        wait_until="domcontentloaded",
-                        timeout=30000,
-                    )
-                    page.wait_for_timeout(1500)
-                except Exception:
-                    pass
-                yield _PlaywrightContextSession(context)
-            finally:
-                browser.close()
-    except Exception:
-        yield make_nse_session()
+    """A single visible browser session. Do not replay requests outside the browser."""
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as engine:
+        browser = engine.chromium.launch(headless=False, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        try:
+            context = browser.new_context()
+            yield _PlaywrightContextSession(context)
+        finally:
+            browser.close()
 
 
 def parse_ca_purpose(purpose: str) -> tuple[str, float | None, bool]:
@@ -363,7 +339,8 @@ def fetch_etf_list(
     *,
     uploader: UploaderFn | None = None,
 ) -> dict[str, Any]:
-    url = "https://www.nseindia.com/api/etf"
+    live = isinstance(sess, _PlaywrightContextSession)
+    url = WEB_ORIGIN + "/api/etf" if live else "https://www.nseindia.com/api/etf"
     r = sess.get(url, timeout=30)
     r.raise_for_status()
     payload = r.json()
@@ -409,16 +386,21 @@ def fetch_ca_feed(
     *,
     uploader: UploaderFn | None = None,
 ) -> dict[str, Any]:
+    live = isinstance(sess, _PlaywrightContextSession)
     from_dt = (now_ist - timedelta(days=100)).strftime("%d-%m-%Y")
     to_dt = (now_ist + timedelta(days=14)).strftime("%d-%m-%Y")
     url = (
         f"https://www.nseindia.com/api/corporates-corporateActions"
         f"?index=equities&from_date={from_dt}&to_date={to_dt}"
     )
+    if live:
+        url = WEB_ORIGIN + CA_PATH + url[url.index("?"):]
     r = sess.get(url, timeout=30)
     r.raise_for_status()
+    if live:
+        url = r.url
     items = r.json()
-    if not isinstance(items, list):
+    if not isinstance(items, list) or (live and not items):
         raise RuntimeError("Unexpected NSE corporateActions response format.")
 
     rows: list[dict[str, Any]] = []
@@ -427,7 +409,14 @@ def fetch_ca_feed(
         sym = str(it.get("symbol") or "").strip().upper()
         ex_raw = str(it.get("exDate") or "").strip()
         purpose = str(it.get("subject") or it.get("purpose") or "").strip()
-        if not sym or not ex_raw or ex_raw == "-":
+        if not ex_raw or ex_raw == "-":
+            continue
+        if live and (not sym or not purpose or not _parse_ex_date(ex_raw)):
+            raise ValueError("Incomplete record in NSE equity actions")
+        if live and not ((now_ist.date() - timedelta(days=100)).isoformat() <= _parse_ex_date(ex_raw)
+                         <= (now_ist.date() + timedelta(days=14)).isoformat()):
+            raise ValueError("NSE action outside requested window")
+        if not sym:
             continue
         ca_type, factor, manual_rev = parse_ca_purpose(purpose)
         if ca_type == "other":
@@ -452,6 +441,8 @@ def fetch_ca_feed(
             }
         )
 
+    if live and not rows:
+        raise ValueError("No supported corporate actions in reference window")
     fname = f"ca_feed_{ddmmyyyy}.csv"
     fieldnames = [
         "symbol",
@@ -566,6 +557,8 @@ def run_reference_data_ingest(
                 res = fn()
             except Exception as exc:
                 res = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+            if session is None and name in ("etf_list", "ca_feed"):
+                res["method"] = "NSE_VISIBLE_PAGE"
             results["fetches"][name] = res
 
             finished_ist = datetime.now(IST).isoformat()

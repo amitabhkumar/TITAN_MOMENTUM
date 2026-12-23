@@ -64,9 +64,12 @@ def load_questions(client, cutoff):
             _require(row["kind"] in ("Issuer", "Ownership", "Settlement"))
             seen.add(row["id"])
             questions.append(row)
-        return {"status": "LOADED", "sha256": digest, "parent_sha256": data["parent_sha256"],
+        from titan.pipeline.primary_evidence import collect
+        ledger = {"status": "LOADED", "sha256": digest, "parent_sha256": data["parent_sha256"],
                 "recorded_at": recorded.isoformat(), "published": published.isoformat(),
                 "questions": questions}
+        ledger["primary"] = collect(client, files, ledger, cutoff)
+        return ledger
     except Exception as exc:
         return {"status": "HELD", "reason": type(exc).__name__}
 
@@ -81,7 +84,8 @@ def _follow(ledger, rows, cutoff):
     watch = defaultdict(list)
     for q in ledger["questions"]:
         watch[q["isin"]].append(q)
-    counts = Counter(row.get("news_id") for row in rows)
+    counts = Counter(str(row.get("news_id") or "").strip().casefold() for row in rows)
+    earlier = defaultdict(list)
     found = defaultdict(list)
     invalid = 0
     for row in rows:
@@ -93,9 +97,9 @@ def _follow(ledger, rows, cutoff):
             at = datetime.fromisoformat(row["news_dt"])
             if at.utcoffset() is None:
                 at = at.replace(tzinfo=UTC_OFFSET)
-            if not start < at <= cutoff:
+            if at > cutoff or at.astimezone(UTC_OFFSET).date() < start.astimezone(UTC_OFFSET).date():
                 continue
-            _require(isinstance(key, str) and key and counts[key] == 1 and re.fullmatch(r"\d{6}", row["scrip_code"]))
+            _require(isinstance(key, str) and key.strip() and key == key.strip() and counts[key.casefold()] == 1 and re.fullmatch(r"\d{6}", row["scrip_code"]))
             _require(row.get("symbol_match") == "ISIN" and row.get("exchange") in SERIES)
         except (ValueError, KeyError, TypeError):
             invalid += 1
@@ -103,11 +107,17 @@ def _follow(ledger, rows, cutoff):
         for q in watch[isin]:
             if key.casefold() == q["source"].casefold():
                 continue
-            found[q["id"]].append(key)
-    return {**info, "pending": len(ledger["questions"]), "items": ledger["questions"],
+            (found if at > start else earlier)[q["id"]].append(key)
+    verified = ledger.get("primary") or {}
+    resolved = verified.get("resolved", {})
+    pending = [q for q in ledger["questions"] if q["id"] not in resolved]
+    _require(len(pending) + len(resolved) == len(ledger["questions"]))
+    return {**info, "pending": len(pending), "items": pending,
+            "input_count": len(ledger["questions"]), "resolved_count": len(resolved),
             "new_notice_ids_by_question": dict(found), "ambiguous_rows": invalid,
-            "scope": "Historical follow-up only. Do not add to today's accounting. "
-                     "New notices require source review. No automatic ownership or settlement inference."}
+            "same_day_before_registration": dict(earlier),
+            "scope": "Prior questions only. Match earlier announcements by ID without treating them as new. "
+                     "A notice is a lead only. No access or forecast change."}
 
 
 def _partition(payload):
@@ -328,5 +338,17 @@ def follow_up(payload, staged, ledger, cutoff):
     with ThreadPoolExecutor(max_workers=2) as pool:
         review = pool.submit(_checked, review_pass, payload, ledger or {"status": "NO_INPUT"}, cutoff)
         market = pool.submit(_checked, market_pass, staged, payload)
-        return {"schema": 1, "review": review.result(), "market": market.result(),
+        review_data, market_data = review.result(), market.result()
+        if market_data.get("routes"):
+            from titan.pipeline.reference_checks import reconcile
+            first = market_data["routes"]["1"]
+            series = first["by_venue"].get("NSE", {})
+            first["dated_identity"] = _checked(reconcile, staged, first["price_session"],
+                                                cutoff, series.get("exceptions", {}))
+        evidence = review_data.get("history", {}).get("primary", {})
+        notes = evidence.get("broker_notes", [])
+        if notes and "routes" in market_data:
+            market_data["routes"]["7"] = {"status": "PARTIAL", "original_notes": notes,
+                                           "complete_universe_verified": False}
+        return {"schema": 1, "review": review_data, "market": market_data,
                 "access_clearance": False, "forecast_credit": False, "decisions_issued": 0}
