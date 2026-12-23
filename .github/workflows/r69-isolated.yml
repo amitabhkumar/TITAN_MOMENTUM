@@ -1,0 +1,27 @@
+name: Isolated R69 regression suite
+on:
+  push:
+    branches: [repair/r69-upstox-research]
+    paths: ['.github/workflows/r69-isolated.yml', 'titan/**', 'tests/**']
+permissions:
+  contents: read
+jobs:
+  suite:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: echo "a676be9821d4f2b940e650d0632719ba1d157674958a983841cc58d77a5f7444  titan/pipeline/digest_exporter.py" | sha256sum --check
+      - run: echo "8888bd039e7be397546f3a416dc79bf5e006f14220cb43b92d53622a727b8c66  titan/pipeline/staged_loader.py" | sha256sum --check
+      - run: echo "c263a25f1c2d9deb37d83d9ce0a552f1a19fce83c1b3667aec34e4947edac37c  titan/pipeline/upstox.py" | sha256sum --check
+      - run: echo "9d471aa069eae89305e75f0fe3ca166befdb1c7a1565dec155b0decceac24764  tests/test_upstox.py" | sha256sum --check
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - run: python -B -m pytest -q -p no:cacheprovider
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'

@@ -872,6 +872,10 @@ def export_sop_v3_processed_artifacts(
             digest_payload["late_bse_reference"] = reference_index(
                 staging_dir, digest_payload["nse_session_evidence"], digest_payload["review_register"],
                 report, observed_cutoff)
+        from titan.pipeline.upstox import evidence
+        digest_payload["upstox_evidence"] = evidence(
+            report, digest_payload["review_register"], digest_payload["evidence_tasks"],
+            processed_dir, evening, staged_data)
     _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
