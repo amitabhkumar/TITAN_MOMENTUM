@@ -249,15 +249,28 @@ def _worklist(parent, reviews, current, staged, filings):
 
 def load_parent_research(*, client, parent, raw, receipt, cutoff, target, current, staged):
     """One manifest lookup, at most one download. Fail closed without changing discovery."""
+    fallback = {}
     try:
-        _check(parent.calendar_gate.session_date < target and parent.mode == RunMode.EVENING_DISCOVERY
+        from titan.common.calendar_gate import previous_trading_day
+        _check(parent.calendar_gate.session_date == previous_trading_day(target) and parent.mode == RunMode.EVENING_DISCOVERY
                and parent_frozen_by_cutoff(
             parent, raw, receipt, receipt.json_file_id, cutoff), "unverified parent")
+        _check(len(_index(parent.pending_items, lambda p: p.pending_id))
+               == parent.accounting.pending_items, "incomplete parent")
+        fallback = {"parent_run_id": parent.run_id, "parent_sha256": receipt.json_sha256,
+                    "retain_all_pending": True, "access_clearance": False, "forecast_credit": False,
+                    "carried_open": [p.model_dump(mode="json") for p in parent.pending_items]}
+        from titan.pipeline.session_evidence import digest
+        previous = _obs(parent)
+        fallback["parent_signals"] = {
+            row.event_id: digest(previous[row.event_id].model_dump(mode="json"))
+            for row in parent.pending_items if row.event_id in previous}
+        fallback["parent_deal_links"] = _deal_aliases(parent.pending_items, current.pending_items)
         prefix = f"sop_v3_research_{receipt.json_sha256}_"
         files = [f for f in client.list_files(client.ensure_folder("processed"))
                  if f["name"].startswith(prefix)]
         if not files:
-            return {"status": "NO_REVIEW", "parent_run_id": parent.run_id}
+            return {"status": "NO_REVIEW", **fallback}
         _check(len(files) == 1, "conflicting reviews")
         item = files[0]
         published = _time(item["modifiedTime"])
@@ -290,4 +303,4 @@ def load_parent_research(*, client, parent, raw, receipt, cutoff, target, curren
         }
     except Exception as exc:
         LOG.warning("Parent research rejected (%s). Retain the complete pending queue.", type(exc).__name__)
-        return {"status": "REJECTED", "error_type": type(exc).__name__, "retain_all_pending": True}
+        return {"status": "REJECTED", "error_type": type(exc).__name__, "retain_all_pending": True, **fallback}

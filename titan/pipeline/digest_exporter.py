@@ -860,6 +860,9 @@ def export_sop_v3_processed_artifacts(
             frozen_history.parent_freeze if frozen_history else None, observed_cutoff,
             evening, parent_research,
         )
+        from titan.pipeline.review_register import register
+        digest_payload["review_register"] = register(
+            report, parent_research if not evening else None, digest_payload["nse_session_evidence"])
     _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
