@@ -1,0 +1,350 @@
+"""Post-publication evidence archive. No calls to ranking, access or decision writers."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from datetime import datetime
+from hashlib import md5, sha256
+from io import BytesIO
+import json
+import logging
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+from zipfile import ZipFile, ZIP_STORED
+
+from titan.common.calendar_gate import IST
+from titan.pipeline.bse_triage import classify_bse_notice
+from titan.pipeline.staged_loader import _announcement_public_time
+
+LOG = logging.getLogger(__name__)
+JOBS = {"run-morning": "ingest-morning", "run-evening": "ingest-eod"}
+FILE = re.compile(r"[A-Za-z0-9_-]{1,160}\.pdf", re.I)
+MAX_BYTES = 32 * 1024 * 1024
+VERSION = "TITAN_FILING_ARCHIVE_1"
+
+
+def checksum(data):
+    return sha256(data).hexdigest()
+
+
+def description(data, name):
+    # Google Drive exposes md5Checksum for stored binary objects. SHA-256 binds the readback.
+    return VERSION + ":" + name + ":" + checksum(data) + ":" + md5(data, usedforsecurity=False).hexdigest()
+
+
+def pack(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+
+
+def stamp():
+    return datetime.now(IST).isoformat()
+
+
+def attachment(url):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != "www.bseindia.com" or parts.query or parts.fragment:
+        return ""
+    match = re.fullmatch(r"/xml-data/corpfiling/(?:AttachLive|AttachHis)/([^/]+)", parts.path)
+    if not match or not FILE.fullmatch(match[1]) or url != "https://www.bseindia.com" + parts.path:
+        return ""
+    return match[1]
+
+
+def request_key(item):
+    return checksum(pack([item["news"], item["code"], item["attachment"]]))
+
+
+def merge_rows(rows):
+    """Repeated copies of an ID are eligible only when identity and attachment agree."""
+    grouped = defaultdict(list)
+    for item in rows:
+        grouped[item["news"]].append(item)
+    merged = []
+    for copies in grouped.values():
+        item = dict(copies[-1])
+        if len({request_key(t) for t in copies}) != 1 or any(t["state"] == "Conflict" for t in copies):
+            item.update(state="Conflict", url="")
+        elif any(t["state"] == "Listed" for t in copies):
+            item = next(t for t in reversed(copies) if t["state"] == "Listed")
+        merged.append(item)
+    return sorted(merged, key=lambda t: (t["tier"], t["public"], t["news"]))
+
+
+def read_capture(folder, day, start):
+    """Use only hash-checked official response rows and links in saved page snapshots."""
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    if manifest["dataset"] != "announcements" or manifest["requested_report_date"] != day:
+        raise ValueError("Unexpected capture")
+    started = datetime.fromisoformat(manifest["started_at"])
+    if started < start or started.astimezone(IST).date().isoformat() != day:
+        raise ValueError("Stale capture")
+    if (manifest.get("access_errors") or manifest.get("status") == "ACCESS_BLOCKED"
+            or re.search(r"HTTP (?:401|403|429)\b", str(manifest.get("error", "")))):
+        raise PermissionError("Collection denied")
+    rows, links, issues = [], defaultdict(set), Counter()
+    for receipt in manifest.get("daily_reconciliation", []):
+        observed_day = receipt["date"]
+        if datetime.fromisoformat(observed_day).date().isoformat() != observed_day:
+            raise ValueError("Invalid receipt date")
+        if observed_day > day:
+            raise ValueError("Unexpected future date")
+        if receipt.get("status") != "VALIDATED_DATED_RECORDS":
+            issues["incomplete_day"] += 1
+        for request in receipt.get("requests", []):
+            if request["http_status"] in (401, 403, 429):
+                raise PermissionError("Collection denied")
+            file = request["file"]
+            if request["http_status"] != 200 or not re.fullmatch(
+                re.escape(observed_day) + r"_ann_(?:page|recheck)_\d+(?:_recheck)?\.json", file
+            ):
+                issues["unverified_page"] += 1
+                continue
+            data = (folder / file).read_bytes()
+            if checksum(data) != request["sha256"]:
+                raise ValueError("Invalid page receipt")
+            when = datetime.fromisoformat(request["retrieved_at"])
+            if when < started or when.astimezone(IST).date().isoformat() != day:
+                raise ValueError("Mismatched page time")
+            snapshot = folder / (file[:-5] + "_after_dom.json")
+            if snapshot.is_file():
+                for a in json.loads(snapshot.read_bytes()).get("links", []):
+                    url = a.get("url") or ""
+                    filename = attachment(url)
+                    if filename:
+                        links[filename].add(url)
+            else:
+                issues["no_dom"] += 1
+            for r in json.loads(data)["Table"]:
+                published = _announcement_public_time(r)
+                code = str(r.get("SCRIP_CD") or "").strip()
+                news = str(r.get("NEWSID") or "").strip().lower()
+                if (not published or published.astimezone(IST).date().isoformat() != observed_day
+                        or published > when or not re.fullmatch(r"[a-z0-9_-]{1,100}", news)
+                        or not re.fullmatch(r"[0-9]{6}", code)):
+                    issues["invalid_identity_or_time"] += 1
+                    continue
+                routine, question, _, priority = classify_bse_notice(r)
+                filename = str(r.get("ATTACHMENTNAME") or "").strip()
+                rows.append(dict(news=news, code=code, attachment=filename,
+                                 public=published.astimezone(IST).isoformat(),
+                                 collected=when.isoformat(), page_hash=request["sha256"],
+                                 tier=2 if routine else (0 if priority else 1),
+                                 subject=str(r.get("NEWSSUB") or "")[:500],
+                                 question=question, state="Missing link", url=""))
+    for item in rows:
+        candidates = links.get(item["attachment"], set())
+        if not item["attachment"]:
+            item["state"] = "No attachment shown"
+        elif len(candidates) == 1:
+            item.update(state="Listed", url=next(iter(candidates)))
+        elif len(candidates) > 1:
+            item["state"] = "Ambiguous link"
+    if not manifest.get("daily_reconciliation"):
+        issues["no_pages"] += 1
+    if manifest.get("status") != "VALIDATED_DATED_RECORDS":
+        issues["unverified_capture"] += 1
+    return merge_rows(rows), dict(issues)
+
+
+def evidence(item, raw):
+    """Archive the unaltered PDF, the extraction and a trace. Never emit reviewer approval."""
+    from pypdf import PdfReader
+    if (not isinstance(raw, bytes) or not 10 < len(raw) <= MAX_BYTES
+            or not raw.startswith(b"%PDF-") or b"%%EOF" not in raw[-4096:]):
+        raise ValueError("Malformed or oversized attachment")
+    reader = PdfReader(BytesIO(raw), strict=False)
+    if reader.is_encrypted or not len(reader.pages):
+        raise ValueError("Unreadable PDF")
+    excerpts, sparse = [], []
+    for number, page in enumerate(reader.pages):
+        if number >= 25:
+            break
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            text = ""
+        if len("".join(text.split())) < 80:
+            sparse.append(number + 1)
+        excerpts.append(text[:12000])
+    review = dict(schema=VERSION, row=item, sha256=checksum(raw), bytes=len(raw),
+                  saved_for_review_at=stamp(), pages=len(reader.pages), sparse_pages=sparse,
+                  text_sample_only=True, assessed=False, forecast_credit=False)
+    buf = BytesIO()
+    with ZipFile(buf, "w", ZIP_STORED) as bundle:
+        bundle.writestr("original.pdf", raw)
+        bundle.writestr("receipt.json", pack(review))
+        bundle.writestr("page_text.json", pack(excerpts))
+    return buf.getvalue()
+
+
+class Archive:
+    """Private append-only objects. Drive checksums detect incomplete or conflicting saves."""
+    def __init__(self, drive):
+        self.drive = drive
+        self.folder = drive.ensure_path(["filing_evidence", "bse_v1"])
+        self.files = {}
+        for row in drive.list_files(self.folder):
+            name = row["name"]
+            if name in self.files:
+                raise ValueError("Ambiguous archived object")
+            self.files[name] = row
+
+    def read(self, name):
+        data = self.drive.download_bytes(self.files[name]["id"])
+        if self.files[name].get("description") != description(data, name):
+            raise ValueError("Archive hash mismatch")
+        return data
+
+    def put(self, name, data):
+        if name in self.files:
+            raise ValueError("Overwrite forbidden")
+        metadata = description(data, name)
+        fid, _ = self.drive.create_bytes(self.folder, name, data,
+                                        mimetype="application/zip" if name.endswith(".zip") else "application/json",
+                                        description=metadata)
+        self.files[name] = {"id": fid, "description": metadata}
+        if self.read(name) != data:
+            raise ValueError("Readback mismatch")
+
+    def previous(self):
+        # Snapshots are saved before requests. An interrupted write cannot silently clear the queue.
+        plans = sorted(k for k in self.files if re.fullmatch("plan-[0-9]{20}\\.json", k))
+        if not plans:
+            return [], None
+        state = json.loads(self.read(plans[-1]))
+        if state["schema"] != VERSION:
+            raise ValueError("Unknown plan version")
+        return state["pending"], state["since"]
+
+    def recorded(self, item):
+        name = request_key(item) + ".zip"
+        if name not in self.files:
+            return False
+        info = self.files[name]
+        tag = str(info.get("description") or "").split(":")
+        if (len(tag) == 4 and tag[:2] == [VERSION, name] and re.fullmatch("[a-f0-9]{64}", tag[2])
+                and info.get("md5Checksum") and info["md5Checksum"] == tag[3]
+                and info.get("version") == "1"):
+            return True
+        data = self.read(name)
+        with ZipFile(BytesIO(data)) as bundle:
+            proof = json.loads(bundle.read("receipt.json"))
+            if (proof["schema"] != VERSION or request_key(proof["row"]) != request_key(item)
+                    or proof["sha256"] != checksum(bundle.read("original.pdf"))):
+                raise ValueError("Archived evidence inconsistent")
+        return True
+
+
+def process(items, issues, day, archive, collect, deadline):
+    old, since = archive.previous()
+    # New installations start with the first live day. Do not backfill historical filings.
+    since = since or day
+    if since > day:
+        raise ValueError("Historical job cannot consume future receipts")
+    counts = Counter()
+    eligible, holds = [], []
+    for item in merge_rows(old + items):
+        if item["public"][:10] < since:
+            counts["before_activation"] += 1
+        elif item["state"] != "Listed":
+            counts[item["state"]] += 1
+            if item["state"] != "No attachment shown":
+                holds.append(item)
+        elif not item["attachment"] or attachment(item["url"]) != item["attachment"]:
+            raise ValueError("Archive URL conflict")
+        elif "hold-" + request_key(item) + ".json" in archive.files:
+            counts["document_held"] += 1
+            holds.append(item)
+        elif archive.recorded(item):
+            counts["reused"] += 1
+        else:
+            eligible.append(item)
+    key = datetime.now(IST).strftime("%Y%m%d%H%M%S%f")
+    archive.put("plan-" + key + ".json", pack(dict(
+        schema=VERSION, day=day, since=since, issues=issues, captured=items, pending=eligible + holds,
+        counts=dict(counts), as_of=stamp(), research_complete=False)))
+    visited = {}
+    failure = None
+    for item in eligible:
+        if time.monotonic() + 30 >= deadline:
+            failure = "Budget"
+            break
+        if item["url"] in visited and visited[item["url"]] is None:
+            counts["same_unreadable_url"] += 1
+            continue
+        try:
+            if item["url"] in visited:
+                with ZipFile(BytesIO(archive.read(visited[item["url"]]))) as source:
+                    raw = source.read("original.pdf")
+                counts["shared_url"] += 1
+            else:
+                raw = collect(item["url"])
+        except Exception as exc:
+            failure = type(exc).__name__
+            break
+        if not raw.startswith(b"%PDF-"):
+            failure = "NonPDF"
+            break
+        try:
+            data = evidence(item, raw)
+        except Exception as exc:
+            # Preserve an independent error receipt for malformed or encrypted bodies.
+            memo = dict(schema=VERSION, row=item, reason=type(exc).__name__,
+                        body_hash=checksum(raw), size=len(raw), reviewed=False)
+            archive.put("hold-" + request_key(item) + ".json", pack(memo))
+            counts["document_held"] += 1
+            visited[item["url"]] = None
+            continue
+        # Drive exceptions propagate. Do not make another request following an uncertain upload.
+        archive.put(request_key(item) + ".zip", data)
+        visited[item["url"]] = request_key(item) + ".zip"
+        counts["saved"] += 1
+    result = dict(schema=VERSION, day=day, prior_issues=issues, counts=dict(counts),
+                  remaining=len(eligible)+len(holds)-counts["saved"], stopped=failure,
+                  pending_review=True, forecast_credit=False, finished=stamp())
+    archive.put("status-" + key + ".json", pack(result))
+    return result
+
+
+def run(directory, day, start, budget):
+    from titan.ingest.filing_browser import Browser
+    from titan.storage.gdrive import GDriveConfig, GoogleDriveClient, build_drive_service
+    deadline = time.monotonic() + int(budget)
+    items, issues = read_capture(Path(directory), day, datetime.fromisoformat(start))
+    config = GDriveConfig.from_env()
+    if not config:
+        raise ValueError("Missing storage")
+    store = Archive(GoogleDriveClient(build_drive_service(config), config.root_folder_id))
+    with Browser() as reader:
+        status = process(items, issues, day, store, reader.download, deadline)
+    LOG.warning("TITAN_FILING_STATUS %s", json.dumps(status))
+
+
+def after_sync(job, root, day, started):
+    """Bounded child only after normal publication and durable sync. Never mask original job status."""
+    try:
+        if job not in JOBS or day != started.date().isoformat():
+            return
+        left = 34 * 60 - (datetime.now(IST) - started).total_seconds()
+        limit = min(300, int(left))
+        if limit < 60:
+            LOG.warning("TITAN_FILING_DEFERRED budget")
+            return
+        directory = root / JOBS[job] / day / "bse_data" / "announcements"
+        proc = subprocess.run([sys.executable, "-m", __name__, str(directory), day,
+                               started.isoformat(), str(limit-10)], timeout=limit, check=False)
+        if proc.returncode:
+            LOG.warning("TITAN_FILING_INCOMPLETE worker exit %d", proc.returncode)
+    except Exception as exc:
+        LOG.warning("TITAN_FILING_INCOMPLETE %s", type(exc).__name__)
+
+
+if __name__ == "__main__":
+    try:
+        run(*sys.argv[1:])
+    except Exception as exc:
+        LOG.error("TITAN_FILING_INCOMPLETE %s", type(exc).__name__)
+        sys.exit(1)

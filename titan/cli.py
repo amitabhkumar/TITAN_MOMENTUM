@@ -931,6 +931,10 @@ def dispatch(
     finally:
         if drive_sync is not None:
             drive_sync.sync_up()
+            if job in ("run-evening", "run-morning") and target_date is None and sys.exc_info()[0] is None:
+                from titan.ingest.filing_archive import after_sync
+
+                after_sync(job, staging_dir, session_date, start_ist)
 
 
 def build_parser() -> argparse.ArgumentParser:
