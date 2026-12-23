@@ -876,6 +876,9 @@ def export_sop_v3_processed_artifacts(
         digest_payload["upstox_evidence"] = evidence(
             report, digest_payload["review_register"], digest_payload["evidence_tasks"],
             processed_dir, evening, staged_data)
+        from titan.pipeline.review_followup import follow_up
+        digest_payload["research_follow_up"] = follow_up(
+            digest_payload, staged_data, getattr(staged_data, "open_questions", None), observed_cutoff)
     _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
