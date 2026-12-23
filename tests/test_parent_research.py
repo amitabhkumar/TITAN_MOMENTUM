@@ -220,3 +220,76 @@ def test_incomplete_filing_array_rejected(case):
     _add_filing(case)
     case.doc["supplemental_filings"].clear()
     assert case.check()["retain_all_pending"]
+
+
+def _unknown_filing(case, code="123456", name="Another issuer", news="sample-news"):
+    case.staged.bse_announcement_evidence = {"status": "VERIFIED_EXPORT"}
+    case.staged.bse_announcements = [{"SCRIP_CD": code, "NEWSID": news, "SLONGNAME": name}]
+
+
+def test_unlinked_filing_is_held_separately(case):
+    _unknown_filing(case)
+    out = case.check()
+    work = out["current_worklist"]
+    assert work["unresolved_identity_hold"] and work["reused_ids"] == ["p"]
+    assert work["unmatched_filings"] == [
+        dict(scrip_code="123456", news_id="sample-news", issuer="Another issuer")]
+    assert not out["access_clearance"] and not out["forecast_credit"]
+
+
+def test_unlinked_same_name_reopens_for_identity(case):
+    _unknown_filing(case, name="SAMPLE LTD.")
+    work = case.check()["current_worklist"]
+    assert not work["reused_ids"] and "possible filing" in work["review_required"]["p"]
+
+
+@pytest.mark.parametrize("code,news", [("", "notice"), ("123456", ""), ("bad", "notice")])
+def test_malformed_rows_keep_global_hold(case, code, news):
+    _unknown_filing(case, code=code, news=news)
+    work = case.check()["current_worklist"]
+    assert work["review_required"]["p"] == ["unverified filing identity"]
+
+
+def test_partial_export_keeps_global_hold(case):
+    _unknown_filing(case)
+    case.staged.bse_announcement_evidence = {"status": "PARTIAL"}
+    work = case.check()["current_worklist"]
+    assert not work["reused_ids"] and "unverified disclosure window" in work["review_required"]["p"]
+
+
+def test_known_and_unknown_together(case):
+    _unknown_filing(case)
+    case.staged.bse_announcements.append({"SCRIP_CD": "654321"})
+    case.staged.bse_announcement_listings["654321"] = case.pending.security
+    work = case.check()["current_worklist"]
+    assert len(work["unmatched_filings"]) == 1
+    assert work["review_required"]["p"] == ["filing"]
+
+
+def test_access_review_remains_independent(case):
+    case.entry["target_series"] = "BE"
+    work = case.check()["current_worklist"]
+    assert work["access_only_ids"] == ["p"] and work["review_required"]["p"] == ["check access"]
+
+
+def test_same_disclosure_two_identities():
+    from titan.pipeline.research_updates import _deal_aliases
+    row = NS(source="NSE_BULK_BLOCK_DEALS", source_record_id="2025-01-02/bulk_deals/2",
+             pending_id="old", event_summary="Close changed. bulk_deals #2 Fund BUY 200 units @ 100",
+             security=NS(exchange="NSE", ticker="SAMPLE", isin="INE000000001", series="EQ"))
+    newer = deepcopy(row)
+    newer.pending_id = "fresh"
+    newer.security.isin = "UNRESOLVED:SAMPLE"
+    newer.security.series = "UNKNOWN"
+    newer.event_summary = "Identity uncertain. bulk_deals #2 Fund BUY 200 units @ 100"
+    assert _deal_aliases([row], [newer]) == {"fresh": "old"}
+    assert _deal_aliases([row], [newer, newer]) == {}
+    assert newer.security.series == "UNKNOWN"
+    changed = deepcopy(newer)
+    changed.security.isin = "INE000000002"
+    assert _deal_aliases([row], [changed]) == {}
+    changed = deepcopy(newer)
+    changed.source_record_id = "2025-01-03/bulk_deals/2"
+    assert _deal_aliases([row], [changed]) == {}
+    newer.event_summary += " corrected"
+    assert _deal_aliases([row], [newer]) == {}
