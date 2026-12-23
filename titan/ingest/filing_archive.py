@@ -186,6 +186,61 @@ def evidence(item, raw, *, deferred=False):
     return buf.getvalue()
 
 
+def read_isolated_sources(client):
+    """Discover only a completed attachment subtask. Other verification stages are independent.
+    No partial forecast, access status, old plan or answer can flow into the live queue.
+    """
+    sources = {}
+    for folder in client.list_folders(client.root_folder_id):
+        match = re.fullmatch(r"isolated_R75_([a-f0-9]{7})_([0-9]{8})", folder["name"])
+        if not match:
+            continue
+        key = folder["id"]
+        [result] = [v for v in client.list_files(key) if v["name"] == "Validation.json"]
+        report = json.loads(client.download_bytes(result["id"]))
+        if (report.get("isolated") is not True or report["verdict"][0] is not True
+                or not report["release"].startswith(match.group(1))
+                or report["session"].replace("-", "") != match.group(2)):
+            continue
+        stage = report["attachments"]
+        if stage["remaining"] or stage["stopped"] or stage["forecast_credit"] is not False:
+            continue
+        for part in ("filing_evidence", "bse_v1"):
+            [child] = [v for v in client.list_folders(key) if v["name"] == part]
+            key = child["id"]
+        entries = [v for v in client.list_files(key)
+                   if re.fullmatch(r"[0-9a-f]{64}(?:\.source)?\.zip", v["name"])]
+        if len(entries) != stage["counts"]["saved"]:
+            raise ValueError("Incomplete isolated archive")
+        for entry in entries:
+            token = entry["name"].split(".")[0]
+            if token in sources:
+                raise ValueError("Ambiguous isolated evidence")
+            sources[token] = entry
+    return sources
+
+
+def verified_prior(client, source, item):
+    """An independent readback is required before skipping a previously collected filing."""
+    key = request_key(item)
+    name = source["name"]
+    if name not in (key + ".zip", key + ".source.zip"):
+        raise ValueError("Archive key mismatch")
+    blob = client.download_bytes(source["id"])
+    if source.get("description") != description(blob, name):
+        raise ValueError("Previous filing hash mismatch")
+    with ZipFile(BytesIO(blob)) as z:
+        proof = json.loads(z.read("receipt.json"))
+        original = z.read("original.pdf")
+        if (proof["schema"] != VERSION or request_key(proof["row"]) != key
+                or proof["row"]["url"] != item["url"] or proof["row"]["page_hash"] != item["page_hash"]
+                or proof["forecast_credit"] is not False or proof["assessed"] is not False
+                or len(original) != proof["bytes"] or not original.startswith(b"%PDF-")
+                or not 0 < len(original) <= MAX_BYTES or checksum(original) != proof["sha256"]):
+            raise ValueError("Previous filing differs from the pending request")
+    return True
+
+
 class Archive:
     """Private append-only objects. Drive checksums detect incomplete or conflicting saves."""
     def __init__(self, drive):
@@ -233,7 +288,8 @@ class Archive:
                 raise ValueError("Ambiguous source receipts")
             name = key + ".source.zip"
         if name not in self.files:
-            return False
+            prior = getattr(self, "isolated", {}).get(key)
+            return verified_prior(self.drive, prior, item) if prior else False
         info = self.files[name]
         tag = str(info.get("description") or "").split(":")
         if (len(tag) == 4 and tag[:2] == [VERSION, name] and re.fullmatch("[a-f0-9]{64}", tag[2])
@@ -393,6 +449,7 @@ def run(directory, day, start, budget):
     if not config:
         raise ValueError("Missing storage")
     store = Archive(GoogleDriveClient(build_drive_service(config), config.root_folder_id))
+    store.isolated = read_isolated_sources(store.drive)
     try:
         watch = attention(directory, day)
     except (KeyError, IndexError, OSError, ValueError, AttributeError, TypeError):
