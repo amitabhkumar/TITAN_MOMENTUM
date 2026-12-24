@@ -54,6 +54,9 @@ class PriceCoverageTests(TestCase):
         scan = staged()
         scan.validation.pop("comparison")
         self.assertNotIn(1,ready(scan))
+        self.assertIn(1,ready(scan, prior_price_verified=True))
+        scan.validation["comparison"]="Decrease"
+        self.assertNotIn(1,ready(scan, prior_price_verified=True))
 
     def test_unmatched_primary(self):
         scan = staged()

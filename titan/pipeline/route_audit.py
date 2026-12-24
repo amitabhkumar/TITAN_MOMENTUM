@@ -105,7 +105,7 @@ def valid_price(value, row):
             and same(value.get("change_pct"), (row.close / row.previous_close - 1) * 100))
 
 
-def ready(scan):
+def ready(scan, *, prior_price_verified=False):
     """Compute once per run. Counters, a file download or an upstream flag alone cannot pass."""
     v = scan.validation
     record = v.get('route_checks', {})
@@ -141,7 +141,10 @@ def ready(scan):
         if record['checked'].get(key) != n:
             continue
         if key == '1':
-            if v.get('comparison') not in ('No decrease',):
+            # A complete upstream price audit can lack a separate comparison field.
+            # A new promotion still needs the dated baseline, and any decline always blocks.
+            if v.get('comparison') != 'No decrease' and not (
+                    prior_price_verified and 'comparison' not in v and v.get('status') == 'Matched'):
                 continue
             if not all(valid_price(record['measurements'].get('/'.join(identity(r)), {}).get(key), r)
                        for r in rows):

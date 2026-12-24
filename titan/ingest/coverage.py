@@ -167,7 +167,12 @@ def momentum_route_coverage(routes: list[RouteCoverage], scan: MomentumScan) -> 
     }
     from titan.pipeline.route_audit import ready
     try:
-        eligible = ready(scan)
+        price = [r for r in routes if r.route_id == 1]
+        verified = (len(price) == 1 and price[0].status == RouteStatus.DONE
+                    and all(y.strip() for y in (price[0].source, price[0].window, price[0].scope))
+                    and not price[0].scope.startswith("Planned scope:")
+                    and price[0].window != "Source coverage window unverified")
+        eligible = ready(scan, prior_price_verified=verified)
     except (ArithmeticError, LookupError, TypeError, ValueError, AttributeError):
         eligible = set()
     output = []
