@@ -158,3 +158,33 @@ def test_after_cutoff_and_unrelated_notice():
     answer='Corrected effective date of trading window closure is 1 January 2025'
     assert _answer(q,TICK+' '+answer) is None
     assert _answer(q,'example-123456 '+TICK+' '+answer)==answer
+
+
+def test_independent_source_bytes_are_rechecked():
+    c = packet()
+    get = c.download_bytes
+    primary = c.list_files("processed")[1]["id"]
+    c.download_bytes = lambda key: get(key) + (b" " if key == primary else b"")
+    ledger = load_questions(c, NOW)
+    assert ledger["primary"]["issues"] == ["case1"]
+    assert block_completion(ledger)
+
+
+def test_real_notice_rows_are_used_even_when_unresolved():
+    c = packet()
+    c.list_files("processed").pop()
+    ledger = load_questions(c, NOW)
+    row = dict(isin=TICK, news_id="new-source-id", news_dt=STAMP,
+               scrip_code="123456", symbol_match="ISIN", exchange="NSE")
+    result = _follow(ledger, [row], NOW)
+    assert result["pending"] == 1
+    assert result["same_day_before_registration"] == {"case1":["new-source-id"]}
+
+
+def test_no_market_wide_pass_without_both_venues_and_sources():
+    s = technical()
+    s.sources = []
+    assert not done(s)
+    s = technical()
+    s.validation["unmatched_symbols"] = ["UNMATCHED/EQ"]
+    assert not done(s)
