@@ -160,7 +160,7 @@ def _normal_day(day: date, holidays: dict, specials: set) -> bool:
 
 
 def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
-           result: _Evidence, nse_isins: set[str]):
+           result: _Evidence, nse_isins: set[str], sme=None):
     """Return unambiguous, validated bars keyed by listing; preserve ISIN and series across history."""
     rows = {}
     ambiguous = set()
@@ -186,6 +186,10 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
             for rec in listings:
                 symbols[rec.security.ticker, rec.security.series].append(rec.security)
         data = parse_equity_delivery_csv(prices)
+        if sme:
+            from titan.pipeline.sme_identity import extend
+            extend(symbols, data, sme, result, day)
+            nse_isins.update(sec.isin for group in symbols.values() for sec in group)
     else:
         path = folder / "bse_bhavcopy" / f"BhavCopy_BSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv"
         raw = csv_bytes(_source(path, cutoff, root, result, "bse"))
@@ -495,13 +499,22 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
         day = next_day
         nse_isins = set()
         daily = {}
+        sme = None
+        folder = staged.staging_dir if offset == 0 else eod / str(day)
+        if ("NSE" in open_exchanges and
+                (folder / "nse_reports" / f"sme_bands_complete_{day:%d%m%Y}.csv").is_file()):
+            from titan.pipeline.sme_identity import read
+            try:
+                sme = read(folder, day, cutoff)
+            except _READ_ERRORS + (EOFError,) as exc:
+                result.gaps.append(f"{day} separate SME evidence held ({type(exc).__name__})")
         for exchange in ("NSE", "BSE"):
             if exchange not in open_exchanges:
                 continue
             try:
                 rows, nse_isins = _verified_copy(
                     eod / str(day), archive / exchange / str(day), result,
-                    lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence, nse_isins),
+                    lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence, nse_isins, sme),
                     conflict_at=conflicts.get((str(day), exchange)),
                 )
                 delivery = getattr(staged, "bse_delivery_history", None)

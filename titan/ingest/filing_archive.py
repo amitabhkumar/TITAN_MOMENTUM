@@ -297,6 +297,7 @@ class Archive:
         state = json.loads(self.read(plans[-1]))
         if state["schema"] != VERSION:
             raise ValueError("Unknown plan version")
+        self.case_sources = state.get("case_sources", [])
         return state["pending"], state["since"]
 
     def recorded(self, item):
@@ -369,7 +370,11 @@ def attention(directory, day):
             key = str(row.get("scrip_code", ""))
             if re.fullmatch(r"[0-9]{6}", key):
                 seen[key].add(row["isin"])
-    return {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
+    from titan.pipeline.evidence_intake import Watch
+    verified = payload["incoming_evidence"]["bse_announcements"].get("acquisition") or {}
+    if verified.get("status") != "VERIFIED_EXPORT":
+        return Watch({}, history)
+    return Watch({k: next(iter(v)) for k, v in seen.items() if len(v) == 1}, history)
 
 
 def prioritized(items, watch):
@@ -417,7 +422,11 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
     if watch:
         eligible = prioritized(eligible, watch)
     key = datetime.now(IST).strftime("%Y%m%d%H%M%S%f")
+    from titan.pipeline.evidence_intake import watch_rows
+    carry = watch_rows(getattr(archive, "case_sources", []), items, watch if watch is not None else {},
+                       not issues)
     archive.put("plan-" + key + ".json", pack(dict(
+        case_sources=carry,
         schema=VERSION, day=day, since=since, issues=issues, captured=items, pending=eligible + holds,
         counts=dict(counts), as_of=stamp(), research_complete=False)))
     visited = {}

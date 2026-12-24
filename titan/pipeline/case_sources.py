@@ -133,7 +133,7 @@ def _answer(q, body):
         return matches[0]
 
 
-def _archive_result(client, item, row, q, cutoff):
+def _archive_result(client, item, row, q, cutoff, *, leads=None):
     from pypdf import PdfReader
     from titan.ingest.filing_archive import attachment, description, request_key, VERSION, MAX_BYTES
     when = instant(item["modifiedTime"])
@@ -156,6 +156,9 @@ def _archive_result(client, item, row, q, cutoff):
     reader = PdfReader(BytesIO(pdf))
     check(0 < len(reader.pages) <= 25)
     pages = [p.extract_text() or "" for p in reader.pages]
+    if leads is not None:
+        from titan.pipeline.evidence_intake import qualify
+        leads.append(qualify(q, row, meta, pages))
     check(all(len(p.strip()) >= 80 for p in pages))
     answer = _answer(q, "\n".join(pages))
     if not answer:
@@ -165,62 +168,26 @@ def _archive_result(client, item, row, q, cutoff):
                 published=src["public"], source_locator=src["url"], verified=when.isoformat())
 
 
-def filings(client, ledger, rows, cutoff):
-    """Read only new issuer candidates with matching ISIN and retained archive receipt."""
+def filings(client, ledger, rows, cutoff, bindings=None):
+    """Retain small, source-linked leads separately from independently accepted answers."""
     if not client or ledger.get("status") != "LOADED" or ledger["primary"]["status"] == "SOURCE_HELD":
         return
-    from titan.ingest.filing_archive import request_key
-    start = instant(ledger["recorded_at"])
-    questions = defaultdict(list)
-    for q in ledger["questions"]:
-        if q["kind"]=="Issuer" and q["id"] not in ledger["primary"]["resolved"]:
-            questions[q["isin"]].append(q)
-    counts = Counter(r["news"].lower() for r in rows)
-    candidates = []
-    for r in rows:
-        for q in questions.get(r["isin"], ()):
-            if (not r["news"] or counts[r["news"].lower()]!=1 or q["source"].lower()==r["news"].lower()
-                    or not r["attachment"] or not start < r["public"] <= cutoff):
-                continue
-            candidates.append((q,r))
-    primary = ledger["primary"]
-    primary["issuer_candidates"] = len(candidates)
-    if not candidates:
-        return
-    folder = client.root_folder_id
-    for part in ("filing_evidence","bse_v1"):
-        [folder] = [v["id"] for v in client.list_folders(folder) if v["name"] == part]
-    index = defaultdict(list)
-    for item in client.list_files(folder):
-        if item["name"].endswith((".zip", ".source.zip")):
-            index[item["name"]].append(item)
-    bad, accepted, deferred = set(), [], []
-    for q,r in candidates:
-        key = request_key(r)
-        copies = index[key+".zip"] + index[key+".source.zip"]
-        if len(copies)!=1 or instant(copies[0]["modifiedTime"])>cutoff:
-            deferred.append(r["news"])
-            bad.add(q["id"])
-            continue
-        try:
-            result = _archive_result(client, copies[0], r, q, cutoff)
-            if result:
-                accepted.append(result)
-        except Exception:
-            bad.add(q["id"])
-    primary["missing_or_ambiguous_archives"] = deferred
+    from titan.pipeline.evidence_intake import collect
+    accepted, bad = collect(client, ledger, rows, cutoff, bindings or {}, _archive_result)
     _admit(ledger, accepted, bad)
 
 
 def staged_questions(client, staged, cutoff):
     from titan.pipeline.review_followup import load_questions
     ledger = load_questions(client, cutoff)
-    if (ledger.get("status") != "LOADED" or
-            (staged.bse_announcement_evidence or {}).get("status") != "VERIFIED_EXPORT"):
+    if ledger.get("status") != "LOADED":
         return ledger
     try:
         rows = []
-        for raw in staged.bse_announcements:
+        verified = (getattr(staged, "bse_announcement_evidence", None) or {}).get("status") == "VERIFIED_EXPORT"
+        bindings = {code: sec.isin if sec else None
+                    for code,sec in getattr(staged, "bse_announcement_listings", {}).items()}
+        for raw in (staged.bse_announcements if verified else []):
             code = str(raw.get("SCRIP_CD") or "").strip()
             sec = staged.bse_announcement_listings.get(code)
             if not sec:
@@ -230,7 +197,7 @@ def staged_questions(client, staged, cutoff):
                              subject=str(raw.get("NEWSSUB") or "").strip(),
                              attachment=str(raw.get("ATTACHMENTNAME") or "").strip(),
                              public=at if at.tzinfo else at.replace(tzinfo=IST)))
-        filings(client, ledger, rows, cutoff)
+        filings(client, ledger, rows, cutoff, bindings)
     except Exception as exc:
         ledger["primary"]["archive_hold"] = type(exc).__name__
     return ledger
