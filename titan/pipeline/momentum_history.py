@@ -479,6 +479,16 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                     lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence, nse_isins),
                     conflict_at=conflicts.get((str(day), exchange)),
                 )
+                delivery = getattr(staged, "bse_delivery_history", None)
+                if delivery and exchange == "BSE" and offset <= 20:
+                    from titan.pipeline.bse_delivery import attach
+                    attach(delivery, eod / str(day), day, cutoff, rows)
+                    receipt = delivery["status"][str(day)]
+                    if receipt.get("source"):
+                        result.sources.append(f"BSE delivery {day} sha256={receipt['source']}")
+                    if receipt["state"] != "Matched":
+                        result.gaps.append(f"BSE delivery {day} {receipt['state']}: "
+                                           f"{receipt['matched']}/{receipt['expected']}")
                 daily.update(rows)
             except _READ_ERRORS as exc:
                 result.gaps.append(f"{day} {exchange}: {exc}")

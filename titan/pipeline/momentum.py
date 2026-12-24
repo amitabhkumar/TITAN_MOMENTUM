@@ -103,6 +103,21 @@ def scan_momentum(
             observations.append(observation)
             pending.append(_pending(observation, listing.security, observed_at))
 
+    if getattr(staged, "bse_delivery_history", None):
+        coverage = {}
+        for venue in ("NSE", "BSE"):
+            eligible = [row for row in listings if row.exchange == venue and row.adjustment_verified]
+            numbers = dict(eligible=len(eligible),
+                           delivery=sum(x.delivery_pct is not None for x in eligible),
+                           comparable=sum(x.delivery_vs_20d_mean_ratio is not None for x in eligible))
+            coverage[venue] = numbers
+            if numbers["eligible"] and min(numbers["delivery"], numbers["comparable"]) < numbers["eligible"]:
+                validation["notices"].append(
+                    f"{venue} verified delivery {numbers['delivery']}/{numbers['eligible']}, "
+                    f"20-session comparisons {numbers['comparable']}/{numbers['eligible']}")
+                if validation["status"] == "Matched":
+                    validation["status"] = "Partial"
+        validation["venue_delivery"] = coverage
     gaps = list(history.gaps)
     gaps.extend(validation["notices"])
     if any(verified[k] != n for k, n in validation["matched_counts"].items()):

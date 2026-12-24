@@ -3,6 +3,7 @@ records from a named source, keyed by their previously verified content digests.
 Arbitrary search results, event matches, inferred balances and self-declared booleans
 are never admitted in place of those records. No forecast or access decision."""
 from datetime import datetime
+from decimal import Decimal
 from urllib.parse import urlsplit
 import re
 from hashlib import sha256
@@ -24,6 +25,66 @@ def instant(stamp):
     t = datetime.fromisoformat(stamp)
     check(t.utcoffset() is not None)
     return t
+
+
+def _reconcile_reports(task, reports):
+    check(task['kind'] == 'Ownership' and 0 < len(reports) <= 1000)
+    source = task['original_event'].split('|')
+    original = set(source)
+    check(all((isinstance(r, dict) for r in reports)))
+    check(len(original) == len(source))
+    check(all((isinstance(r['client'], str) and r['client'].strip() for r in reports)))
+    lookup = {r['id']: r for r in reports}
+    check(len(lookup) == len(reports) and original <= lookup.keys())
+    counted = set()
+    aliases = {}
+    extra = []
+    day = task['trade_date']
+    check(datetime.fromisoformat(day).date().isoformat() == day)
+    for key, row in lookup.items():
+        venue = row['venue']
+        check(row['isin'] == task['isin'] and row['matched_original_scope'] == 'True')
+        check(row['side'] in ('BUY', 'SELL') and row['qty'].isdigit() and (int(row['qty']) > 0))
+        check(re.fullmatch('(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:[.][0-9]+)?', row['price']))
+        price = Decimal(row['price'].replace(',', ''))
+        check(price.is_finite() and price > 0)
+        if key in original:
+            check(venue == 'NSE' and row['symbol'] == task['ticker'])
+            check(re.fullmatch(re.escape(day) + '/(block|bulk)_deals/[0-9]+', key))
+        else:
+            check(venue == 'BSE' and row['symbol'] == task['historical_bse_code'])
+            check(re.fullmatch('[0-9]{6}', row['symbol']))
+            check(re.fullmatch(re.escape(day) + '/BSE/bulk/[0-9]+', key))
+            extra.append(key)
+        dest = row['covered_by']
+        check(type(dest) is str)
+        if not dest:
+            check(row['use_once'] == 'True')
+            counted.add(key)
+            continue
+        check(row['use_once'] == 'False' and key in original and (dest in original) and (dest not in aliases.values()))
+        check('/bulk_deals/' in key and '/block_deals/' in dest)
+        target = lookup[dest]
+        check(target['use_once'] == 'True' and (not target['covered_by']))
+        check(all((row[k] == target[k] for k in ('venue', 'isin', 'symbol', 'client', 'side', 'qty', 'price'))))
+        aliases[key] = dest
+
+    # A trade in both sources must be accounted for exactly once.
+    def economics(row):
+        return (row['venue'], row['symbol'], row['client'], row['side'], int(row['qty']), Decimal(row['price'].replace(',', '')))
+    blocks = {economics(lookup[k]) for k in counted if '/block_deals/' in k}
+    check(all((economics(lookup[k]) not in blocks for k in counted if '/bulk_deals/' in k)))
+    checked = set()
+    check(len({p['party'] for p in task['parties']}) == len(task['parties']) > 0)
+    for p in task['parties']:
+        legs = p['source_legs']
+        check(legs and len(legs) == len(set(legs)) and (not set(legs) & checked) and (set(legs) <= counted))
+        check(all((lookup[k]['client'] == p['party'] for k in legs)))
+        for side, field in (('BUY', 'quantity_bought'), ('SELL', 'quantity_sold')):
+            check(type(p[field]) is int and p[field] == sum((int(lookup[k]['qty']) for k in legs if lookup[k]['side'] == side)))
+        checked.update(legs)
+    check(checked == counted and counted == original - set(aliases) | set(extra))
+    return counted
 
 
 def verify(task, record, cutoff):
@@ -51,7 +112,12 @@ def verify(task, record, cutoff):
         parties = {r['party']:r for r in task['parties']}
         check(len(parties) == len(task['parties']) == len(record['positions']) > 0)
         referenced = {leg for party in parties.values() for leg in party["source_legs"]}
-        check(referenced and referenced == set(task["original_event"].split("|")))
+        # The request hash binds the original exchange identifiers AND any
+        # supplementary records. They never replace the required position proof.
+        if "reconciled_reports" in task:
+            check(referenced == _reconcile_reports(task, task["reconciled_reports"]))
+        else:
+            check(referenced and referenced == set(task["original_event"].split("|")))
         for entry in parties.values():
             check(entry["source_legs"] and all(type(entry[k]) is int and entry[k] >= 0
                                               for k in ("quantity_bought", "quantity_sold")))
