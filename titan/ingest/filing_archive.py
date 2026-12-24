@@ -333,6 +333,7 @@ class Archive:
         self.drive = drive
         self.folder = drive.ensure_path(["filing_evidence", "bse_v1"])
         self.files = {}
+        self.sources, self.proofs = {}, {}
         for row in drive.list_files(self.folder):
             name = row["name"]
             if name in self.files:
@@ -343,6 +344,13 @@ class Archive:
         data = self.drive.download_bytes(self.files[name]["id"])
         if self.files[name].get("description") != description(data, name):
             raise ValueError("Archive hash mismatch")
+        if hasattr(self, "proofs") and name.endswith((".zip", ".text.json")):
+            from titan.ingest.research_receipt import capture
+            try:
+                capture(self, name, data)
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                LOG.warning("TITAN_RESEARCH_RECEIPT held invalid source")
+                self.invalid_reviews = True
         return data
 
     def put(self, name, data):
@@ -569,6 +577,13 @@ def run(directory, day, start, budget):
         with Browser() as reader:
             status = process(items, issues, day, store, reader.download, deadline, watch=watch)
     LOG.warning("TITAN_FILING_STATUS %s", json.dumps(status))
+    from titan.ingest.research_receipt import finish
+    if getattr(store, "invalid_reviews", False):
+        LOG.warning("TITAN_RESEARCH_RECEIPT held conflicting readback")
+        return
+    joined = finish(directory, day, store, deadline, stamp())
+    if joined:
+        LOG.warning("TITAN_RESEARCH_RECEIPT %s", json.dumps(joined))
 
 
 def filing_limit(started, observed):

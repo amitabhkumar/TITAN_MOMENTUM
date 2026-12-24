@@ -782,7 +782,7 @@ class GoogleDriveStateSync:
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
             for p in sorted(processed_dir.glob("*.json")):
-                if p.name.startswith(("sop_v3_open_questions_", "sop_v3_admitted_", "sop_v3_primary_")):
+                if p.name.startswith(("sop_v3_review_seed_", "sop_v3_open_questions_", "sop_v3_admitted_", "sop_v3_primary_")):
                     continue  # Private inputs are immutable. Preserve their availability time.
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name == "sop_v3_bse_filing_reviews.json":
                     continue
