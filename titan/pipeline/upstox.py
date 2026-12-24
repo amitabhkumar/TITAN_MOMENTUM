@@ -100,8 +100,15 @@ def plan(report, register, index):
             or digest(register) != index["register_sha"]):
         raise Stop("INDEX")
     live = {p.pending_id: p.security for p in report.pending_items}
-    refs = {r["id"]: r["current"] for r in register["records"]}
-    if len(live) != len(report.pending_items) or len(refs) != len(register["records"]):
+    records = register["records"]
+    refs = {r["id"]: r.get("current") for r in records}
+    active = [v for v in refs.values() if v]
+    # A retained evening question has no current listing. Never quote its ID.
+    if (len(live) != len(report.pending_items) or len(refs) != len(records)
+            or len(active) != len(set(active))
+            or any(not r.get("current") and not (r.get("group") == "Parent only" and r.get("parent"))
+                   for r in records)
+            or any(not refs.get(i) or refs[i] not in live for i in index["technical"])):
         raise Stop("INDEX")
     return {i: (s.exchange, s.isin, s.ticker, s.series)
             for i in index["technical"] for s in [live[refs[i]]]}

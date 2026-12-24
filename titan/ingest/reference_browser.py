@@ -67,13 +67,31 @@ ETF_PAGE = "/market-data/exchange-traded-funds-etf"
 ETF_PANEL = "#market-data-tabs-tabpane-exchange-traded-funds-etf"
 
 
-def _table(header, lines, asof, observed):
+def _prior_edition(asof, observed, morning_session):
+    from titan.common.calendar_gate import (IST, _load_calendar_year_metadata,
+                                            load_exchange_calendar, previous_trading_day)
+    local, stamp = observed.astimezone(IST), asof.astimezone(IST)
+    if (morning_session != local.date().isoformat() or local.hour >= 9 or
+            (stamp.hour, stamp.minute) < (15, 30)):
+        return False
+    covered, provisional = _load_calendar_year_metadata()
+    holidays, special, files = load_exchange_calendar()
+    return bool(files and {local.year, stamp.year} <= covered - provisional
+                and local.weekday() < 5 and stamp.weekday() < 5
+                and not {morning_session, stamp.date().isoformat()} & (set(holidays) | special)
+                and stamp.date().isoformat() == previous_trading_day(morning_session))
+
+
+def _table(header, lines, asof, observed, *, morning_session=None):
     """Read the unfiltered table, including inactive rows. No category or fund guessing."""
     columns = [" ".join(c.split()).upper() for c in header]
     if len(columns) < 4 or columns[:4] != ["SYMBOL", "UNDERLYING ASSET", "CATEGORY", "SUB-CATEGORY"]:
         raise ValueError("Unknown ETF table schema")
-    if not asof or asof > observed or asof.date() != observed.date():
-        raise ValueError("ETF edition is not current")
+    if not asof or asof.utcoffset() is None or observed.utcoffset() is None or asof > observed:
+        raise ValueError("Invalid ETF timestamp")
+    prior = asof.date() != observed.date()
+    if prior and not _prior_edition(asof, observed, morning_session):
+        raise ValueError(f"Unexpected ETF edition {asof.isoformat()} at {observed.isoformat()}")
     rows = []
     totals = 0
     seen = set()
@@ -91,10 +109,11 @@ def _table(header, lines, asof, observed):
         rows.append({"symbol":symbol, "assets":cells[1], "category":cells[2], "subcategory":cells[3]})
     if totals != 1 or not rows:
         raise ValueError("ETF totals or constituents missing")
-    return {"data":rows, "as_of":asof.isoformat(), "raw_count":len(lines)}
+    return {"data":rows, "as_of":asof.isoformat(), "raw_count":len(lines),
+            "edition_scope":"PRIOR_CLOSE_EXCLUSIONS_ONLY" if prior else "SAME_DAY"}
 
 
-def _funds(page):
+def _funds(page, *, morning_session=None):
     from zoneinfo import ZoneInfo
     zone = ZoneInfo("Asia/Kolkata")
     _page(page, ETF_PAGE)
@@ -112,7 +131,7 @@ def _funds(page):
     lines = body.all_inner_texts()
     if body.count() != len(lines) or not all(lines) or panel.locator('[aria-label="Next"]:visible').count():
         raise ValueError("Incomplete or paginated ETF table")
-    payload = _table(header, lines, asof, datetime.now(zone))
+    payload = _table(header, lines, asof, datetime.now(zone), morning_session=morning_session)
     counts = re.findall(r"(?:Advances|Declines|Unchanged)\s+([0-9,]+)", label, re.I)
     if len(counts) != 3 or sum(int(n.replace(",", "")) for n in counts) != len(payload["data"]):
         raise ValueError("ETF market breadth differs from visible constituents")
@@ -125,7 +144,7 @@ def _page(page, path):
         raise PermissionError("NSE reference page unavailable")
 
 
-def visible_response(context, expected):
+def visible_response(context, expected, *, morning_session=None):
     if not _match(expected, expected):
         raise ValueError("Unexpected NSE source")
     page = context.new_page()
@@ -142,7 +161,7 @@ def visible_response(context, expected):
             with page.expect_response(lambda r: _match(r.url, expected), timeout=30000) as event:
                 page.locator("#btn-go-equity-date:visible").click(timeout=5000)
         else:
-            return _funds(page)
+            return _funds(page, morning_session=morning_session)
         reply = event.value
         if reply.status != 200 or reply.request.method != "GET" or reply.request.redirected_from:
             raise PermissionError(f"NSE refused the dated page response ({reply.status})")

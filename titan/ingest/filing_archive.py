@@ -220,6 +220,24 @@ def read_isolated_sources(client):
     return sources
 
 
+class RelistingConflict(ValueError):
+    """Keep a changed filing pending. Integrity errors still stop processing."""
+
+
+def _same_capture_or_relisted(old, item):
+    # A page is a batch, not the identifier of a document. Preserve both page receipts.
+    if old["page_hash"] == item["page_hash"]:
+        return True
+    required = ("news", "code", "attachment", "url", "public", "subject", "tier", "question", "state")
+    if (any(k not in old or k not in item or old[k] != item[k] for k in required)
+            or not item["subject"].strip() or len(item["subject"]) >= 500
+            or item["state"] != "Listed" or attachment(item["url"]) != item["attachment"]
+            or any(not re.fullmatch("[0-9a-f]{64}", x["page_hash"]) for x in (old, item))):
+        return False
+    stamps = [datetime.fromisoformat(v) for v in (old["public"], old["collected"], item["collected"])]
+    return all(t.utcoffset() is not None for t in stamps) and stamps[0] <= stamps[1] <= stamps[2]
+
+
 def verified_prior(client, source, item):
     """An independent readback is required before skipping a previously collected filing."""
     key = request_key(item)
@@ -233,11 +251,12 @@ def verified_prior(client, source, item):
         proof = json.loads(z.read("receipt.json"))
         original = z.read("original.pdf")
         if (proof["schema"] != VERSION or request_key(proof["row"]) != key
-                or proof["row"]["url"] != item["url"] or proof["row"]["page_hash"] != item["page_hash"]
                 or proof["forecast_credit"] is not False or proof["assessed"] is not False
                 or len(original) != proof["bytes"] or not original.startswith(b"%PDF-")
                 or not 0 < len(original) <= MAX_BYTES or checksum(original) != proof["sha256"]):
             raise ValueError("Previous filing differs from the pending request")
+        if proof["row"]["url"] != item["url"] or not _same_capture_or_relisted(proof["row"], item):
+            raise RelistingConflict("Filing changed since the verified receipt")
     return True
 
 
@@ -384,10 +403,17 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
         elif "hold-" + request_key(item) + ".json" in archive.files:
             counts["document_held"] += 1
             holds.append(item)
-        elif archive.recorded(item):
-            counts["reused"] += 1
         else:
-            eligible.append(item)
+            try:
+                known = archive.recorded(item)
+            except RelistingConflict:
+                counts["receipt_conflict"] += 1
+                holds.append(item)
+                continue
+            if known:
+                counts["reused"] += 1
+            else:
+                eligible.append(item)
     if watch:
         eligible = prioritized(eligible, watch)
     key = datetime.now(IST).strftime("%Y%m%d%H%M%S%f")

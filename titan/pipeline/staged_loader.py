@@ -82,6 +82,7 @@ class StagedSessionData:
     sector_memberships: dict[str, list[str]] = field(default_factory=dict)
     sector_issues: list[dict] = field(default_factory=list)
     industry_context: dict = field(default_factory=dict)
+    four_levels: dict = field(default_factory=dict)
     nse_access_comparison: tuple[dict, dict] | None = None
     open_questions: dict | None = None
     market_references: dict = field(default_factory=dict)
