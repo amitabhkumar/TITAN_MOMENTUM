@@ -84,6 +84,10 @@ def assess(row, body, date_floor):
                             "Internal dealing restriction. No separate capital, operating or results decision identified in the notice.",
                             "The eventual results can change the outlook. Their release is a separate event.",
                             "Results not supplied by this notice.", "Check the results announcement and any amended dates.", routine=True)
+        from titan.pipeline.notice_terms import window
+        bounded = window(pages, date_floor, row.get("summary", ""))
+        if bounded:
+            return bounded
         return dict(status="Pending",reason="Confirm window dates, end condition or competing disclosure")
     approved = r"\b(approved|approval was granted|the board has decided|has allotted|board has recommended)\b"
     if match(r"board meeting intimation|intimation of (?:the )?board meeting|prior intimation.{0,25}board",title):
