@@ -700,6 +700,8 @@ def _run_formal_pipeline_job(
             and not closed_discovery and staged_data):
         from titan.pipeline.review_followup import load_questions
         staged_data.open_questions = load_questions(drive_client, observed_cutoff)
+        from titan.pipeline.four_levels import load as load_levels
+        staged_data.four_levels = load_levels(drive_client, staged_data, observed_cutoff)
     digest_path, recall_summary_path = export_sop_v3_processed_artifacts(
         processed_dir=processed_dir,
         report=_final_report,

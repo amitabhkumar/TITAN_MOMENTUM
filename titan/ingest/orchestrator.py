@@ -246,6 +246,7 @@ def _build_default_plan(
                 "NSE_CORPORATE_ACTIONS",
                 9,
                 lambda d: reference_data.run_reference_data_ingest(
+                    morning_session=now_ist.date().isoformat() if explicit_date is None else None,
                     now_ist=now_ist,
                     output_dir=d,
                     watermark_ledger=watermark_ledger,

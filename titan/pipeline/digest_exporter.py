@@ -879,6 +879,14 @@ def export_sop_v3_processed_artifacts(
         from titan.pipeline.review_followup import follow_up
         digest_payload["research_follow_up"] = follow_up(
             digest_payload, staged_data, getattr(staged_data, "open_questions", None), observed_cutoff)
+        from titan.pipeline.filing_continuity import compare
+        digest_payload["filing_continuity"] = compare(digest_payload["triage_summary"])
+        from titan.pipeline.four_levels import context
+        digest_payload["four_levels"] = context(staged_data, digest_payload)
+        # Keep existing readers compatible. This historical field stores the lowest level.
+        if digest_payload["historical_industry"].get("status") == "HISTORICAL_ONLY":
+            digest_payload["historical_industry"] = dict(
+                digest_payload["historical_industry"], industry_field_level="Basic Industry")
     _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---

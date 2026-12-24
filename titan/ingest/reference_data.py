@@ -119,6 +119,8 @@ class _PlaywrightResponse:
 class _PlaywrightContextSession:
     """Adapter exposing .get() backed by an Akamai-warmed Playwright BrowserContext."""
 
+    morning_session: str | None = None
+
     def __init__(self, context: Any) -> None:
         self._context = context
 
@@ -131,7 +133,10 @@ class _PlaywrightContextSession:
     ) -> _PlaywrightResponse:
         if url.startswith((WEB_ORIGIN + "/api/etf", WEB_ORIGIN + CA_PATH)):
             from titan.ingest.reference_browser import visible_response
-            received, body = visible_response(self._context, url)
+            if self.morning_session and url == WEB_ORIGIN + "/api/etf":
+                received, body = visible_response(self._context, url, morning_session=self.morning_session)
+            else:
+                received, body = visible_response(self._context, url)
             return _PlaywrightResponse(200, body, received)
         # Preserve Chromium's native User-Agent / sec-ch-ua headers so Akamai _abck cookies match
         merged = {
@@ -363,6 +368,9 @@ def fetch_etf_list(
     if not rows:
         raise RuntimeError("NSE /api/etf returned 0 rows.")
 
+    prior = live and payload.get("edition_scope") == "PRIOR_CLOSE_EXCLUSIONS_ONLY"
+    if prior:
+        ddmmyyyy = datetime.fromisoformat(payload["as_of"]).strftime("%d%m%Y")
     fname = f"etf_list_{ddmmyyyy}.csv"
     raw = _dicts_to_csv_bytes(rows, ["SYMBOL", "UNDERLYING_SYMBOL", "SECURITY_NAME"])
     out_path = output_dir / fname
@@ -376,7 +384,8 @@ def fetch_etf_list(
         "source_url": url,
     }
     if live and isinstance(payload, dict) and "as_of" in payload:
-        result.update(as_of=payload["as_of"], raw_count=payload["raw_count"])
+        result.update(as_of=payload["as_of"], raw_count=payload["raw_count"],
+                      edition_scope=payload.get("edition_scope", "SAME_DAY"))
     if uploader:
         result["remote_id"] = uploader(fname, raw, "text/csv")
     return result
@@ -512,6 +521,7 @@ def populate_universe_from_equity_l(
 
 def run_reference_data_ingest(
     *,
+    morning_session: str | None = None,
     now_ist: datetime | None = None,
     output_dir: Path = Path("data_local/staging/reference_data"),
     session: requests.Session | None = None,
@@ -546,6 +556,8 @@ def run_reference_data_ingest(
             yield session
         else:
             with _open_live_nse_session() as live_sess:
+                if morning_session and morning_session == today_iso:
+                    live_sess.morning_session = morning_session
                 yield live_sess
 
     with _session_scope() as sess:
@@ -573,7 +585,8 @@ def run_reference_data_ingest(
                 watermark_ledger.record_attempt(
                     feed_map[name],
                     status=feed_status,
-                    new_covered_through_ist=finished_ist if feed_status == RouteStatus.DONE else None,
+                    new_covered_through_ist=(res.get("as_of", finished_ist) if name == "etf_list"
+                                             else finished_ist) if feed_status == RouteStatus.DONE else None,
                     overlap_minutes=30,
                     attempted_at_ist=finished_ist,
                 )
