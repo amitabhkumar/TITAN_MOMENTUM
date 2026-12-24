@@ -164,12 +164,25 @@ def momentum_route_coverage(routes: list[RouteCoverage], scan: MomentumScan) -> 
         3: (("delivery_pct", "delivery_vs_20d_mean_ratio"), "Deliverable-quantity history coverage unverified."),
         4: (("ma50", "ma50_cross", "range20", "range50"), "52-week structure coverage unverified."),
     }
+    from titan.pipeline.route_audit import ready
+    try:
+        eligible = ready(scan)
+    except (ArithmeticError, LookupError, TypeError, ValueError, AttributeError):
+        eligible = set()
     output = []
     for route in routes:
         if route.route_id not in metrics:
             output.append(route)
             continue
         keys, remaining = metrics[route.route_id]
+        checked = (scan.validation.get("route_checks") or {}).get("checked", {})
+        count = checked.get(str(route.route_id), 0)
+        complete = (route.route_id in eligible and count == scan.listing_count
+                    and all(scan.metric_counts.get(k) == scan.listing_count
+                            and not scan.provisional_metric_counts.get(k) for k in keys))
+        if complete:
+            remaining = "All primary listings independently checked for this route."
+        remaining += f" Full checks {count}/{scan.listing_count}."
         if scan.validation:
             remaining += (f" Validation {scan.validation['status']}. "
                           f"Held identities {len(scan.validation['held'])}. "
@@ -180,7 +193,8 @@ def momentum_route_coverage(routes: list[RouteCoverage], scan: MomentumScan) -> 
             for k in keys
         )
         output.append(route.model_copy(update={
-            "status": RouteStatus.PARTIAL if measured else RouteStatus.UNAVAILABLE,
+            "status": RouteStatus.DONE if complete else (
+                RouteStatus.PARTIAL if measured else RouteStatus.UNAVAILABLE),
             "source": f"{route.source}; quantitative scan (see momentum_scan.sources and gaps)",
             "window": (f"Signal session {scan.signal_session or 'unavailable'}, cutoff {scan.cutoff.isoformat()}, "
                        f"observed {scan.observed_at.isoformat()}"),
@@ -198,7 +212,10 @@ def determine_report_completeness(
     SOP-04: COMPLETE requires all 9 routes == Done AND zero consequential pending assessments.
     Any Partial/Unavailable route or consequential pending item forces PRELIMINARY.
     """
-    if len(routes) != 9 or any(r.status != RouteStatus.DONE for r in routes):
+    if (len(routes) != 9 or {r.route_id for r in routes} != set(range(1, 10))
+            or any(r.status != RouteStatus.DONE or not (r.source.strip() and r.window.strip() and r.scope.strip())
+                   or r.window == "Source coverage window unverified" or r.scope.startswith("Planned scope:")
+                   for r in routes)):
         return ReportCompleteness.PRELIMINARY
     if any(p.is_consequential for p in pending_items):
         return ReportCompleteness.PRELIMINARY

@@ -69,6 +69,12 @@ def load_questions(client, cutoff):
                 "recorded_at": recorded.isoformat(), "published": published.isoformat(),
                 "questions": questions}
         ledger["primary"] = collect(client, files, ledger, cutoff)
+        from titan.pipeline.case_sources import independent
+        try:
+            independent(client, files, ledger, cutoff)
+        except Exception as exc:
+            ledger["primary"] = {"status": "SOURCE_HELD", "issues": [], "resolved": {},
+                                 "broker_notes": [], "reason": type(exc).__name__}
         return ledger
     except Exception as exc:
         return {"status": "HELD", "reason": type(exc).__name__}

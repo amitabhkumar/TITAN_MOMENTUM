@@ -118,6 +118,11 @@ def scan_momentum(
                 if validation["status"] == "Matched":
                     validation["status"] = "Partial"
         validation["venue_delivery"] = coverage
+    from titan.pipeline.route_audit import measure
+    try:
+        validation["route_checks"] = measure(history, listings)
+    except (ArithmeticError, LookupError, TypeError, ValueError, AttributeError) as exc:
+        validation["route_checks"] = {"status": "Held", "reason": type(exc).__name__}
     gaps = list(history.gaps)
     gaps.extend(validation["notices"])
     if any(verified[k] != n for k, n in validation["matched_counts"].items()):

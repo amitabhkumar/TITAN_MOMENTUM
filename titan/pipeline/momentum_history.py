@@ -46,10 +46,13 @@ class MomentumHistory:
     unmatched: set[tuple[str, str]] = field(default_factory=set)
     gaps: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
+    reported_values: dict = field(default_factory=dict)
+    annual_dates: list[date] = field(default_factory=list)
 
 
 @dataclass
 class _Evidence:
+    turnover: dict = field(default_factory=dict)
     sources: list[str] = field(default_factory=list)
     hashes: dict[str, str] = field(default_factory=dict)
     gaps: list[str] = field(default_factory=list)
@@ -86,6 +89,10 @@ def _verified_copy(raw_dir: Path, archived_dir: Path | None, result: MomentumHis
         other, other_value = valid[1]
         if evidence.hashes != other.hashes or value != other_value:
             raise ValueError("conflicting verified copies at the same acquisition time")
+    for key, (day, rupees) in evidence.turnover.items():
+        series = result.reported_values.setdefault(key, {})
+        if len(series) < 21:
+            series[day] = rupees
     result.sources.extend(evidence.sources)
     result.gaps.extend(evidence.gaps)
     if raw_dir.name == result.signal_session:
@@ -221,6 +228,12 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
         known_isins[key[:3]].add(sec.isin)
         if not row.validation.is_valid or not validate_ohlcv_bar(bar).is_valid:
             continue
+        # Use the exchange's reported value, without changing the OHLCV input.
+        amount = getattr(row, "turnover_lacs" if exchange == "NSE" else "turnover_value", None)
+        if amount is not None and math.isfinite(amount) and amount >= 0:
+            amount *= 100000 if exchange == "NSE" else 1
+            pair = (day, amount)
+            result.turnover[key] = pair if result.turnover.get(key, pair) == pair else (day, None)
         value = (sec, bar, row.prev_close)
         if key in rows and rows[key] != value:
             ambiguous.add(key)
@@ -458,7 +471,19 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
             special_cache[slot] = rows
         return special_cache[slot]
 
-    result.reference = SourceBook(session_window(signal_day, 51), start, end, source_actions,
+    dates = session_window(signal_day, 51)
+    # No fetch or extension of the restore window. Use an annual comparison
+    # only when both local archives and action windows already span it.
+    boundary = signal_day - timedelta(weeks=52)
+    if start and bse_start and max(start, bse_start) <= boundary:
+        calendar = session_window(signal_day, 270)
+        annual = [d for d in calendar if d >= boundary]
+        if (calendar and calendar[-1] < boundary and annual[:51] == dates and len(annual) > 51
+                and all((eod / str(d)).is_dir() or all((archive / v / str(d)).is_dir()
+                         for v in ("NSE", "BSE")) for d in annual[51:])):
+            dates = annual
+            result.annual_dates = annual
+    result.reference = SourceBook(dates, start, end, source_actions,
                                   bse_start, bse_affected, special_dates, special_cache)
     open_exchanges = {"NSE", "BSE"}
     active = {}
@@ -466,7 +491,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
     cumulative = {}
     truncated = defaultdict(int)
     next_day = signal_day
-    for offset in range(51):
+    for offset in range(max(51, len(dates))):
         day = next_day
         nse_isins = set()
         daily = {}
@@ -539,7 +564,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                 factor = 1.0
                 transition = []
                 if listing.adjustment_verified:
-                    if day < start:
+                    if day < start or (key[0] == "BSE" and bse_start and day < bse_start):
                         truncated["corporate-action coverage boundary"] += 1
                         del active[key]
                         continue
