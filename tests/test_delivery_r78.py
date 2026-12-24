@@ -91,6 +91,32 @@ class TestDelivery(unittest.TestCase):
         with self.assertRaises(ValueError):
             b._previous(path, T)
 
+    def test_seed_arriving_after_cutoff(self):
+        row = b.read_download(self.folder, D, T)
+        raw = gzip.compress(json.dumps(dict(schema=1, scope='BSE_DELIVERY_ONLY',
+                                            days={str(D): row})).encode())
+        class Archive:
+            def ensure_folder(self, name):
+                return name
+
+            def list_files(self, folder):
+                return [dict(name=b.PREFIX + b.digest(raw) + '.json.gz', id='fixture',
+                             modifiedTime=T.isoformat())]
+
+            def download_bytes(self, file_id):
+                return raw
+
+        with self.assertRaises(ValueError):
+            b.seed(Archive(), T.replace(hour=14))
+        self.assertEqual(b.seed(Archive(), T)[0][str(D)]['rows'][K[1]], [12, 3])
+
+    def test_conflicting_sources(self):
+        record = b.read_download(self.folder, D, T)
+        record['source'] = '0' * 64
+        self.data['seed'][str(D)] = record
+        self.assertEqual(self.attach(), 'Held')
+        self.assertIsNone(self.daily[K][1].deliverable_qty)
+
     def test_invalid_seed(self):
         row = b.read_download(self.folder, D, T)
         for qty in (13, -1, True, 1.1):

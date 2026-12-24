@@ -111,7 +111,7 @@ def scan_momentum(
                            delivery=sum(x.delivery_pct is not None for x in eligible),
                            comparable=sum(x.delivery_vs_20d_mean_ratio is not None for x in eligible))
             coverage[venue] = numbers
-            if numbers["eligible"] and min(numbers["delivery"], numbers["comparable"]) < numbers["eligible"]:
+            if not numbers["eligible"] or min(numbers["delivery"], numbers["comparable"]) < numbers["eligible"]:
                 validation["notices"].append(
                     f"{venue} verified delivery {numbers['delivery']}/{numbers['eligible']}, "
                     f"20-session comparisons {numbers['comparable']}/{numbers['eligible']}")
