@@ -94,6 +94,26 @@ def carried(client, index, cutoff, questions, bindings):
     return rows, conflicts
 
 
+def discovery_floor(q, start, sources):
+    """Expand discovery to the underlying event. No change to evidence admission or cutoff."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    source = q["source"].casefold()
+    if q.get("kind") == "Ownership":
+        parts = source.split("|")
+        dates = {p.split("/")[0] for p in parts}
+        if len(dates) == 1 and all(re.fullmatch(r"\d{4}-\d\d-\d\d/(?:bulk|block)_deals/[1-9]\d*", p)
+                                   for p in parts):
+            try:
+                return min(start, datetime.fromisoformat(next(iter(dates))).replace(tzinfo=ZoneInfo("Asia/Kolkata")))
+            except ValueError:
+                return start
+    anchors = {v["public"] for v in sources if v["news"].casefold() == source and v["isin"] == q["isin"]}
+    if len(anchors) == 1:
+        return min(start, next(iter(anchors)))
+    return start
+
+
 def collect(client, ledger, rows, cutoff, bindings, inspect):
     """Receive prior receipts even when a notice is absent from today's export."""
     from titan.ingest.filing_archive import request_key, read_isolated_sources
@@ -105,8 +125,14 @@ def collect(client, ledger, rows, cutoff, bindings, inspect):
     index = archive_index(client)
     prior, conflicts = carried(client, index, cutoff, questions, bindings)
     watched = {q["isin"] for q in questions}
-    rows = [x for x in rows if x["isin"] in watched and start < x["public"] <= cutoff]
-    prior = [x for x in prior if start < x["public"] <= cutoff]
+    sources = [x for x in prior + rows if x["isin"] in watched and x["public"] <= cutoff]
+    floors = {q["id"]: discovery_floor(q, start, sources) for q in questions}
+    def within(x):
+        return x["public"] <= cutoff and any(q["isin"] == x["isin"]
+            and (floors[q["id"]] < x["public"] or
+                 (floors[q["id"]] < start and floors[q["id"]] == x["public"])) for q in questions)
+    rows = [x for x in rows if within(x)]
+    prior = [x for x in prior if within(x)]
     by_news = {}
     counts = Counter(x["news"].casefold() for x in rows)
     for x in prior + rows:
@@ -123,7 +149,8 @@ def collect(client, ledger, rows, cutoff, bindings, inspect):
     candidates = [(q,x) for q in questions for name,x in by_news.items()
                   if q["id"] not in bad and q["isin"] == x["isin"]
                   and q["source"].casefold() != name and x["attachment"]
-                  and start < x["public"] <= cutoff]
+                  and (floors[q["id"]] < x["public"] or
+                       (floors[q["id"]] < start and floors[q["id"]] == x["public"]))]
     primary["issuer_candidates"] = sum(q["kind"]=="Issuer" for q,x in candidates)
     leads, accepted, missing = [], [], []
     fallback = None
@@ -151,7 +178,15 @@ def collect(client, ledger, rows, cutoff, bindings, inspect):
             continue
         try:
             answer = inspect(client, copies[0], x, q, cutoff, leads=leads)
-            if answer:
+            if x["public"] <= start:
+                # Earlier bodies are discovery evidence only. Do not reuse them as a new answer.
+                if answer:
+                    leads.append(dict(id=q["id"], news=x["news"], isin=x["isin"],
+                                      admitted=False, pre_registration=True))
+                elif leads:
+                    leads[-1].update(pre_registration=True, admitted=False, question_hash=digest(q),
+                                     archive_tag=item["description"], reusable=True)
+            elif answer:
                 accepted.append(answer)
             else:
                 leads[-1].update(question_hash=digest(q), archive_tag=item["description"], reusable=True)

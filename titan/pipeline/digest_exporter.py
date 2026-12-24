@@ -892,6 +892,23 @@ def export_sop_v3_processed_artifacts(
         if digest_payload["historical_industry"].get("status") == "HISTORICAL_ONLY":
             digest_payload["historical_industry"] = dict(
                 digest_payload["historical_industry"], industry_field_level="Basic Industry")
+    if digest_payload.get("momentum_scan") and digest_payload.get("triage_summary"):
+        from titan.pipeline.assessment_workflow import technical_queue
+        from titan.pipeline.research_ledger import queue_result
+        try:
+            supplemental = technical_queue(digest_payload)
+            joined = queue_result(digest_payload, supplemental["rows"], [], [])
+            digest_payload["technical_assessments"] = supplemental
+            digest_payload["supplemental_research"] = {
+                "parent": joined["parent"], "counts": joined["counts"],
+                "status": joined["status"], "trade_clearance": False, "forecast_credit": False,
+                "scope": "Technical evidence only. All other pending work retained. Original counts unchanged."
+            }
+        except (ArithmeticError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            digest_payload["supplemental_research"] = {
+                "status": "HELD", "reason": type(exc).__name__, "trade_clearance": False,
+                "forecast_credit": False
+            }
     _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
