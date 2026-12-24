@@ -204,7 +204,9 @@ def retained_batch_keys(client):
             continue
         info = lookup["Collection.json"]
         raw = client.download_bytes(info["id"])
-        if (len(raw) > 4000000 or info.get("version") != "1"
+        if (len(raw) > 4000000 or not info.get("createdTime")
+                or info["createdTime"] != info.get("modifiedTime")
+                or checksum(raw) != info.get("sha256Checksum")
                 or md5(raw, usedforsecurity=False).hexdigest() != info["md5Checksum"]):
             raise ValueError("Changed collection manifest")
         report = json.loads(raw)
@@ -215,7 +217,9 @@ def retained_batch_keys(client):
         for index, batch in enumerate(report["packs"], 1):
             for label, expected in (("pdf",f"PDF{index:03d}.zip"),("text",f"Text{index:03d}.json.gz")):
                 entry = batch[label]
-                if (entry["name"] != expected or lookup[expected].get("version") != "1"
+                if (entry["name"] != expected or not lookup[expected].get("createdTime")
+                        or lookup[expected]["createdTime"] != lookup[expected].get("modifiedTime")
+                        or lookup[expected].get("sha256Checksum") != entry["sha256"]
                         or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
                         or not re.fullmatch("[0-9a-f]{32}", lookup[expected].get("md5Checksum",""))):
                     raise ValueError("Altered batch reference")

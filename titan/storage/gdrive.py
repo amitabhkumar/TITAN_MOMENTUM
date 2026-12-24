@@ -148,7 +148,7 @@ class GoogleDriveClient:
                 self.service.files()
                 .list(
                     q=q,
-                    fields="nextPageToken, files(id, name, webViewLink, modifiedTime, md5Checksum, version, description)",
+                    fields="nextPageToken, files(id, name, webViewLink, createdTime, modifiedTime, md5Checksum, sha256Checksum, version, description)",
                     pageSize=200,
                     pageToken=page_token,
                 )

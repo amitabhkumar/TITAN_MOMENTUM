@@ -127,7 +127,7 @@ class ArchiveTests(TestCase):
 
     def test_receipt_only(self):
         from titan.ingest.filing_archive import retained_batch_keys
-        from hashlib import md5
+        from hashlib import md5, sha256
         import json
         private = Obj(root_folder_id="root",list_folders=lambda _: [
             {"name":"isolated_R84_abcdef0_20240102","id":"test"}])
@@ -137,11 +137,24 @@ class ArchiveTests(TestCase):
         report=dict(release="abcdef0"+"d"*33,started="2024-01-02T09:00:00+05:30",packs=[p],
                     attempted=[key], bad=[])
         data=json.dumps(report).encode()
-        entries=[dict(name=n,version="1",id="entry",md5Checksum=md5(data,usedforsecurity=False).hexdigest())
+        entries=[dict(name=n,version="3",id="entry",md5Checksum=md5(data,usedforsecurity=False).hexdigest(),
+                      createdTime="2024-01-02T06:00:00Z",modifiedTime="2024-01-02T06:00:00Z",
+                      sha256Checksum={"Collection.json":sha256(data).hexdigest(),
+                                      "PDF001.zip":"b"*64,"Text001.json.gz":"c"*64}[n])
                  for n in ("Collection.json","PDF001.zip","Text001.json.gz")]
         private.list_files=lambda _:entries
         private.download_bytes=lambda _:data
         self.assertEqual(retained_batch_keys(private), {key})
-        entries[1]["version"]="2"
+        entries[1]["version"]="4"
+        self.assertEqual(retained_batch_keys(private), {key})
+        entries[1]["sha256Checksum"]="e"*64
+        with self.assertRaises(ValueError):
+            retained_batch_keys(private)
+        entries[1]["sha256Checksum"]="b"*64
+        entries[2]["modifiedTime"]="2024-01-02T06:01:00Z"
+        with self.assertRaises(ValueError):
+            retained_batch_keys(private)
+        entries[2]["modifiedTime"]=entries[2]["createdTime"]
+        entries[0]["sha256Checksum"]="f"*64
         with self.assertRaises(ValueError):
             retained_batch_keys(private)
