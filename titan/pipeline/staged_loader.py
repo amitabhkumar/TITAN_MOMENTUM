@@ -40,6 +40,7 @@ from titan.ingest.nse_market_data import (
 )
 from titan.ingest.reference_data import populate_universe_from_equity_l
 from titan.outcomes.recall import MarketMoverEntry
+from titan.pipeline.price_basis import prior
 from titan.pipeline.weekly import PreCutoffBaselineCandidate
 from titan.storage.eod_history import bundle_paths, session_window, verified_eod_members
 from titan.schemas.momentum import MomentumEvidence
@@ -88,6 +89,9 @@ class StagedSessionData:
     open_questions: dict | None = None
     market_references: dict = field(default_factory=dict)
 
+    price_basis: dict | None = None
+    price_reference_holds: list[dict] = field(default_factory=list)
+
     def nse_row_by_symbol(self) -> dict[str, NseEquityDeliveryRow]:
         """Prefer EQ series when a symbol has multiple series in sec_bhavdata_full."""
         out: dict[str, NseEquityDeliveryRow] = {}
@@ -111,16 +115,11 @@ class StagedSessionData:
         vix = self.indices.get("INDIA VIX")
         sec = self.indices.get(sector_name.upper())
 
-        adv = sum(
-            1
-            for r in self.nse_equity_rows
-            if r.validation.is_valid and r.prev_close and r.bar.close and r.bar.close > r.prev_close
-        )
-        dec = sum(
-            1
-            for r in self.nse_equity_rows
-            if r.validation.is_valid and r.prev_close and r.bar.close and r.bar.close < r.prev_close
-        )
+        comparable = [(r, p) for r in self.nse_equity_rows
+                      if r.validation.is_valid and r.bar.close
+                      and (p := prior(self, "NSE", r)) and p > 0]
+        adv = sum(1 for r, p in comparable if r.bar.close > p)
+        dec = sum(1 for r, p in comparable if r.bar.close < p)
         breadth = f"NSE Advances={adv}, Declines={dec}" if (adv or dec) else "Unavailable"
         vol_summary = (
             f"India VIX {vix.close_value:.2f} ({vix.change_pct:+.2f}%)"
@@ -142,14 +141,10 @@ class StagedSessionData:
                 PeerReturnWindow(
                     peer_ticker=r.symbol,
                     status="Available",
-                    ret_1d_pct=round(((r.bar.close - r.prev_close) / r.prev_close) * 100.0, 2),
+                    ret_1d_pct=round(((r.bar.close - p) / p) * 100.0, 2),
                 )
-                for r in self.nse_equity_rows
-                if r.validation.is_valid
-                and r.prev_close
-                and r.prev_close > 0
-                and r.bar.close is not None
-                and self.symbol_sector_map.get(r.symbol, "").upper() == sector_name.upper()
+                for r, p in comparable
+                if self.symbol_sector_map.get(r.symbol, "").upper() == sector_name.upper()
             ][:3] or [PeerReturnWindow(peer_ticker="UNAVAILABLE", status="Missing")],
             company_vs_sector_explanation="Hydrated from official NSE ind_close_all.",
         )
@@ -178,7 +173,8 @@ class StagedSessionData:
             if isin.startswith("INF"):
                 continue
             evidence = self.momentum_by_listing.get(("NSE", row.symbol, row.series, isin, row.bar.session_date))
-            prev_close = evidence.previous_close if evidence else row.prev_close
+            prev_close = (evidence.previous_close if self.price_basis is None and evidence is not None
+                          else prior(self, "NSE", row, isin))
             if not row.validation.is_valid or prev_close is None or prev_close <= 0:
                 continue
             seen_isins.add(isin)
@@ -201,7 +197,8 @@ class StagedSessionData:
             if not row.isin or row.isin.startswith("INF") or row.isin in seen_isins:
                 continue
             evidence = self.momentum_by_listing.get(("BSE", row.scrip_code, row.series, row.isin, row.bar.session_date))
-            prev_close = evidence.previous_close if evidence else row.prev_close
+            prev_close = (evidence.previous_close if self.price_basis is None and evidence is not None
+                          else prior(self, "BSE", row, row.isin))
             if not row.validation.is_valid or prev_close is None or prev_close <= 0:
                 continue
             seen_isins.add(row.isin)

@@ -15,6 +15,7 @@ from titan.outcomes.recall import MissedMoverRecallReport
 from titan.outcomes.reconcile import OutcomeLedger, OutcomeRecord, summarize_cohort_performance
 from titan.features.universe import is_ordinary_equity
 from titan.pipeline.staged_loader import StagedSessionData
+from titan.pipeline.price_basis import prior
 from titan.render.pdf_delivery import is_delivery_link
 from titan.schemas.sop_v3_models import FreezeRecord, PdfDeliveryState, RunMode, SOP_VERSION_LOCK, TitanRunReport
 from titan.storage.eod_history import session_window
@@ -215,7 +216,7 @@ def _extract_nse_delivery_metrics(staged: StagedSessionData) -> dict[tuple[str, 
             continue
         close = row.bar.close
         volume = row.bar.volume
-        prev_close = row.prev_close
+        prev_close = prior(staged, "NSE", row)
 
         turnover_cr: float | None = None
         if row.turnover_lacs is not None:
@@ -346,6 +347,7 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
     summary = {
         "eligible_unique_equities": len(all_movers),
         "outside_ordinary_equity": excluded,
+        "price_reference_holds": getattr(staged, "price_reference_holds", []),
         "nse_equity_rows": len(staged.nse_equity_rows),
         "bse_equity_rows": len(staged.bse_equity_rows),
         "top_gainers": top_gainers,

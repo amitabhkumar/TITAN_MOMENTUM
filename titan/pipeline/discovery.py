@@ -14,6 +14,7 @@ from titan.features.universe import compute_release_lineage_id
 from titan.pipeline.bse_triage import classify_bse_notice
 from titan.pipeline.filing_reviews import BseFilingReview, eligible_review
 from titan.pipeline.momentum import scan_momentum
+from titan.pipeline.price_basis import bind, response
 from titan.pipeline.deal_evidence import pending_deals
 from titan.pipeline.staged_loader import StagedSessionData
 from titan.schemas.momentum import MomentumScan
@@ -56,7 +57,6 @@ def _resolve_security_and_return(
         sym_u = symbol.strip().upper()
         nse_row = staged.nse_row_by_symbol().get(sym_u)
         if nse_row and nse_row.validation.is_valid and nse_row.prev_close and nse_row.bar.close is not None:
-            ret_pct = round(((nse_row.bar.close - nse_row.prev_close) / nse_row.prev_close) * 100.0, 2)
             # Lookup ISIN from UniverseRegistry
             isin = f"NSE:{sym_u}"
             issuer = sym_u
@@ -77,7 +77,7 @@ def _resolve_security_and_return(
                 segment=segment,
             )
             sector = staged.symbol_sector_map.get(sym_u, "Broad Market")
-            return sec, ret_pct, sector
+            return sec, response(staged, "NSE", nse_row, isin), sector
 
     # 2. Resolve the listing before looking for its own exchange/series price.
     if scrip_code:
@@ -98,7 +98,7 @@ def _resolve_security_and_return(
                 sector = "Broad Market"
             ret_pct = None
             if row and row.validation.is_valid and row.prev_close and row.prev_close > 0 and row.bar.close is not None:
-                ret_pct = round(((row.bar.close - row.prev_close) / row.prev_close) * 100.0, 2)
+                ret_pct = response(staged, sec.exchange, row, sec.isin)
             return sec, ret_pct, sector
 
     return None, None, "Broad Market"
@@ -118,6 +118,31 @@ def run_discovery_triage(
     Triage staged BSE announcements and NSE bulk/block deals into SOP V3.0 buckets
     with strict lineage deduplication, access checks, and max-5 placement caps.
     """
+    # A dated technical observation is its own research item even when the issuer has news.
+    # Without an explicit cutoff a legacy caller cannot establish a point-in-time scan.
+    momentum_scan = None
+    technical_items: list[PendingItem] = []
+    staged.momentum_by_listing.clear()
+    staged.momentum_holds = None
+    staged.price_basis = None
+    staged.price_reference_holds = []
+    if include_momentum and cutoff is not None:
+        momentum_scan, technical_items = scan_momentum(staged, cutoff=cutoff, observed_at=observed_at)
+        staged.momentum_holds = set()
+        for key in momentum_scan.validation["held"]:
+            venue, tail = key.split("/", 1)
+            symbol, series, _ = tail.rsplit("/", 2)
+            staged.momentum_holds.add((venue, symbol, series))
+        for key in momentum_scan.validation["unmatched_symbols"]:
+            symbol, series = key.rsplit("/", 1)
+            staged.momentum_holds.add(("NSE", symbol, series))
+        staged.momentum_by_listing = {
+            (row.exchange, row.ticker, row.series, row.isin, row.signal_session): row
+            for row in momentum_scan.listings
+            if row.adjustment_verified and row.prior_sessions and row.previous_close is not None and row.previous_close > 0
+        }
+        bind(staged, momentum_scan)
+
     bse_events = {}
     bse_row_count = 0
     source_documents = {
@@ -326,28 +351,7 @@ def run_discovery_triage(
         + len(developing_items)
         + len(rejected_thesis_items)
     )
-    # A dated technical observation is its own research item even when the issuer has news.
-    # Without an explicit cutoff a legacy caller cannot establish a point-in-time scan.
-    momentum_scan = None
-    technical_items: list[PendingItem] = []
-    staged.momentum_by_listing.clear()
-    staged.momentum_holds = None
-    if include_momentum and cutoff is not None:
-        momentum_scan, technical_items = scan_momentum(staged, cutoff=cutoff, observed_at=observed_at)
-        staged.momentum_holds = set()
-        for key in momentum_scan.validation["held"]:
-            venue, tail = key.split("/", 1)
-            symbol, series, _ = tail.rsplit("/", 2)
-            staged.momentum_holds.add((venue, symbol, series))
-        for key in momentum_scan.validation["unmatched_symbols"]:
-            symbol, series = key.rsplit("/", 1)
-            staged.momentum_holds.add(("NSE", symbol, series))
-        staged.momentum_by_listing = {
-            (row.exchange, row.ticker, row.series, row.isin, row.signal_session): row
-            for row in momentum_scan.listings
-            if row.adjustment_verified and row.prior_sessions and row.previous_close is not None and row.previous_close > 0
-        }
-        pending_items.extend(technical_items)
+    pending_items.extend(technical_items)
     accounting = UniqueItemAccounting(
         raw_items=bse_row_count + len(staged.nse_deals) + len(technical_items),
         unique_items=len(routine_items) + assessed_total + len(pending_items),
