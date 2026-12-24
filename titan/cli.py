@@ -427,6 +427,9 @@ def _run_formal_pipeline_job(
             )
             if staged_data.sector_issues and sector_route.status == RouteStatus.DONE:
                 sector_route.status = RouteStatus.PARTIAL
+        if gate.is_trading_day and not closed_discovery:
+            from titan.pipeline.bse_delivery import prepare as prepare_delivery
+            staged_data.bse_delivery_history = prepare_delivery(drive_client, staging_dir, observed_cutoff)
         triage = run_discovery_triage(
             staged_data, session_date=session_date, run_id=run_id,
             reviews=load_bse_filing_reviews(staging_dir.parent / "processed"),

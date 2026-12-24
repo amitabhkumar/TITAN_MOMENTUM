@@ -883,6 +883,9 @@ def export_sop_v3_processed_artifacts(
         digest_payload["filing_continuity"] = compare(digest_payload["triage_summary"])
         from titan.pipeline.four_levels import context
         digest_payload["four_levels"] = context(staged_data, digest_payload)
+        if getattr(staged_data, "bse_delivery_history", None):
+            from titan.pipeline.bse_delivery import export as export_delivery
+            digest_payload["bse_delivery_history"] = export_delivery(staged_data.bse_delivery_history)
         # Keep existing readers compatible. This historical field stores the lowest level.
         if digest_payload["historical_industry"].get("status") == "HISTORICAL_ONLY":
             digest_payload["historical_industry"] = dict(
