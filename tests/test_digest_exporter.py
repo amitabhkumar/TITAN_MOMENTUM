@@ -284,6 +284,48 @@ def test_evening_pipeline_runs_sop17_recall_and_populates_market_movers(tmp_path
     staging_dir = tmp_path / "staging"
     _seed_staged_eod(staging_dir, "2026-12-04")
 
+    # Real comparison needs two dated bars and their receipts. Keep the
+    # existing one-day BSE sample in the fixture as an unverified control.
+    import hashlib
+    market = staging_dir / "ingest-eod"
+    latest = market / "2026-12-04"
+    prior = market / "2026-12-03"
+    (prior / "nse_market_data").mkdir(parents=True)
+    (prior / "reference_data").mkdir()
+    previous = prior / "nse_market_data" / "sec_bhavdata_full_03122026.csv"
+    current = latest / "nse_market_data" / "sec_bhavdata_full_04122026.csv"
+    previous.write_text(
+        current.read_text().splitlines()[0] + "\n"
+        "RELIANCE,EQ,03-Dec-2026,1290,1295,1310,1280,1300,10000,130,200,4000,40\n",
+        encoding="utf-8",
+    )
+    (prior / "reference_data" / "EQUITY_L.csv").write_bytes(
+        (latest / "reference_data" / "EQUITY_L.csv").read_bytes()
+    )
+
+    def receipt(p, status="ok"):
+        return dict(file=p.name, sha256=hashlib.sha256(p.read_bytes()).hexdigest(), status=status)
+
+    for day, path in [(prior, previous), (latest, current)]:
+        stamp = day.name + "T16:00:00+05:30"
+        (day / "ingest_summary.json").write_text(json.dumps(
+            dict(job="ingest-eod", date_tag=day.name, finished_at_ist=stamp, steps={})
+        ))
+        (path.parent / "manifest.json").write_text(json.dumps(dict(
+            finished_at=stamp, report_date=day.name, datasets=[receipt(path, "VALIDATED_DATED_CSV")]
+        )))
+        ref = day / "reference_data"
+        fetches = dict(equity_l=receipt(ref / "EQUITY_L.csv"))
+        if day == latest:
+            feed = ref / "ca_feed_04122026.csv"
+            feed.write_text("symbol,isin,ca_type,ex_date,price_factor,needs_manual_review,purpose\n")
+            fetches["ca_feed"] = dict(receipt(feed), source_url=(
+                "https://www.nseindia.com/api/corporates-corporateActions"
+                "?index=equities&from_date=01-09-2026&to_date=10-12-2026"))
+        (ref / "fetch_reference_data_summary.json").write_text(json.dumps(
+            dict(generated_at_ist=stamp, fetches=fetches)
+        ))
+
     rc = _run_formal_pipeline_job(
         "pipeline-evening",
         "2026-12-04",
@@ -303,6 +345,8 @@ def test_evening_pipeline_runs_sop17_recall_and_populates_market_movers(tmp_path
     digest = json.loads((tmp_path / "processed" / DIGEST_FILENAME).read_text(encoding="utf-8"))
     assert digest["market_movers"]["eligible_unique_equities"] > 0
     assert len(digest["market_movers"]["top_gainers"]) > 0
+    assert [m["symbol"] for m in digest["market_movers"]["top_gainers"]] == ["RELIANCE"]
+    assert digest["market_movers"]["top_gainers"][0]["return_pct"] == 5.0
 
     recall = json.loads((tmp_path / "processed" / RECALL_SUMMARY_FILENAME).read_text(encoding="utf-8"))
     assert recall["recall_status"] == "AVAILABLE"
