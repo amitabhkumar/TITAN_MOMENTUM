@@ -1,0 +1,135 @@
+"""Verify discovery coverage separately from decisions, access and outcomes."""
+from collections import Counter
+from datetime import date, timedelta
+from hashlib import sha256
+from math import fsum, isfinite
+import json
+import re
+
+from titan.pipeline.scan_validation import identity, reference, same
+
+
+def fingerprint(rows):
+    # Include the actual metric values, listing date and security identity.
+    data = [r.model_dump() for r in sorted(rows, key=identity)]
+    return sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def turnover20(values, bars):
+    if len(bars) < 21:
+        return None
+    amounts = []
+    for bar in bars[:21]:
+        money = values.get(bar.day)
+        if not isinstance(money, (int, float)) or not isfinite(money) or money <= 0 or bar.volume <= 0:
+            return None
+        # Rupees, allowing exchange field rounding and integer share adjustments.
+        margin = 501 + bar.high
+        if not bar.low * bar.volume - margin <= money <= bar.high * bar.volume + margin:
+            return None
+        amounts.append(money)
+    return amounts[0] * 20 / fsum(amounts[1:])
+
+
+def inspect_listing(bars, row, turnover, annual):
+    """SourceBook.window supplies independent adjusted quotes, newest first."""
+    values = {}
+    if not bars or not row.adjustment_verified or row.signal_session != str(bars[0].day):
+        return values
+    expected = reference(bars)
+    if any(not same(getattr(row, name), value) for name, value in expected.items()):
+        return values
+    bar = bars[0]
+    if bar.volume <= 0 or not 0 < bar.low <= bar.close <= bar.high:
+        return values
+    ratio = turnover20(turnover, bars)
+    if ratio is not None and row.rvol20 is not None and row.volume_20d_high is not None:
+        values['2'] = {'reported_value_ratio20': ratio}
+    if (len(bars) >= 21 and all(b.delivery is not None and 0 <= b.delivery <= b.volume
+                                for b in bars[:21]) and row.delivery_pct is not None
+            and row.delivery_vs_20d_mean_ratio is not None):
+        values['3'] = {'delivery_pct': row.delivery_pct, 'quantity_ratio20': row.delivery_vs_20d_mean_ratio}
+    if (len(bars) >= 51 and row.ma50 is not None and row.ma50_cross is not None and
+            all(getattr(row, f'{name}_{n}d') is not None for n in (20, 50)
+                for name in ('breakout', 'breakdown'))):
+        high = max(b.high for b in bars[1:])
+        annual_ok = (annual and len(annual) >= 51 and (bar.day-annual[-1]).days >= 357 and [b.day for b in bars] == annual
+                     and annual[-1] >= bar.day - timedelta(weeks=52))
+        values['structure'] = dict(ma20=fsum(b.close for b in bars[:20])/20,
+                                   close_location=None if bar.high == bar.low else
+                                   (bar.close - bar.low)/(bar.high-bar.low),
+                                   prior_sessions=len(bars)-1, prior_high=high)
+        if annual_ok:
+            values['4'] = {'prior_high_52w': high, 'breakout_52w': bar.close > high}
+    return values
+
+
+def measure(history, listings):
+    book = history.reference
+    if book is None or not listings:
+        return {'status': 'No reference'}
+    counts = Counter()
+    stats = {}
+    expected = set(book.series)
+    for row in listings:
+        key = identity(row)
+        if key not in book.verified or not row.adjustment_verified:
+            continue
+        bars = book.window(key)
+        if ([b.day for b in bars] != list(book.dates[:len(bars)]) or not bars
+                or bars[0].day.isoformat() != history.signal_session):
+            continue
+        result = inspect_listing(bars, row, history.reported_values.get(key, {}), history.annual_dates)
+        counts.update(result.keys())
+        # Retain actual measurements for review, without adding signals.
+        if result:
+            stats['/'.join(key)] = result
+    return dict(status='Measured', session=history.signal_session, universe=len(expected),
+                all_keys=expected == set(map(identity, listings)) and len(expected)==len(listings),
+                fingerprint=fingerprint(listings), checked=dict(counts),
+                annual_prior_sessions=max(0, len(history.annual_dates)-1), measurements=stats)
+
+
+def ready(scan):
+    """Compute once per run. Counters, a file download or an upstream flag alone cannot pass."""
+    v = scan.validation
+    record = v.get('route_checks', {})
+    rows = scan.listings
+    n = len(rows)
+    if not n or not scan.signal_session or not record or record.get('status') != 'Measured':
+        return set()
+    if not (scan.observed_at.utcoffset() is not None and scan.cutoff.utcoffset() is not None
+            and scan.observed_at >= scan.cutoff and date.fromisoformat(scan.signal_session) <= scan.cutoff.date()
+            and record['session'] == v['signal_session'] == scan.signal_session
+            and record['all_keys'] and record['universe'] == v['expected_primary'] == v['supplied']
+            == v['verified'] == scan.listing_count == scan.adjustment_verified_count == n
+            and not (v['held'] or v['unmatched_symbols'] or v['provisional'] or v.get('previous_only'))
+            and v.get('comparison') != 'Decrease' and not v.get('declines')
+            and set(r.exchange for r in rows) == {'NSE', 'BSE'}
+            and len({r.isin for r in rows}) == n
+            and all(r.signal_session == scan.signal_session and r.adjustment_verified and r.prior_sessions > 0
+                    and re.fullmatch('IN[A-Z0-9]{9}[0-9]',r.isin) for r in rows)
+            and record['fingerprint'] == fingerprint(rows)):
+        return set()
+    # A delivery notice does not erase verified turnover or price data.
+    def delivery_gap(s):
+        return s.startswith(('BSE delivery ', 'BSE verified delivery ', 'NSE verified delivery '))
+    if (v.get('status') not in ('Matched','Partial') or any(not delivery_gap(g)
+            for g in scan.gaps + v['notices'] if g != 'NSE adjustment coverage is limited to the dated equity corporate-action feed.')):
+        return set()
+    if not scan.sources or not all(any(name in s and re.search(r'sha256=[0-9a-f]{64}', s)
+                                   for s in scan.sources) for name in
+                                  ('sec_bhavdata_full_', 'BhavCopy_BSE_', 'ca_feed_', 'corporate_actions.csv')):
+        return set()
+    result = set()
+    for key in ('2','3','4'):
+        if record['checked'].get(key) != n:
+            continue
+        if key == '3' and (any(delivery_gap(g) for g in scan.gaps + v['notices'])
+                           or not any(s.startswith('BSE delivery ') and 'sha256=' in s for s in scan.sources)):
+            continue
+        if key == '4' and record['annual_prior_sessions'] < 50:
+            continue
+        if all(key in record['measurements'].get('/'.join(identity(r)), {}) for r in rows):
+            result.add(int(key))
+    return result

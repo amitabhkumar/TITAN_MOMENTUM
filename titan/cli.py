@@ -450,6 +450,12 @@ def _run_formal_pipeline_job(
                 event_route.status = RouteStatus.PARTIAL
             event_route.source += " | BSE filings: " + filings.get("reason", "No staged announcement evidence.")
         completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
+        if gate.is_trading_day:
+            from titan.pipeline.case_sources import staged_questions, block_completion
+            staged_data.open_questions = staged_questions(drive_client, staged_data, observed_cutoff)
+            if drive_client is not None and block_completion(staged_data.open_questions):
+                completeness = ReportCompleteness.PRELIMINARY
+                history_notes.append("Carried questions still require verified primary evidence. See research follow-up.")
         if staged_data.price_load_errors:
             completeness = ReportCompleteness.PRELIMINARY
         logger.info(
@@ -701,8 +707,6 @@ def _run_formal_pipeline_job(
         staged_data.industry_context = historical_context(drive_client, staged_data, observed_cutoff)
     if (mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY)
             and not closed_discovery and staged_data):
-        from titan.pipeline.review_followup import load_questions
-        staged_data.open_questions = load_questions(drive_client, observed_cutoff)
         from titan.pipeline.four_levels import load as load_levels
         staged_data.four_levels = load_levels(drive_client, staged_data, observed_cutoff)
     digest_path, recall_summary_path = export_sop_v3_processed_artifacts(
