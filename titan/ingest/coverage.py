@@ -160,6 +160,7 @@ class NineRouteCoverageBuilder:
 def momentum_route_coverage(routes: list[RouteCoverage], scan: MomentumScan) -> list[RouteCoverage]:
     """Replace ingest-only status with what the independent technical scan measured."""
     metrics = {
+        1: ((), "Same-listing close comparison incomplete."),
         2: (("rvol20", "volume20_high"), "Abnormal turnover coverage unverified."),
         3: (("delivery_pct", "delivery_vs_20d_mean_ratio"), "Deliverable-quantity history coverage unverified."),
         4: (("ma50", "ma50_cross", "range20", "range50"), "52-week structure coverage unverified."),
@@ -188,10 +189,18 @@ def momentum_route_coverage(routes: list[RouteCoverage], scan: MomentumScan) -> 
                           f"Held identities {len(scan.validation['held'])}. "
                           f"Coverage comparison {scan.validation.get('comparison', 'Unavailable')}.")
         measured = any(scan.metric_counts.get(k, 0) or scan.provisional_metric_counts.get(k, 0) for k in keys)
+        if route.route_id == 1:
+            measured = count > 0 or route.status in (RouteStatus.PARTIAL, RouteStatus.DONE)
+            complete = (complete and route.status != RouteStatus.UNAVAILABLE
+                        and bool(route.source.strip()) and bool(route.window.strip()))
+            if not complete:
+                remaining = f"Same-listing checks {count}/{scan.listing_count}. Universe or baseline unverified."
         counts = ", ".join(
             f"{k}={scan.metric_counts.get(k, 0)}/{scan.provisional_metric_counts.get(k, 0)}"
             for k in keys
         )
+        if route.route_id == 1:
+            counts = f"comparable closes={count}"
         output.append(route.model_copy(update={
             "status": RouteStatus.DONE if complete else (
                 RouteStatus.PARTIAL if measured else RouteStatus.UNAVAILABLE),

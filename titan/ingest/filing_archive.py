@@ -165,6 +165,68 @@ def sample(reader):
     return excerpts, sparse
 
 
+def body_review(item, excerpts, count, sparse):
+    """A bounded review of complete text only. Independent of source admission and decisions."""
+    result = dict(status="Pending", forecast_credit=False, trade_clearance=False)
+    if not count or len(excerpts) != count or sparse or any(len(p) >= 12000 for p in excerpts):
+        return result
+    try:
+        from titan.pipeline.filing_review import assess
+        header = dict(item, isin="", summary="")
+        if (not header.get("subject") or not header.get("public") or len(header["subject"]) >= 500
+                or not re.fullmatch(r"[0-9]{6}", header["code"])):
+            return result
+        review = assess(header, dict(count=count, complete=True,
+                        pages=[" ".join(p.split()) for p in excerpts]), item["public"])
+        if review.get("status") == "Routine":
+            result.update(review)
+        elif review.get("status") == "Assessed":
+            result.update(reason="Link market response before completing issuer assessment", finding=review)
+    except (KeyError, ValueError, TypeError, AttributeError, IndexError, ArithmeticError):
+        result.update(reason="Unverified body context")
+    return result
+
+
+def retained_batch_keys(client):
+    """Locate previous collections for duplicate prevention only. No answers are imported."""
+    keys = set()
+    for folder in client.list_folders(client.root_folder_id):
+        hit = re.fullmatch(r"isolated_R84_([a-f0-9]{7})_([0-9]{8})", folder["name"])
+        if not hit:
+            continue
+        objects = client.list_files(folder["id"])
+        lookup = {item["name"]: item for item in objects}
+        if len(lookup) != len(objects):
+            raise ValueError("Ambiguous private batch")
+        if "Collection.json" not in lookup:
+            if any(re.fullmatch(r"PDF[0-9]+[.]zip", v) for v in lookup):
+                raise ValueError("Collection not finalized")
+            continue
+        info = lookup["Collection.json"]
+        raw = client.download_bytes(info["id"])
+        if (len(raw) > 4000000 or info.get("version") != "1"
+                or md5(raw, usedforsecurity=False).hexdigest() != info["md5Checksum"]):
+            raise ValueError("Changed collection manifest")
+        report = json.loads(raw)
+        if (not re.fullmatch(hit[1]+r"[a-f0-9]{33}",report["release"])
+                or datetime.fromisoformat(report["started"]).strftime("%Y%m%d") != hit[2]):
+            raise ValueError("Mismatched collection")
+        seen = []
+        for index, batch in enumerate(report["packs"], 1):
+            for label, expected in (("pdf",f"PDF{index:03d}.zip"),("text",f"Text{index:03d}.json.gz")):
+                entry = batch[label]
+                if (entry["name"] != expected or lookup[expected].get("version") != "1"
+                        or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
+                        or not re.fullmatch("[0-9a-f]{32}", lookup[expected].get("md5Checksum",""))):
+                    raise ValueError("Altered batch reference")
+            seen.extend(batch["keys"])
+        if (len(set(seen))!=len(seen) or seen+report["bad"] != report["attempted"]
+                or not all(re.fullmatch("[a-f0-9]{64}", key) for key in seen)):
+            raise ValueError("Invalid batch keys")
+        keys.update(seen)
+    return keys
+
+
 def evidence(item, raw, *, deferred=False):
     """Archive the unaltered PDF, the extraction and a trace. Never emit reviewer approval."""
     from pypdf import PdfReader
@@ -178,6 +240,7 @@ def evidence(item, raw, *, deferred=False):
     review = dict(schema=VERSION, row=item, sha256=checksum(raw), bytes=len(raw),
                   saved_for_review_at=stamp(), pages=len(reader.pages), sparse_pages=sparse,
                   text_deferred=deferred, text_sample_only=True, assessed=False, forecast_credit=False)
+    review["supplemental_review"] = body_review(item, excerpts, len(reader.pages), sparse)
     buf = BytesIO()
     with ZipFile(buf, "w", ZIP_STORED) as bundle:
         bundle.writestr("original.pdf", raw)
@@ -348,6 +411,7 @@ def finish_text(archive, deadline, stopped):
         archive.put(key + ".text.json", pack(dict(
             schema=VERSION, key=key, sha256=proof["sha256"], pages=proof["pages"],
             page_text=excerpts, sparse_pages=sparse, text_sample_only=True,
+            supplemental_review=body_review(proof["row"], excerpts, proof["pages"], sparse),
             assessed=False, forecast_credit=False, extracted_at=stamp())))
         done += 1
     return dict(saved=done, remaining=len(queue)-done)
@@ -405,6 +469,10 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                 holds.append(item)
         elif not item["attachment"] or attachment(item["url"]) != item["attachment"]:
             raise ValueError("Archive URL conflict")
+        elif request_key(item) in getattr(archive, "batch_keys", set()):
+            # A retained key prevents a repeat fetch. A new assessment still needs the verified body.
+            counts["retained_for_review"] += 1
+            holds.append(item)
         elif "hold-" + request_key(item) + ".json" in archive.files:
             counts["document_held"] += 1
             holds.append(item)
@@ -485,6 +553,7 @@ def run(directory, day, start, budget):
         raise ValueError("Missing storage")
     store = Archive(GoogleDriveClient(build_drive_service(config), config.root_folder_id))
     store.isolated = read_isolated_sources(store.drive)
+    store.batch_keys = retained_batch_keys(store.drive)
     try:
         watch = attention(directory, day)
     except (KeyError, IndexError, OSError, ValueError, AttributeError, TypeError):

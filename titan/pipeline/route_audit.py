@@ -42,6 +42,12 @@ def inspect_listing(bars, row, turnover, annual):
     bar = bars[0]
     if bar.volume <= 0 or not 0 < bar.low <= bar.close <= bar.high:
         return values
+    # Never substitute an issue price, zero, stale close or a different listing.
+    from titan.pipeline.scan_validation import linked
+    if (len(bars) > 1 and bars[1].day < bar.day and bars[1].volume > 0
+            and linked(getattr(bar, "previous", None), bars[1].close) and linked(row.previous_close, bars[1].close)):
+        values["1"] = dict(prior_session=str(bars[1].day), close=bar.close,
+                           prior_close=bars[1].close, change_pct=(bar.close / bars[1].close - 1) * 100)
     ratio = turnover20(turnover, bars)
     if ratio is not None and row.rvol20 is not None and row.volume_20d_high is not None:
         values['2'] = {'reported_value_ratio20': ratio}
@@ -90,6 +96,15 @@ def measure(history, listings):
                 annual_prior_sessions=max(0, len(history.annual_dates)-1), measurements=stats)
 
 
+def valid_price(value, row):
+    """Require independently recomputed values, not only a route counter."""
+    return (isinstance(value, dict) and row.previous_close and row.previous_close > 0
+            and value.get("prior_session") == row.history_end
+            and date.fromisoformat(row.history_end) < date.fromisoformat(row.signal_session)
+            and same(value.get("close"), row.close) and same(value.get("prior_close"), row.previous_close)
+            and same(value.get("change_pct"), (row.close / row.previous_close - 1) * 100))
+
+
 def ready(scan):
     """Compute once per run. Counters, a file download or an upstream flag alone cannot pass."""
     v = scan.validation
@@ -122,9 +137,15 @@ def ready(scan):
                                   ('sec_bhavdata_full_', 'BhavCopy_BSE_', 'ca_feed_', 'corporate_actions.csv')):
         return set()
     result = set()
-    for key in ('2','3','4'):
+    for key in ('1','2','3','4'):
         if record['checked'].get(key) != n:
             continue
+        if key == '1':
+            if v.get('comparison') not in ('No decrease',):
+                continue
+            if not all(valid_price(record['measurements'].get('/'.join(identity(r)), {}).get(key), r)
+                       for r in rows):
+                continue
         if key == '3' and (any(delivery_gap(g) for g in scan.gaps + v['notices'])
                            or not any(s.startswith('BSE delivery ') and 'sha256=' in s for s in scan.sources)):
             continue
