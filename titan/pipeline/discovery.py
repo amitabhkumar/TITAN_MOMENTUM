@@ -297,7 +297,9 @@ def run_discovery_triage(
         market_ctx = staged.build_market_context(sector_name)
 
         is_restricted = access.label != AccessLabel.NO_KNOWN_CONSTRAINT
-        register_only = is_restricted or review.research_only
+        from titan.pipeline.question_scope import warnings
+        unresolved = warnings(getattr(staged, "open_questions", None), sec)
+        register_only = is_restricted or review.research_only or bool(unresolved)
         initial_bucket = (
             DecisionBucket.DEVELOPING_RESTRICTION
             if register_only
@@ -319,6 +321,7 @@ def run_discovery_triage(
             market_sector_context=market_ctx,
             extension_review=ext_review,
             access_status=access,
+            inherited_open_warnings=unresolved,
             **assessment,
             cohort=CohortType.FROZEN_UNISSUED if register_only else CohortType.PRE_OPEN_ISSUED,
         )

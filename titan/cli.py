@@ -432,6 +432,9 @@ def _run_formal_pipeline_job(
             staged_data.bse_delivery_history = prepare_delivery(drive_client, staging_dir, observed_cutoff)
         from titan.ingest.listing_runtime import attach
         attach(staged_data, drive_client, staging_dir, session_date, observed_cutoff, paired_ingest)
+        if drive_client is not None:
+            from titan.pipeline.case_sources import staged_questions
+            staged_data.open_questions = staged_questions(drive_client, staged_data, observed_cutoff)
         triage = run_discovery_triage(
             staged_data, session_date=session_date, run_id=run_id,
             reviews=load_bse_filing_reviews(staging_dir.parent / "processed"),
@@ -452,12 +455,6 @@ def _run_formal_pipeline_job(
                 event_route.status = RouteStatus.PARTIAL
             event_route.source += " | BSE filings: " + filings.get("reason", "No staged announcement evidence.")
         completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
-        if gate.is_trading_day:
-            from titan.pipeline.case_sources import staged_questions, block_completion
-            staged_data.open_questions = staged_questions(drive_client, staged_data, observed_cutoff)
-            if drive_client is not None and block_completion(staged_data.open_questions):
-                completeness = ReportCompleteness.PRELIMINARY
-                history_notes.append("Carried questions still require verified primary evidence. See research follow-up.")
         if staged_data.price_load_errors:
             completeness = ReportCompleteness.PRELIMINARY
         logger.info(
@@ -634,6 +631,20 @@ def _run_formal_pipeline_job(
             weekly_report.governance_floors.cumulative_top20_opportunities,
             weekly_report.governance_floors.cumulative_sessions,
         )
+
+    if discovery_mode and drive_client is not None:
+        if staged_data is None or triage is None:
+            completeness = ReportCompleteness.PRELIMINARY
+            history_notes.append("Missing discovery inventory. Retain all prior questions.")
+        else:
+            from titan.pipeline.question_scope import apply_scope
+            morning = mode == RunMode.MORNING_SCAN and gate.is_trading_day
+            signal = previous_trading_day(session_date) if morning or closed_discovery else session_date
+            blocked, note = apply_scope(staged_data, triage, signal, observed_cutoff, morning=morning,
+                                        parent=parent_res.parent_report if morning else None)
+            history_notes.append(note)
+            if blocked:
+                completeness = ReportCompleteness.PRELIMINARY
 
     basename = build_artifact_basename(session_date=session_date, mode=mode, run_id=run_id)
     latest_watermarks = list(watermark_ledger.load_latest_by_source().values())

@@ -34,6 +34,7 @@ class Scope:
     derivatives: object = None
     register_sha: str = ""
     exact: dict = field(default_factory=dict)
+    access_review: dict = field(default_factory=dict)
 
     def summary(self):
         return dict(signal=self.signal, target=self.target,
@@ -44,7 +45,8 @@ class Scope:
                     reviewed_exceptions_sha256=self.register_sha or None,
                     exceptions_exhaustive=False, holds=self.issues,
                     bse_derivatives_only=self.derivatives,
-                    exact_nse_rows=len(self.exact), grants_access=False)
+                    exact_nse_rows=len(self.exact), grants_access=False,
+                    access_review=self.access_review)
 
     def observe(self, code, isin):
         pairs = self.bse.pairs.get(code, ()) if self.bse else ()
@@ -215,7 +217,10 @@ def weekly_scope(client, target):
 def attach(staged, client, root, session, cutoff, job):
     from titan.pipeline.session_evidence import digest as row_digest
     from titan.schemas.sop_v3_models import AccessLabel, AccessStatus
-    ctx = load(Saved(client, root), session, cutoff, job)
+    from titan.ingest.access_review import reviewed
+    saved = Saved(client, root)
+    ctx = load(saved, session, cutoff, job)
+    approved, ctx.access_review = reviewed(saved, ctx, cutoff, staged.market_references)
     staged.listing_context = ctx
     held = {i for ids in ctx.conflicts.values() for i in ids}
     for key in list(staged.access_by_symbol_series):
@@ -224,15 +229,17 @@ def attach(staged, client, root, session, cutoff, job):
         label = "Unknown"
         if isin and record and proof["sha"] == row_digest(record):
             label = proof["normal_market"]
-            # The session comparison alone cannot grant clearance. Preserve
-            # an independently completed same-session access decision only.
-            if (label == "Unknown" and proof["mode"] in {"NORMAL_SME", "NORMAL_MAINBOARD"}
-                    and record.get("checks_complete") is True and record.get("pending_checks") == []
-                    and staged.access_by_symbol_series[key].label == AccessLabel.NO_KNOWN_CONSTRAINT):
-                label = AccessLabel.NO_KNOWN_CONSTRAINT.value
+            # A self-asserted row flag is never an independent admission.
+            if (label == "Unknown" and key in approved and isin not in held
+                    and ctx.register_sha and staged.access_by_symbol_series[key].label
+                    not in (AccessLabel.UNAVAILABLE, AccessLabel.CONSTRAINED)):
+                staged.access_by_symbol_series[key] = approved[key]
+                continue
             if label != "Unavailable" and (isin in held or not ctx.register_sha):
                 label = "Unknown"
         original = staged.access_by_symbol_series[key]
+        if original.label == AccessLabel.UNAVAILABLE and isin and record and proof["sha"] == row_digest(record):
+            label = AccessLabel.UNAVAILABLE.value
         if original.label.value != label:
             staged.access_by_symbol_series[key] = AccessStatus(
                 label=AccessLabel(label), instrument_scope="NSE Cash Equity",
