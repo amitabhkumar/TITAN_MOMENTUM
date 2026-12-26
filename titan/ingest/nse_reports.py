@@ -29,12 +29,13 @@ PATTERN = re.compile(
     r"^(REG1_IND\d{6}|sec_list_\d{8}|eq_band_changes_\d{8}|sme_bands_complete_\d{8})\.csv$"
 )
 
-# Official equity calendar snapshot reviewed 2026-11-05. Fail closed outside coverage.
+# Official equity calendar sources reviewed 2026-12-26. Fail closed outside coverage.
 CALENDAR_SOURCES = [
     "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
     "https://www.nseindia.com/resources/exchange-communication-holidays?apiversion=v2",
     "https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf",
     "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf",
+    "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf",
 ]
 from titan.common.calendar_gate import DEFAULT_CALENDAR_DIR, load_exchange_calendar
 
