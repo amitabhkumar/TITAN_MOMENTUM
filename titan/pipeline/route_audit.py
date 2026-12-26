@@ -85,6 +85,16 @@ def measure(history, listings):
         if ([b.day for b in bars] != list(book.dates[:len(bars)]) or not bars
                 or bars[0].day.isoformat() != history.signal_session):
             continue
+        # The exchange may publish a cum-action reference. The independent book checks
+        # raw continuity, derives the action ratio and returns both bars on one basis.
+        # Normalize only this local comparison, never the underlying exchange quote.
+        if len(bars) >= 2 and bars[0].previous != bars[1].close:
+            from titan.pipeline.scan_validation import linked
+            original = book.series[key]
+            if len(original) >= 2 and linked(bars[0].previous, original[1].close):
+                moves = [f for d, f in book.moves.get(key, {}).items() if bars[1].day < d <= bars[0].day]
+                if len(moves) == 1 and moves[0] and linked(original[1].close * moves[0], bars[1].close):
+                    bars = [bars[0]._replace(previous=bars[1].close), *bars[1:]]
         result = inspect_listing(bars, row, history.reported_values.get(key, {}), history.annual_dates)
         counts.update(result.keys())
         # Retain actual measurements for review, without adding signals.

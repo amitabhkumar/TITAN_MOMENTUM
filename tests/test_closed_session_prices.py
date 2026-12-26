@@ -44,12 +44,20 @@ def disclosure(staging, job, day):
     ("run-evening", "ingest-eod", "2026-12-06", "2026-12-04"),       # Sunday
     ("pipeline-morning", "ingest-morning", "2026-12-25", "2026-12-24"),  # exchange holiday
 ])
-def test_cold_closed_scan_restores_one_session_and_current_disclosures(tmp_path, monkeypatch, job, ingest, closed, prior):
+def test_cold_closed_scan_restores_adjacent_sessions_and_current_disclosures(tmp_path, monkeypatch, job, ingest, closed, prior):
     day, previous = map(date.fromisoformat, (closed, prior))
     cutoff = datetime.fromisoformat(closed + ("T08:30" if "morning" in job else "T22:00") + ":00+05:30")
     drive = Drive(tmp_path / "drive")
     remote = Path(drive.root_folder_id) / "staging"
     source = seed_close(remote, previous)
+    ref = source / "reference_data"
+    ca = next(ref.glob("ca_feed_*.csv"))
+    with ca.open("a") as f:
+        f.write(f"RANGE,INE000A01018,{prior},Bonus 2:1,0.33333333,bonus,False,\n")
+    receipt = ref / "fetch_reference_data_summary.json"
+    result = json.loads(receipt.read_bytes())
+    result["fetches"]["ca_feed"]["sha256"] = hashlib.sha256(ca.read_bytes()).hexdigest()
+    receipt.write_text(json.dumps(result))
     publish_eod_session(drive, source)
     older = seed_close(remote, previous - timedelta(days=1))
     publish_eod_session(drive, older)
@@ -59,10 +67,10 @@ def test_cold_closed_scan_restores_one_session_and_current_disclosures(tmp_path,
     sync = GoogleDriveStateSync(drive, staging_dir=staging, ledger_dir=tmp_path/"ledger", frozen_dir=tmp_path/"frozen")
     sync.sync_down(job=job, session_date=closed, cutoff=cutoff, is_trading_day=False)
     receipt = json.loads((staging.parent / "eod_history/.restore.json").read_bytes())
-    assert receipt["window"]["requested_sessions"] == 1
-    assert receipt["window"]["verified_dates"] == [prior]
-    assert len([p for p in drive.downloads if p.suffix == ".zip"]) == 2
-    assert not any(str(older.name) in p.name or older in p.parents for p in drive.downloads)
+    assert receipt["window"]["requested_sessions"] == 2
+    assert receipt["window"]["verified_dates"] == [prior, older.name]
+    assert len([p for p in drive.downloads if p.suffix == ".zip"]) == 4
+    assert len(set(p for p in drive.downloads if p.suffix == ".zip")) == 4
 
     data = load_staged_session_data(staging_root=staging, ingest_job=ingest, session_date=closed, closed_session_cutoff=cutoff)
     assert not data.price_load_errors
@@ -71,6 +79,30 @@ def test_cold_closed_scan_restores_one_session_and_current_disclosures(tmp_path,
     assert [a["SCRIP_CD"] for a in data.bse_announcements] == ["500012"]
     assert data.bse_announcement_listings["500012"].ticker == "RANGE"
     assert not data.momentum_by_listing
+    from titan.pipeline.discovery import run_discovery_triage
+    from titan.pipeline.digest_exporter import _build_market_movers
+    assert not data.build_market_mover_entries()
+    report = run_discovery_triage(data, session_date=closed, run_id="CLOSED", cutoff=cutoff,
+                                  observed_at=cutoff, include_momentum=False)
+    assert report.momentum_scan is None
+    movers, _ = _build_market_movers(data)
+    found = [m for m in movers["top_gainers"] if m["symbol"] == "RANGE"]
+    assert len(found) == 1, data.closed_comparison
+    assert found[0]["prev_close"] == 33.33 and found[0]["return_pct"] == 200.0
+    assert data.closed_comparison["prior_session"] == older.name
+    from titan.pipeline.momentum_history import read_momentum_history
+    from titan.pipeline.route_audit import measure
+    hist = read_momentum_history(data, cutoff=cutoff, closed_context=True)
+    checks = measure(hist, list(data.price_basis.values()))
+    price = checks["measurements"]["NSE/RANGE/EQ/INE000A01018"]["1"]
+    assert price["change_pct"] == pytest.approx(200) and price["prior_session"] == older.name
+    # Never fall back to the unadjusted price if action integrity fails on a warm disk.
+    from titan.pipeline.closed_prices import bind_closed
+    saved = staging.parent / "eod_history" / "NSE" / prior / "reference_data" / ca.name
+    saved.write_bytes(saved.read_bytes() + b"corrupt")
+    bind_closed(data, cutoff)
+    assert not data.build_market_mover_entries()
+    assert data.closed_comparison["status"] == "Withheld"
 
 
 def test_closed_scan_withholds_future_or_corrupt_inputs_and_never_substitutes_older_prices(tmp_path):

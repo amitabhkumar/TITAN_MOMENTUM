@@ -180,7 +180,7 @@ def test_retrieval_is_isolated_and_bounded(monkeypatch, tmp_path):
     ar.after_sync("run-postmarket", tmp_path, now.date().isoformat(), now)
     task.assert_not_called()
     ar.after_sync("run-morning", tmp_path, now.date().isoformat(), now)
-    assert task.call_count == 1 and task.call_args.kwargs["timeout"] <= 300
+    assert task.call_count == 1 and 1760 <= task.call_args.kwargs["timeout"] <= 1770
     assert "ingest-morning" in str(task.call_args.args)
 
 
@@ -325,3 +325,48 @@ def test_deferred_source_for_shared_link(tmp_path, monkeypatch):
     result = run(store, rows, collect)
     assert result["counts"] == {"saved": 2, "shared_url": 1}
     assert collect.call_count == 1 and result["deferred_text"]["saved"] == 2
+
+
+def test_resume_skips_shared_source_and_reports_actual_download_work(tmp_path):
+    rows = capture(tmp_path, [row(), dict(row("y"), ATTACHMENTNAME="x.pdf")])
+    store = Memory()
+    first = run(store, rows[:1])
+    assert first["pending_downloads"] == 0
+    stopped = run(store, rows, lambda _: pytest.fail(), budget=0)
+    assert stopped["pending_downloads"] == 1 and stopped["stopped"] == "Budget"
+    final = run(store, [], lambda _: pytest.fail())
+    assert final["counts"]["shared_url"] == 1
+    assert final["pending_downloads"] == final["held_or_retained"] == 0
+
+
+def test_match_versioned_file_by_both_content_hashes(tmp_path):
+    store = Memory()
+    items = capture(tmp_path)
+    run(store, items)
+    key = ar.request_key(items[0]) + ".zip"
+    info, = (t for t in store.meta if t["name"] == key)
+    digest, md5 = info["description"].split(":")[-2:]
+    info.update(version="2", md5Checksum=md5, sha256Checksum=digest)
+    store.download_bytes = MagicMock(side_effect=store.download_bytes)
+    assert ar.Archive(store).recorded(items[0])
+    store.download_bytes.assert_not_called()
+    info.update(sha256Checksum="0" * 64)
+    assert ar.Archive(store).recorded(items[0])
+    store.download_bytes.assert_called_once_with(key)
+
+
+@pytest.mark.parametrize("job", ["run-morning", "run-evening"])
+def test_worker_receives_only_remaining_time_after_a_long_sync(job, tmp_path, monkeypatch):
+    from datetime import timedelta
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return START + timedelta(seconds=900)
+    task = MagicMock()
+    task.return_value.returncode = 0
+    monkeypatch.setattr(ar, "datetime", Clock)
+    monkeypatch.setattr(ar.subprocess, "run", task)
+    ar.after_sync(job, tmp_path, DAY, START)
+    task.assert_called_once()
+    assert task.call_args.kwargs["timeout"] == 870
+    assert task.call_args.args[0][-1] == "860"

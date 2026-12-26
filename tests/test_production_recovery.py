@@ -129,7 +129,9 @@ def test_spooling_budget_and_queue():
     from titan.ingest.filing_archive import filing_limit, prioritized
     assert filing_limit(NOW, NOW + timedelta(seconds=1700)) == 70
     assert filing_limit(NOW, NOW + timedelta(seconds=1780)) == 0
-    assert filing_limit(NOW, NOW) == 300
+    assert filing_limit(NOW, NOW) == 1770
+    assert filing_limit(NOW, NOW + timedelta(seconds=600)) == 1170
+    assert filing_limit(NOW, NOW - timedelta(seconds=1)) == 0
     base = [dict(code="2"), dict(code="1"), dict(code="1", subject="Settlement")]
     assert prioritized(base, {"1":ISIN}) == [base[2],base[1],base[0]]
 

@@ -55,8 +55,11 @@ def test_closed_digest_dates_evidence_and_keeps_only_earlier_outcomes(tmp_path, 
         assert digest["incoming_evidence"]["bse_announcements"]["acquisition"]["status"] == "UNAVAILABLE"
         assert closure["target_trading_session"] == monday
         assert closure["observed_price_session_dates"] == {"nse_equity": [friday], "bse_equity": [friday], "nse_indices": []}
-        gainers = digest["market_movers"]["top_gainers"]
-        assert gainers and all(row["price_session_date"] == friday for row in gainers)
+        # This one-day fixture has no independently checked adjustment history.
+        assert closure["comparison"]["status"] == "Withheld"
+        assert digest["market_movers"]["top_gainers"] == []
+        assert digest["market_movers"]["top_losers"] == []
+        assert digest["market_movers"]["eligible_unique_equities"] == 0
     else:
         assert not any(closure["observed_price_session_dates"].values())
     recall = json.loads(recall_path.read_text())

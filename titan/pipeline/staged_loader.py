@@ -71,6 +71,7 @@ class StagedSessionData:
     # None preserves callers outside normal discovery. Never resurrect held rows from raw prices.
     momentum_holds: set[tuple[str, str, str]] | None = None
     price_load_errors: list[str] = field(default_factory=list)
+    closed_comparison: dict[str, Any] | None = None
     closed_bse_corporate_actions: dict[str, Any] | None = None
     bse_announcement_evidence: dict[str, Any] = field(default_factory=dict)
 
@@ -544,6 +545,8 @@ def _load_closed_session_context(data: StagedSessionData, cutoff: dt.datetime) -
     """Use one confirmed prior close for context. Disclosures belong to the run-date directory."""
     if cutoff.utcoffset() is None:
         raise ValueError("Closed-session context requires a timezone-aware cutoff")
+    # A closed-session load alone never grants a comparable previous close.
+    data.price_basis = {}
     _load_bse_announcements(data.staging_dir / "bse_data/announcements", data, cutoff=cutoff, allow_legacy=False)
     data.closed_bse_corporate_actions = _closed_corporate_actions(data, cutoff)
     root = data.staging_dir.parent.parent
