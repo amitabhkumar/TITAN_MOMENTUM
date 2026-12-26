@@ -432,6 +432,13 @@ def _run_formal_pipeline_job(
             staged_data.bse_delivery_history = prepare_delivery(drive_client, staging_dir, observed_cutoff)
         from titan.ingest.listing_runtime import attach
         attach(staged_data, drive_client, staging_dir, session_date, observed_cutoff, paired_ingest)
+        if not closed_discovery and staged_data.nse_reference_count:
+            from titan.pipeline.sector_evidence import historical_context
+            staged_data.industry_context = historical_context(drive_client, staged_data, observed_cutoff)
+        from titan.pipeline.four_levels import load as load_levels
+        from titan.pipeline.reference_refresh import refresh
+        staged_data.four_levels = load_levels(drive_client, staged_data, observed_cutoff)
+        refresh(staged_data, drive_client, observed_cutoff)
         if drive_client is not None:
             from titan.pipeline.case_sources import staged_questions
             staged_data.open_questions = staged_questions(drive_client, staged_data, observed_cutoff)
@@ -455,6 +462,10 @@ def _run_formal_pipeline_job(
                 event_route.status = RouteStatus.PARTIAL
             event_route.source += " | BSE filings: " + filings.get("reason", "No staged announcement evidence.")
         completeness = determine_report_completeness(routes_matrix, pending_items=triage.pending_items)
+        reference = getattr(staged_data, "reference_refresh", None)
+        if reference and (reference["issues"] or not reference.get("classification", {}).get("receipt")):
+            completeness = ReportCompleteness.PRELIMINARY
+            history_notes.append("Reference evidence incomplete. Check the dated identity and classification receipts.")
         if staged_data.price_load_errors:
             completeness = ReportCompleteness.PRELIMINARY
         logger.info(
@@ -714,14 +725,6 @@ def _run_formal_pipeline_job(
     )
 
     processed_dir = staging_dir.parent / "processed"
-    if (mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY) and not closed_discovery
-            and staged_data and staged_data.nse_reference_count):
-        from titan.pipeline.sector_evidence import historical_context
-        staged_data.industry_context = historical_context(drive_client, staged_data, observed_cutoff)
-    if (mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY)
-            and staged_data):
-        from titan.pipeline.four_levels import load as load_levels
-        staged_data.four_levels = load_levels(drive_client, staged_data, observed_cutoff)
     digest_path, recall_summary_path = export_sop_v3_processed_artifacts(
         processed_dir=processed_dir,
         report=_final_report,

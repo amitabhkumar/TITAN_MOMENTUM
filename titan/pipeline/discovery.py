@@ -244,13 +244,23 @@ def run_discovery_triage(
                     question += " Which eligible listing and ISIN match this issuer?"
                 elif prior_ret is None:
                     why += " A price response for this listing is also unavailable."
+            evidence = getattr(staged, "reference_refresh", {}).get("bindings", {}).get(ev["scrip_code"])
+            if evidence and evidence["holds"]:
+                why += " BSE identity check at " + str(evidence["day"]) + " — " + ", ".join(evidence["holds"]) + "."
+                checkpoint += " Verify the effective instrument and any resumption before use."
+            if (sec is None and evidence and evidence["isin"] and evidence["group"]
+                    and not set(evidence["holds"]).intersection({
+                        "review_lifecycle", "price_identity_conflict", "ambiguous_listing", "master_disagreement"})):
+                # A dated instrument may identify a pending disclosure only.
+                # Do not feed this value into review eligibility or price response.
+                isin_key = evidence["isin"]
             fallback_sec = sec or SecurityIdentifier(
                 issuer_name=(notice or {}).get("SLONGNAME") or ev["symbol"] or ev["scrip_code"] or "Unknown Issuer",
                 exchange="NSE" if ev["symbol"] else "BSE",
                 ticker=ev["symbol"] or ev["scrip_code"] or "UNKNOWN",
-                series="EQ",
+                series=(evidence or {}).get("group") or "EQ",
                 isin=isin_key,
-                segment="Mainboard" if ev["symbol"] else "BSEOnly",
+                segment="Restricted" if evidence else ("Mainboard" if ev["symbol"] else "BSEOnly"),
             )
             pending_items.append(
                 PendingItem(

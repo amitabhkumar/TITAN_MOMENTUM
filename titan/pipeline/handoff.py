@@ -62,6 +62,9 @@ def checks(doc):
             or any(x.get('is_consequential', True) for x in pending)
             or datetime.fromisoformat(run['completion_time_ist']) < datetime.fromisoformat(run['cutoff_time_ist'])):
         reasons.append('UNSUPPORTED_COMPLETION')
+    gates = doc.get("route_evidence_checks")
+    if gates and run["completeness"] == "COMPLETE" and gates.get("pending_checks") != 0:
+        reasons.append("UNVERIFIED_ROUTE_EVIDENCE")
     carry = doc.get("carried_question_scope")
     if carry is not None and run["completeness"] == "COMPLETE":
         if (carry.get("status") != "CHECKED" or carry.get("blocks_completion") is not False
@@ -142,7 +145,8 @@ def seal(doc, recall, staged, observed):
         holds.append("MIXED_RECALL")
     return dict(version=VERSION, target=target, observed=observed.isoformat() if observed else None,
                 holds=sorted(set(holds)), purpose="RESEARCH_ONLY", trade_clearance=False, forecast_credit=False,
-                all_routes_done=not holds and all(r['status']=='Done' for r in doc['routes_coverage']),
+                all_routes_done=not holds and not doc.get("route_evidence_checks", {}).get("pending_checks")
+                and all(r['status']=='Done' for r in doc['routes_coverage']),
                 digest_sha256=fingerprint(doc), recall_sha256=fingerprint(recall))
 
 

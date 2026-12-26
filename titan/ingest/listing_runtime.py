@@ -35,6 +35,7 @@ class Scope:
     register_sha: str = ""
     exact: dict = field(default_factory=dict)
     access_review: dict = field(default_factory=dict)
+    regulatory_rows: dict = field(default_factory=dict)
 
     def summary(self):
         return dict(signal=self.signal, target=self.target,
@@ -173,6 +174,12 @@ def load(saved, session, cutoff, job):
         except Exception as exc:
             ctx.issues.append("/".join(path[1:]) + "/BSE:" + type(exc).__name__)
             continue
+        if job != "ingest-weekly":
+            from titan.pipeline.reference_refresh import regulatory
+            try:
+                ctx.regulatory_rows = regulatory(blob, ctx.bse)
+            except (KeyError, TypeError, ValueError, OSError, csv.Error, zipfile.BadZipFile):
+                ctx.issues.append("BSE:regulatory_identity_unavailable")
         if ctx.bse.day.isoformat() != signal:
             ctx.issues.append("BSE:historical_only")
         try:
@@ -222,6 +229,9 @@ def attach(staged, client, root, session, cutoff, job):
     ctx = load(saved, session, cutoff, job)
     approved, ctx.access_review = reviewed(saved, ctx, cutoff, staged.market_references)
     staged.listing_context = ctx
+    if client and hasattr(staged, "bse_announcements"):
+        from titan.pipeline.reference_refresh import prepare
+        prepare(staged, client, saved, ctx, cutoff)
     held = {i for ids in ctx.conflicts.values() for i in ids}
     for key in list(staged.access_by_symbol_series):
         isin, proof = ctx.exact.get(key, ("", {}))

@@ -614,7 +614,7 @@ def export_sop_v3_processed_artifacts(
                     "news_id": news_id,
                     "scrip_code": scrip,
                     "symbol": sym,
-                    "symbol_match": ("ISIN" if sec else "company_name") if sym else "",
+                    "symbol_match": "ISIN" if sec else ("company_name" if sym else ""),
                     "exchange": sec.exchange if sec else "",
                     "ticker": sec.ticker if sec else "",
                     "series": sec.series if sec else "",
@@ -890,6 +890,17 @@ def export_sop_v3_processed_artifacts(
     if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY):
         from titan.pipeline.four_levels import context
         digest_payload["four_levels"] = context(staged_data, digest_payload)
+        reference = getattr(staged_data, "reference_refresh", None)
+        if reference:
+            digest_payload["disclosure_identity"] = {
+                k: v for k, v in reference.items() if k != "classification"}
+            digest_payload["four_levels"]["refresh"] = reference.get("classification", {"status": "HELD"})
+            for ann in digest_payload["incoming_evidence"]["bse_announcements"]["rows"]:
+                binding = reference.get("bindings", {}).get(ann["scrip_code"])
+                if binding and binding["holds"]:
+                    ann["identity_reference"] = binding["code"]
+                    ann["identity_status"] = "RESEARCH_ONLY"
+                    ann["access_label"] = "Unknown"
     if digest_payload.get("triage_summary", {}).get("pending_items"):
         from titan.pipeline.assessment_workflow import technical_queue
         from titan.pipeline.consolidation import join, review_seed, summary as research_summary
@@ -996,6 +1007,9 @@ def export_sop_v3_processed_artifacts(
                 "status": carry["status"], "sha256": carry.get("sha256"),
                 "items": [q for q in carry.get("questions", [])
                           if q["id"] not in carry.get("primary", {}).get("resolved", {})]}
+    if "disclosure_identity" in digest_payload:
+        from titan.pipeline.reference_refresh import route_controls
+        digest_payload["route_evidence_checks"] = route_controls(digest_payload)
     from titan.pipeline.handoff import publish
     publish(digest_path, recall_path, digest_payload, recall_payload,
             staged_data, observed_cutoff, _atomic_write_json)
