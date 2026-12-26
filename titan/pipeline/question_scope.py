@@ -102,7 +102,13 @@ def classify(ledger, report, staged, signal, cutoff, *, parent=None, morning=Fal
             gaps.add("unverified_filings")
         for row in staged.bse_announcements:
             sec = staged.bse_announcement_listings.get(str(row.get("SCRIP_CD") or "").strip())
-            add(getattr(sec, "isin", None), getattr(sec, "ticker", None), "filing")
+            evidence = getattr(staged, "reference_refresh", {}).get("bindings", {}).get(
+                str(row.get("SCRIP_CD") or "").strip(), {})
+            historical = evidence.get("isin")
+            if set(evidence.get("holds", [])).intersection(
+                    {"review_lifecycle", "price_identity_conflict", "ambiguous_listing", "master_disagreement"}):
+                historical = None
+            add(getattr(sec, "isin", None) or historical, getattr(sec, "ticker", None), "filing")
         for row in staged.nse_deals:
             by_symbol[row.symbol.upper()].add("deal")
         for action in staged.ca_events:
