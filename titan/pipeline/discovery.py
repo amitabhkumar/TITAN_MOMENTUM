@@ -272,7 +272,9 @@ def run_discovery_triage(
             continue
 
         # Access & Restriction lookup (SOP-11 fail-closed)
-        access = staged.access_by_symbol_series.get((sec.ticker, sec.series))
+        from titan.ingest.listing_runtime import access as listing_access
+        access = listing_access(staged, sec.exchange, sec.ticker, sec.series, sec.isin,
+                                ev.get("scrip_code"))
         if access is None:
             access = AccessStatus(
                 label=AccessLabel.UNKNOWN,

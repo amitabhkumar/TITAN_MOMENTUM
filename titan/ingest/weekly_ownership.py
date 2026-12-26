@@ -17,6 +17,8 @@ from pathlib import Path
 from titan.ingest.bse_data import now, official, page_blocked
 from titan.ingest.bse_details import Tables
 from titan.ingest.ownership_selection import header, qualification
+from titan.ingest.ownership_review import review_batch, table_evidence
+from titan.ingest.listing_scope import check as listing_check
 
 current_session = ContextVar("weekly_ownership_session", default=None)
 COLLECT_SECONDS = 32 * 60  # measured from job start, including preceding ingest steps
@@ -149,6 +151,7 @@ def _restore(store, meta, wanted, target):
             parsed = json.loads(body)
             _check(len(parsed) == entry["tables"], "Invalid ownership tables")
             entry["ownership_header"] = header(parsed)
+            entry["table_evidence"] = table_evidence(parsed)
             records[key] = _decorate(entry, file_id, name, target, True)
     _check(records.keys() == wanted, "Incomplete checkpoint")
     return records
@@ -168,7 +171,8 @@ class Batch:
 
     def add(self, item, raw, tables, count, target):
         stem = "ownership_" + item["scrip_code"] + "_" + _key(item)
-        item = {**item, "ownership_header": header(json.loads(tables))}
+        parsed = json.loads(tables)
+        item = {**item, "ownership_header": header(parsed), "table_evidence": table_evidence(parsed)}
         self.rows.append(dict(item, **self.member(stem + ".html", raw),
                               table_file=self.member(stem + "_tables.json", tables),
                               tables=count, captured_for=target, retrieved_at=now(),
@@ -295,7 +299,8 @@ def _capture(store, page, pending, accepted, errors, target, total, deadline):
     batch.zip.close()
 
 
-def collect(session, page, items, dest: Path, target):
+def collect(session, page, items, dest: Path, target, *, dated_master=None,
+            nse_master=None, register=None, review_cutoff=None):
     """Return only whole, confirmed records. A missing receipt never advances coverage."""
     client, deadline = session
     errors = []
@@ -352,6 +357,52 @@ def collect(session, page, items, dest: Path, target):
             # The same immutable document can have a different role on a later run.
             row["selection"] = item["selection"]
             row["qualification"] = qualification(item, row["ownership_header"], reference)
+    selected_rows = [r for r in rows if "qualification" in r]
+    context = None
+    if selected_rows:
+        if dated_master is None and nse_master is None and register is None:
+            from titan.ingest.listing_runtime import weekly_scope
+            context = weekly_scope(client, target)
+            dated_master, nse_master, register = context.bse, context.nse, context.events
+            review_cutoff = dated_master.as_of if dated_master else datetime.fromisoformat(now())
+        try:
+            decisions = review_batch(selected_rows, target, master=dated_master,
+                                     expected=[r for r in items if "selection" in r])
+            for row in selected_rows:
+                row["evidence_review"] = decisions[row["url"]]
+                row.pop("listing_review", None)
+                if dated_master is not None or nse_master is not None or register is not None:
+                    cutoff = review_cutoff or (dated_master.as_of if dated_master else None)
+                    if cutoff is None or cutoff.utcoffset() is None:
+                        raise ValueError("A dated listing review needs a cutoff")
+                    from titan.ingest.ownership_selection import IST
+                    if cutoff.astimezone(IST).date().isoformat() != target:
+                        raise ValueError("Listing cutoff does not match target")
+                    if row["table_evidence"].get("valid"):
+                        scope = dict(row, filing_nse_symbol=row["table_evidence"]["filing_nse_symbol"])
+                        try:
+                            result = listing_check(scope, dated_master, nse_master, register, cutoff)
+                            if context and row["scrip_code"] in context.conflicts:
+                                result["review_flags"].append("unresolved_change_of_isin")
+                        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                            result = dict(bse_disposition="unverified_listing",
+                                          review_flags=["inconsistent_filing_or_event"],
+                                          approved_for_current_ownership=False,
+                                          trading_permission="unverified", settlement_verified=False)
+                        row["listing_review"] = result
+                        decision = row["evidence_review"]
+                        if result["review_flags"]:
+                            decision.update(role="held", evidence_key=None, shared_observation=False,
+                                            holds=sorted(set(decision["holds"] + result["review_flags"])))
+                    else:
+                        row["listing_review"] = dict(bse_disposition="invalid_evidence",
+                            approved_for_current_ownership=False, trading_permission="unverified",
+                            settlement_verified=False)
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            errors.append({"error": "OWNERSHIP_REVIEW_HELD", "reason": type(exc).__name__})
+            for row in selected_rows:
+                row.pop("evidence_review", None)
+                row.pop("listing_review", None)
     remaining = [row for row, k in zip(items, keys) if k not in accepted]
     if remaining and not errors:
         errors.append({"error": "UNFINISHED_OWNERSHIP"})
@@ -361,6 +412,8 @@ def collect(session, page, items, dest: Path, target):
     progress.update(issuer_count=len({i["scrip_code"] for i in items}),
                     current_positions_verified=0,
                     selection_checks=sum(bool(r.get("qualification", {}).get("holds")) for r in rows))
+    if context:
+        progress["listing_scope"] = context.summary()
     receipts = _json(rows)
     if store is not None:
         try:

@@ -15,6 +15,7 @@ from titan.outcomes.recall import MissedMoverRecallReport
 from titan.outcomes.reconcile import OutcomeLedger, OutcomeRecord, summarize_cohort_performance
 from titan.features.universe import is_ordinary_equity
 from titan.pipeline.staged_loader import StagedSessionData
+from titan.ingest.listing_runtime import access as listing_access
 from titan.pipeline.price_basis import prior
 from titan.render.pdf_delivery import is_delivery_link
 from titan.schemas.sop_v3_models import FreezeRecord, PdfDeliveryState, RunMode, SOP_VERSION_LOCK, TitanRunReport
@@ -50,20 +51,6 @@ def _mover_access_label(access_obj: Any) -> str:
     if label == "No known special constraint" and getattr(access_obj, "checks_complete", False):
         return label
     return "Unknown"
-
-
-def _lookup_access(staged: StagedSessionData, symbol: str) -> Any:
-    sym = symbol.strip().upper()
-    if not sym:
-        return None
-    for series in ("EQ", "BE", "BZ", "SM", "ST"):
-        hit = staged.access_by_symbol_series.get((sym, series))
-        if hit is not None:
-            return hit
-    for (s, _ser), val in staged.access_by_symbol_series.items():
-        if s == sym:
-            return val
-    return None
 
 
 def _norm_company_name(name: str) -> str:
@@ -316,7 +303,8 @@ def _build_market_movers(staged: StagedSessionData) -> tuple[dict[str, Any], set
             "delivery_pct": nse_m.get("delivery_pct"),
             "rvol20": round(float(entry.rvol20), 2) if entry.rvol20 is not None else None,
             "sector": staged.symbol_sector_map.get(sym, "Unmapped"),
-            "access_label": _mover_access_label(staged.access_by_symbol_series.get((sym, series))) if entry.exchange == "NSE" else "Unknown",
+            "access_label": _mover_access_label(
+                listing_access(staged, entry.exchange, sym, series, isin)),
         }
 
     all_movers = list(by_isin.values())
@@ -558,7 +546,7 @@ def export_sop_v3_processed_artifacts(
                 "trade_price": round(float(d.trade_price), 2),
                 "value_cr": val_cr,
                 "sector": staged_data.symbol_sector_map.get(sym, "Unmapped"),
-                "access_label": _access_label_str(_lookup_access(staged_data, sym)),
+                "access_label": "Unknown",  # A deal symbol alone cannot identify the series.
                 "remarks": d.remarks,
             }
             if d.deal_type == "block_deals":
@@ -619,8 +607,8 @@ def export_sop_v3_processed_artifacts(
             access = None
             if sym:
                 active_symbols.add(sym)
-                access = (staged_data.access_by_symbol_series.get((sym, sec.series))
-                          if sec else _lookup_access(staged_data, sym))
+                if sec:
+                    access = listing_access(staged_data, sec.exchange, sym, sec.series, sec.isin, scrip)
             ann_items.append(
                 {
                     "news_id": news_id,
@@ -988,6 +976,18 @@ def export_sop_v3_processed_artifacts(
     }
     if recall_unavailable_reason:
         recall_payload["current_session_recall_unavailable_reason"] = recall_unavailable_reason
+    context = getattr(staged_data, "listing_context", None)
+    if context:
+        summary = context.summary()
+        observations = {}
+        for item in digest_payload.get("incoming_evidence", {}).get("bse_announcements", {}).get("rows", []):
+            code = item.get("scrip_code")
+            if code and code not in observations:
+                seen = context.observe(code, item.get("isin"))
+                if seen["identity_hold"] or seen["bse"] != "active_flag_only" or seen["nse"] != "isin_present":
+                    observations[code] = seen
+        summary["announcement_exceptions"] = observations
+        digest_payload["listing_scope"] = summary
     from titan.pipeline.handoff import publish
     publish(digest_path, recall_path, digest_payload, recall_payload,
             staged_data, observed_cutoff, _atomic_write_json)
