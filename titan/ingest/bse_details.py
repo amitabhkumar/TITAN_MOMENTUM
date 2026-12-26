@@ -89,6 +89,15 @@ def fetch_details(
     kind: str,
     target: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if kind == "ownership":
+        from titan.ingest.weekly_ownership import collect, current_session
+
+        session = current_session.get()
+        if session is not None:
+            return collect(session, page, items, dest, target)
+        if os.getenv("CLOUD_RUN_JOB") == "titan-run-weekly":
+            return [], [{"error": "WEEKLY_CHECKPOINT_STORE_UNAVAILABLE", "remaining": len(items)}]
+
     from titan.ingest.bse_data import now, official, parse_source_date, write_blob
 
     rows: list[dict[str, Any]] = []
