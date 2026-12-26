@@ -576,7 +576,7 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                   remaining=len(eligible)+len(holds)-counts["saved"], stopped=failure,
                   pending_review=True, forecast_credit=False, finished=stamp())
     result.update(collection_complete=not any((issues, failure, result["remaining"],
-                  result["pending_downloads"], result["held_or_retained"], text["remaining"])),
+                  result["pending_downloads"], result["held_or_retained"], text.get("remaining", 1))),
                   assessment_complete=False)
     archive.put("status-" + key + ".json", pack(result))
     return result

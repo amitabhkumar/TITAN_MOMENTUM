@@ -53,7 +53,7 @@ def load(client, staged, cutoff):
         available = [(datetime.fromisoformat(r["modifiedTime"]), r) for r in choices]
         available = [(t, r) for t, r in available if t <= cutoff]
         if not available:
-            return {"status": "UNAVAILABLE"}
+            return {"status": "REJECTED", "reason": "NO_VERSION_AT_CUTOFF"}
         latest = max(t for t, r in available)
         [item] = [r for t, r in available if t == latest]
         if item.get("shared") is True:

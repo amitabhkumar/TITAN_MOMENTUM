@@ -788,7 +788,7 @@ class GoogleDriveStateSync:
                     continue  # Private inputs are immutable. Preserve their availability time.
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name == "sop_v3_bse_filing_reviews.json":
                     continue
-                remote, _ = self.client.upsert_bytes(
+                uploaded = self.client.upsert_bytes(
                     processed_folder_id,
                     p.name,
                     p.read_bytes(),
@@ -796,6 +796,7 @@ class GoogleDriveStateSync:
                 )
                 if p.name in ("sop_v3_latest_session_digest.json", "sop_v3_recall_summary.json",
                               "sop_v3_publication_receipt.json"):
+                    remote, _ = uploaded
                     if self.client.download_bytes(remote) != p.read_bytes():
                         raise ValueError("Research publication differs from the local record")
                 processed_files_pushed += 1

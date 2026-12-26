@@ -294,7 +294,7 @@ def run_discovery_triage(
         )
         market_ctx = staged.build_market_context(sector_name)
 
-        is_restricted = access.label in (AccessLabel.CONSTRAINED, AccessLabel.UNAVAILABLE)
+        is_restricted = access.label != AccessLabel.NO_KNOWN_CONSTRAINT
         register_only = is_restricted or review.research_only
         initial_bucket = (
             DecisionBucket.DEVELOPING_RESTRICTION
