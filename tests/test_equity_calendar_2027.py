@@ -70,3 +70,14 @@ def test_cross_year_and_consecutive_holidays():
     assert len(session_window(date(2027, 1, 1), 20)) == 20
     assert next_trading_day("2027-04-13") == "2027-04-16"
     assert nse_reports.next_session(date(2027, 4, 16)) == date(2027, 4, 20)
+
+
+def test_early_morning_uses_previous_completed_regular_session():
+    cal = snapshot()
+    holidays = set(map(date.fromisoformat, cal["holidays"]))
+    for today, prior in (("2027-01-01", "2026-12-31"), ("2027-01-27", "2027-01-25"),
+                         ("2027-04-16", "2027-04-13"), ("2027-11-01", "2027-10-28")):
+        early = datetime.fromisoformat(today + "T07:28:00+05:30")
+        previous = date.fromisoformat(prior)
+        assert nse_reports.select_date(early)[0] == previous
+        assert bse_bhavcopy.targets(early, None, holidays, {2026, 2027}) == [previous]
