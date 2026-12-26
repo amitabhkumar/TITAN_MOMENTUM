@@ -373,6 +373,11 @@ class Archive:
         if state["schema"] != VERSION:
             raise ValueError("Unknown plan version")
         self.case_sources = state.get("case_sources", [])
+        self.shared_sources = state.get("shared_sources", {})
+        for url, name in self.shared_sources.items():
+            if (not attachment(url) or name not in self.files or
+                    not re.fullmatch(r"[a-f0-9]{64}(?:[.]source)?[.]zip", name)):
+                raise ValueError("Invalid shared filing reference")
         return state["pending"], state["since"]
 
     def recorded(self, item):
@@ -473,7 +478,7 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
         raise ValueError("Historical job cannot consume future receipts")
     counts = Counter()
     eligible, holds = [], []
-    reusable_urls = {}
+    reusable_urls = dict(getattr(archive, "shared_sources", {}))
     for item in merge_rows(old + items):
         if item["public"][:10] < since:
             counts["before_activation"] += 1
@@ -513,6 +518,7 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                        not issues)
     archive.put("plan-" + key + ".json", pack(dict(
         case_sources=carry,
+        shared_sources={r["url"]: reusable_urls[r["url"]] for r in eligible if r["url"] in reusable_urls},
         schema=VERSION, day=day, since=since, issues=issues, captured=items, pending=eligible + holds,
         counts=dict(counts), as_of=stamp(), research_complete=False)))
     visited = dict(reusable_urls)
