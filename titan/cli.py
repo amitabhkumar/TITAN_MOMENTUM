@@ -430,6 +430,8 @@ def _run_formal_pipeline_job(
         if gate.is_trading_day and not closed_discovery:
             from titan.pipeline.bse_delivery import prepare as prepare_delivery
             staged_data.bse_delivery_history = prepare_delivery(drive_client, staging_dir, observed_cutoff)
+        from titan.ingest.listing_runtime import attach
+        attach(staged_data, drive_client, staging_dir, session_date, observed_cutoff, paired_ingest)
         triage = run_discovery_triage(
             staged_data, session_date=session_date, run_id=run_id,
             reviews=load_bse_filing_reviews(staging_dir.parent / "processed"),

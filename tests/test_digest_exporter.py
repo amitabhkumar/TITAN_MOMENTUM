@@ -204,7 +204,7 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     assert band_row["from_band"] == "20"
     assert band_row["to_band"] == "10"
 
-    # BSE announcement resolved 'Infosys Ltd' -> 'INFY' + sector + access_label
+    # A display name and sector alone cannot establish cash eligibility.
     assert ev["bse_announcements"]["total_raw"] == 2
     assert ev["bse_announcements"]["total_unique"] == 1
     evidence = ev["bse_announcements"]["acquisition"]
@@ -214,14 +214,15 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     ann_row = ev["bse_announcements"]["rows"][0]
     assert ann_row["symbol"] == "INFY"
     assert ann_row["sector"] == "NIFTY IT"
-    assert ann_row["access_label"] == "No known special constraint"
+    assert ann_row["access_label"] == "Unknown"
+    assert digest["listing_scope"]["grants_access"] is False
 
-    # Surveillance excludes unconstrained stocks
+    # Neither synthetic access record binds to a dated master.
     surv = ev["surveillance_restrictions"]
-    assert surv["non_full_total"] == 1
-    assert surv["active_evidence_restrictions_count"] == 1
-    assert surv["active_evidence_restrictions"][0]["symbol"] == "CORONA"
-    assert surv["active_evidence_restrictions"][0]["label"] != "No known special constraint"
+    assert surv["non_full_total"] == 2
+    assert surv["active_evidence_restrictions_count"] == 2
+    assert {r["symbol"] for r in surv["active_evidence_restrictions"]} == {"CORONA", "INFY"}
+    assert all(r["label"] == "Unknown" for r in surv["active_evidence_restrictions"])
     assert len(digest["failure_investigation_templates"]["canonical_categories"]) == 9
 
     recall = json.loads(recall_file.read_text(encoding="utf-8"))
