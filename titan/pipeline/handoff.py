@@ -62,6 +62,15 @@ def checks(doc):
             or any(x.get('is_consequential', True) for x in pending)
             or datetime.fromisoformat(run['completion_time_ist']) < datetime.fromisoformat(run['cutoff_time_ist'])):
         reasons.append('UNSUPPORTED_COMPLETION')
+    carry = doc.get("carried_question_scope")
+    if carry is not None and run["completeness"] == "COMPLETE":
+        if (carry.get("status") != "CHECKED" or carry.get("blocks_completion") is not False
+                or carry.get("blocking") != [] or carry.get("gaps")
+                or carry.get("pending") != len(carry.get("decisions", []))
+                or carry["pending"] + len(carry["evidence_resolved"]) != carry.get("input_count")
+                or any(d.get("state") != "CARRY" for d in carry["decisions"])
+                or carry.get("decisions_sha256") != fingerprint(carry["decisions"])):
+            reasons.append("UNSUPPORTED_CARRY")
     pdf = doc['pdf_delivery']
     if not (pdf.get('durably_frozen') and pdf.get('json_state') == 'Verified'
             and re.fullmatch('[0-9a-f]{64}',pdf.get('frozen_sha256',''))

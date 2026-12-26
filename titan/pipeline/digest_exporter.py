@@ -988,6 +988,14 @@ def export_sop_v3_processed_artifacts(
                     observations[code] = seen
         summary["announcement_exceptions"] = observations
         digest_payload["listing_scope"] = summary
+    carry = getattr(staged_data, "open_questions", None)
+    if carry and "report_scope" in carry:
+        digest_payload["carried_question_scope"] = carry["report_scope"]
+        if "research_follow_up" not in digest_payload:
+            digest_payload["carry_inventory"] = {
+                "status": carry["status"], "sha256": carry.get("sha256"),
+                "items": [q for q in carry.get("questions", [])
+                          if q["id"] not in carry.get("primary", {}).get("resolved", {})]}
     from titan.pipeline.handoff import publish
     publish(digest_path, recall_path, digest_payload, recall_payload,
             staged_data, observed_cutoff, _atomic_write_json)

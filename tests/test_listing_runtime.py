@@ -74,7 +74,7 @@ class TestListingRuntime(unittest.TestCase):
             attach(data, None, None, DAY, NOW, "ingest-eod")
             self.assertEqual(access(data, "NSE", *KEY, ISIN).label, AccessLabel.UNKNOWN)
 
-    def test_complete_same_venue_decision_and_explicit_hold(self):
+    def test_row_flag_cannot_replace_independent_review_or_override_hold(self):
         ctx, data = staged()
         record = data.market_references[KEY]
         record.update(checks_complete=True, pending_checks=[])
@@ -82,7 +82,7 @@ class TestListingRuntime(unittest.TestCase):
         data.access_by_symbol_series[KEY] = AccessStatus(label=AccessLabel.NO_KNOWN_CONSTRAINT)
         with patch("titan.ingest.listing_runtime.load", return_value=ctx):
             attach(data, None, None, DAY, NOW, "ingest-eod")
-            self.assertEqual(access(data, "NSE", *KEY, ISIN).label, AccessLabel.NO_KNOWN_CONSTRAINT)
+            self.assertEqual(access(data, "NSE", *KEY, ISIN).label, AccessLabel.UNKNOWN)
             ctx.conflicts[CODE] = (ISIN, OTHER)
             attach(data, None, None, DAY, NOW, "ingest-eod")
             self.assertEqual(access(data, "NSE", *KEY, ISIN).label, AccessLabel.UNKNOWN)
