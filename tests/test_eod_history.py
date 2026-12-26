@@ -31,6 +31,15 @@ def test_calendar_window_uses_confirmed_normal_sessions():
     assert window[:2] == [date(2026, 12, 28), date(2026, 12, 24)]
     assert all(d.weekday() < 5 for d in window)
     assert date(2026, 11, 10) not in window
+    jan = session_window(date(2027, 1, 4))
+    assert len(set(jan)) == len(jan) == 60
+    assert jan[:3] == [date(2027, 1, 4), date(2027, 1, 1), date(2026, 12, 31)]
+
+
+def test_calendar_window_stops_at_provisional_year(monkeypatch):
+    from titan.storage import eod_history
+
+    monkeypatch.setattr(eod_history, "_load_calendar_year_metadata", lambda: ({2026, 2027}, {2027}))
     assert session_window(date(2027, 1, 4)) == []
 
 
