@@ -124,8 +124,11 @@ def run_discovery_triage(
     technical_items: list[PendingItem] = []
     staged.momentum_by_listing.clear()
     staged.momentum_holds = None
-    staged.price_basis = None
+    staged.price_basis = None if include_momentum else {}
     staged.price_reference_holds = []
+    if not include_momentum and cutoff is not None:
+        from titan.pipeline.closed_prices import bind_closed
+        bind_closed(staged, cutoff)
     if include_momentum and cutoff is not None:
         momentum_scan, technical_items = scan_momentum(staged, cutoff=cutoff, observed_at=observed_at)
         staged.momentum_holds = set()

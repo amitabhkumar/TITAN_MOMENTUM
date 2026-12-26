@@ -507,6 +507,12 @@ def export_sop_v3_processed_artifacts(
     }
 
     # --- 2. Market context & movers ---
+    if closed_daily and staged_data is not None and getattr(staged_data, "price_basis", None) is None:
+        # Defensive export for callers which bypassed discovery. Never rank raw closes.
+        from copy import copy
+        staged_data = copy(staged_data)
+        staged_data.price_basis = {}
+        staged_data.momentum_by_listing = {}
     if staged_data is not None:
         ctx = staged_data.build_market_context()
         market_context = ctx.model_dump() if hasattr(ctx, "model_dump") else dict(ctx)
@@ -814,6 +820,9 @@ def export_sop_v3_processed_artifacts(
         }
         if report.mode == RunMode.EVENING_DISCOVERY:
             closure["target_trading_session"] = next_trading_day(session_date)
+        if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY):
+            closure["comparison"] = getattr(staged_data, "closed_comparison", None) or {
+                "status": "Withheld", "reason": "No checked two-session price basis"}
         digest_payload["run_metadata"]["market_closure"] = closure
 
     current_pdf = _pdf_handoff(report.freeze_record)

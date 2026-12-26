@@ -389,7 +389,8 @@ class Archive:
         tag = str(info.get("description") or "").split(":")
         if (len(tag) == 4 and tag[:2] == [VERSION, name] and re.fullmatch("[a-f0-9]{64}", tag[2])
                 and info.get("md5Checksum") and info["md5Checksum"] == tag[3]
-                and info.get("version") == "1"):
+                and (info.get("sha256Checksum") == tag[2] or
+                     (not info.get("sha256Checksum") and info.get("version") == "1"))):
             return True
         data = self.read(name)
         with ZipFile(BytesIO(data)) as bundle:
@@ -472,6 +473,7 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
         raise ValueError("Historical job cannot consume future receipts")
     counts = Counter()
     eligible, holds = [], []
+    reusable_urls = {}
     for item in merge_rows(old + items):
         if item["public"][:10] < since:
             counts["before_activation"] += 1
@@ -497,6 +499,10 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                 continue
             if known:
                 counts["reused"] += 1
+                for suffix in (".zip", ".source.zip"):
+                    name = request_key(item) + suffix
+                    if name in archive.files:
+                        reusable_urls[item["url"]] = name
             else:
                 eligible.append(item)
     if watch:
@@ -509,8 +515,9 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
         case_sources=carry,
         schema=VERSION, day=day, since=since, issues=issues, captured=items, pending=eligible + holds,
         counts=dict(counts), as_of=stamp(), research_complete=False)))
-    visited = {}
+    visited = dict(reusable_urls)
     failure = None
+    initial_holds = counts["document_held"]
     for item in eligible:
         if collect is None or time.monotonic() + 30 >= deadline:
             failure = "Budget"
@@ -522,6 +529,10 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
             if item["url"] in visited:
                 with ZipFile(BytesIO(archive.read(visited[item["url"]]))) as source:
                     raw = source.read("original.pdf")
+                    proof = json.loads(source.read("receipt.json"))
+                    if (proof["row"]["url"] != item["url"] or proof["sha256"] != checksum(raw)
+                            or request_key(proof["row"]) != visited[item["url"]].split(".")[0]):
+                        raise ValueError("Shared source mismatch")
                 counts["shared_url"] += 1
             else:
                 raw = collect(item["url"])
@@ -548,7 +559,11 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
         visited[item["url"]] = name
         counts["saved"] += 1
     text = finish_text(archive, deadline, failure)
+    pending_downloads = len(eligible) - counts["saved"] - counts["same_unreadable_url"] - (
+        counts["document_held"] - initial_holds)
     result = dict(schema=VERSION, day=day, prior_issues=issues, counts=dict(counts), deferred_text=text,
+                  pending_downloads=pending_downloads, held_or_retained=len(holds) +
+                  counts["same_unreadable_url"] + counts["document_held"] - initial_holds,
                   remaining=len(eligible)+len(holds)-counts["saved"], stopped=failure,
                   pending_review=True, forecast_credit=False, finished=stamp())
     archive.put("status-" + key + ".json", pack(result))
@@ -577,6 +592,8 @@ def run(directory, day, start, budget):
         with Browser() as reader:
             status = process(items, issues, day, store, reader.download, deadline, watch=watch)
     LOG.warning("TITAN_FILING_STATUS %s", json.dumps(status))
+    if status["pending_downloads"]:
+        LOG.error("TITAN_FILING_INCOMPLETE pending=%d stop=%s", status["pending_downloads"], status["stopped"])
     from titan.ingest.research_receipt import finish
     if getattr(store, "invalid_reviews", False):
         LOG.warning("TITAN_RESEARCH_RECEIPT held conflicting readback")
@@ -589,7 +606,7 @@ def run(directory, day, start, budget):
 def filing_limit(started, observed):
     """Bound the worker by the 30 minute task deadline with startup and exit headroom."""
     elapsed = (observed - started).total_seconds()
-    return max(0, min(300, int(1800 - 30 - elapsed))) if elapsed >= 0 else 0
+    return max(0, int(1800 - 30 - elapsed)) if elapsed >= 0 else 0
 
 
 def after_sync(job, root, day, started):

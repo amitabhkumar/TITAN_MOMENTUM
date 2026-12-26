@@ -262,8 +262,13 @@ def hydrate_eod_history(
     """Restore a verified window with 120 primary reads plus up to eight bounded sibling checks."""
     if cutoff.utcoffset() is None:
         raise ValueError("Historical EOD cutoff must include its timezone")
-    days = (session_window(signal_session) if context_session is None
-            else [day for day in session_window(signal_session, 1) if day == context_session])
+    if context_session is None:
+        days = session_window(signal_session)
+    else:
+        # Closed-day context needs the actual preceding close as well as the signal bar.
+        days = session_window(signal_session, 2)
+        if not days or days[0] != context_session:
+            days = []
     shadow = staging_dir.parent / "eod_history"
     # Cloud Run may reuse its local disk. A later run's shadow must never supply a backdated run.
     for exchange in EXCHANGES:
@@ -329,7 +334,7 @@ def hydrate_eod_history(
 
     return {
         "signal_session": days[0].isoformat() if days else (str(context_session) if context_session else None),
-        "cutoff": cutoff.isoformat(), "requested_sessions": 1 if context_session else EOD_WINDOW_SESSIONS,
+        "cutoff": cutoff.isoformat(), "requested_sessions": 2 if context_session else EOD_WINDOW_SESSIONS,
         "confirmed_calendar_sessions": len(days),
         "verified_dates": full_dates, "partial_dates": partial_dates,
         "restored_by_exchange": restored, "archive_packages_read": remote_reads,

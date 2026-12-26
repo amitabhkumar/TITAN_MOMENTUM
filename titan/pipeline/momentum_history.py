@@ -412,12 +412,13 @@ def _special_chain(days, key, older_close, expected, fetch):
     return math.isclose(expected, price, rel_tol=1e-7, abs_tol=.005)
 
 
-def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> MomentumHistory:
+def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
+                          closed_context: bool = False) -> MomentumHistory:
     if cutoff.tzinfo is None:
         raise ValueError("Momentum evidence requires a timezone-aware cutoff")
     day = date.fromisoformat(staged.session_date)
     morning = staged.staging_dir.parent.name == "ingest-morning"
-    signal_day = date.fromisoformat(previous_trading_day(day.isoformat())) if morning else day
+    signal_day = date.fromisoformat(previous_trading_day(day.isoformat())) if morning or closed_context else day
     result = MomentumHistory(signal_day.isoformat())
     holidays, specials, _ = load_exchange_calendar()
     covered, provisional = _load_calendar_year_metadata()
@@ -436,11 +437,13 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
     except _READ_ERRORS as exc:
         result.gaps.append(f"Invalid EOD restore receipt: {exc}")
         return result
+    # Never fall back to an old warm staging directory for a closed-day comparison.
+    ca_dir = archive / "NSE" / str(signal_day) if closed_context else staged.staging_dir
     try:
         start, end, actions, by_symbol, source_actions = _verified_copy(
-            staged.staging_dir, None if morning else archive / "NSE" / str(day), result,
+            ca_dir, None if morning or closed_context else archive / "NSE" / str(day), result,
             lambda folder, evidence: _ca(folder, signal_day, cutoff, root, evidence),
-            conflict_at=None if morning else conflicts.get((str(day), "NSE")),
+            conflict_at=None if morning and not closed_context else conflicts.get((str(signal_day), "NSE")),
         )
     except _READ_ERRORS as exc:
         result.gaps.append(f"NSE corporate-action coverage unavailable at cutoff; raw comparisons unverified ({exc})")
@@ -479,7 +482,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
     # No fetch or extension of the restore window. Use an annual comparison
     # only when both local archives and action windows already span it.
     boundary = signal_day - timedelta(weeks=52)
-    if start and bse_start and max(start, bse_start) <= boundary:
+    if not closed_context and start and bse_start and max(start, bse_start) <= boundary:
         calendar = session_window(signal_day, 270)
         annual = [d for d in calendar if d >= boundary]
         if (calendar and calendar[-1] < boundary and annual[:51] == dates and len(annual) > 51
@@ -495,12 +498,14 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
     cumulative = {}
     truncated = defaultdict(int)
     next_day = signal_day
-    for offset in range(max(51, len(dates))):
+    for offset in range(2 if closed_context else max(51, len(dates))):
         day = next_day
         nse_isins = set()
         daily = {}
         sme = None
         folder = staged.staging_dir if offset == 0 else eod / str(day)
+        if closed_context:
+            folder = archive / "NSE" / str(day)
         if ("NSE" in open_exchanges and
                 (folder / "nse_reports" / f"sme_bands_complete_{day:%d%m%Y}.csv").is_file()):
             from titan.pipeline.sme_identity import read
@@ -513,7 +518,8 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime) -> Mom
                 continue
             try:
                 rows, nse_isins = _verified_copy(
-                    eod / str(day), archive / exchange / str(day), result,
+                    (archive / exchange / str(day)) if closed_context else eod / str(day),
+                    None if closed_context else archive / exchange / str(day), result,
                     lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence, nse_isins, sme),
                     conflict_at=conflicts.get((str(day), exchange)),
                 )
