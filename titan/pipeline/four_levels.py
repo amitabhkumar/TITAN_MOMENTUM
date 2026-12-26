@@ -49,7 +49,15 @@ def load(client, staged, cutoff):
         choices = [r for r in files if r["name"].startswith(PREFIX)]
         if not choices:
             return {"status": "UNAVAILABLE"}
-        [item] = choices
+        # An update is an additional immutable version, never a folder-order choice.
+        available = [(datetime.fromisoformat(r["modifiedTime"]), r) for r in choices]
+        available = [(t, r) for t, r in available if t <= cutoff]
+        if not available:
+            return {"status": "REJECTED", "reason": "NO_VERSION_AT_CUTOFF"}
+        latest = max(t for t, r in available)
+        [item] = [r for t, r in available if t == latest]
+        if item.get("shared") is True:
+            raise ValueError("Nonprivate reference")
         name = item["name"][len(PREFIX):]
         published = datetime.fromisoformat(item["modifiedTime"])
         if (not re.fullmatch(r"[0-9a-f]{64}\.json\.gz", name) or published > cutoff
@@ -71,6 +79,15 @@ def load(client, staged, cutoff):
                 or (prior.get("source_sha256") and prior["source_sha256"] != raw["source_sha256"])
                 or not all(_valid(k, row, published) for k, row in by_id.items())):
             raise ValueError("Invalid provenance")
+        definitions, aliases = {}, {}
+        for isin, row in by_id.items():
+            for code, label in zip(CODES, LABELS):
+                k = (code, row[code])
+                if definitions.setdefault(k, row[label]) != row[label]:
+                    raise ValueError("Conflicting hierarchy")
+            for k in ([("BSE", row["bse"])] if row["bse"] else []) + [("NSE", x) for x in row["nse"]]:
+                if aliases.setdefault(k, isin) != isin:
+                    raise ValueError("Multiple identities for a listing")
         for key, old in prior.get("matches", {}).items():
             new = by_id[old["isin"]]
             if (key not in new["nse"] or old["sector"] != new["sector"]
@@ -113,6 +130,10 @@ def _matches(staged, expected, rows):
                 continue
             if venue == "NSE":
                 ids = staged.deal_listing_isins.get((expected, sym, series), set())
+                if not ids and getattr(staged, "closed_comparison", None):
+                    q = (getattr(staged,"price_basis",None) or {}).get((venue,sym,series,expected))
+                    if q and q.adjustment_verified and q.close == r.bar.close and q.volume == r.bar.volume:
+                        ids = {q.isin}
                 code = next(iter(ids)) if len(ids) == 1 else ""
             else:
                 code = r.isin
@@ -136,19 +157,38 @@ def context(staged, digest):
         return meta
     try:
         rows = ref["by_isin"]
-        scan = digest["momentum_scan"]
-        expected = scan["signal_session"]
+        scan = digest.get("momentum_scan") or {}
+        run = digest.get("run_metadata", {})
+        expected = (scan.get("signal_session") or
+                    (run.get("market_closure") or {}).get("last_completed_normal_session"))
+        if not expected:
+            raise ValueError("No dated price session")
         labels, counts = _matches(staged, expected, rows)
         ids = {k[3] for k in labels}
+        # A predecessor is historical context only. Never change issuer labels,
+        # coverage counts or peer membership for the present security.
+        prior_context = {}
+        for key, proof in (getattr(staged, "split_predecessors", None) or {}).items():
+            venue, ticker, series, isin = key
+            old = proof["prior_isin"]
+            x = rows.get(old)
+            if (not x or isin in rows or venue != 'NSE' or isin != proof['current_isin']
+                    or not proof['bse'] or x['bse'] != proof['bse'] or ticker not in x['nse']
+                    or not proof['prior_date'] < proof['ex_date'] <= expected
+                    or datetime.fromisoformat(x["recorded"]).astimezone(IST).date().isoformat() > proof['prior_date']):
+                continue
+            prior_context["/".join(key)] = dict(proof, historical_only=True)
+            ids.add(old)
+        meta["predecessors"] = prior_context
         signals, questions = {}, {}
-        for signal in scan["observations"]:
+        for signal in scan.get("observations", []):
             e = signal["evidence"]
             key = (e["exchange"], e["ticker"], e["series"], e["isin"])
             if signal["signal_id"] in signals:
                 raise ValueError("Duplicate technical signal")
             ok = key in labels and e["signal_session"] == expected and e["close"] == labels[key]
             signals[signal["signal_id"]] = e["isin"] if ok else None
-        history = digest["research_follow_up"]["review"]["history"]
+        history = digest.get("research_follow_up", {}).get("review", {}).get("history", {})
         for q in history.get("items", []):
             if q["id"] in questions:
                 raise ValueError("Duplicate question")
@@ -157,6 +197,8 @@ def context(staged, digest):
             if ok:
                 ids.add(q["isin"])
         # Keep prices in their dated listings. Share only classification rows by ISIN.
+        if any(datetime.fromisoformat(rows[i]["recorded"]).astimezone(IST).date().isoformat() > expected for i in ids):
+            raise ValueError("Classification later than price session")
         meta.update(signal_session=expected, listing_counts=counts, signals=signals,
                     question_context_only=questions,
                     listings=[list(k) for k in sorted(labels)],

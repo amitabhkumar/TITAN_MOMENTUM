@@ -48,6 +48,7 @@ class MomentumHistory:
     sources: list[str] = field(default_factory=list)
     reported_values: dict = field(default_factory=dict)
     annual_dates: list[date] = field(default_factory=list)
+    bse_terms: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -340,7 +341,7 @@ def _restore_conflicts(archive: Path, staged: StagedSessionData, cutoff: datetim
 
 
 def _bse_actions(staged, signal, cutoff, result):
-    """Only prove absence of actions. Never guess an adjustment factor from free text."""
+    """Validate the BSE window. Raw terms can corroborate a separate dated NSE action."""
     run = _json(staged.staging_dir / "ingest_summary.json")
     if run["date_tag"] != staged.session_date:
         raise ValueError("wrong BSE action snapshot")
@@ -386,6 +387,10 @@ def _bse_actions(staged, signal, cutoff, result):
             raise ValueError("unidentified BSE action")
         if oldest < ex <= signal:
             affected.add(code)
+    result.bse_terms = defaultdict(list)
+    for row in rows:
+        ex = datetime.strptime(row["exdate"], "%Y%m%d").date()
+        result.bse_terms[(row["scrip_code"].strip(), ex)].append(row)
     result.sources.append("BSE corporate_actions.csv sha256=" + item["sha256"])
     return start, affected
 
@@ -495,6 +500,8 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
     open_exchanges = {"NSE", "BSE"}
     active = {}
     newer_close = {}
+    from titan.pipeline.action_boundary import SplitHistory, saved_confirmation
+    joins = SplitHistory(source_actions, saved_confirmation(eod, archive, cutoff, result))
     cumulative = {}
     truncated = defaultdict(int)
     next_day = signal_day
@@ -537,6 +544,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
             except _READ_ERRORS as exc:
                 result.gaps.append(f"{day} {exchange}: {exc}")
                 open_exchanges.remove(exchange)
+        joins.advance(day, daily, result, actions, result.reference, special_dates)
         if result.reference is not None:
             try:
                 result.reference.capture(day, daily, nse_isins)
@@ -580,6 +588,10 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
                     del active[key]
                     continue
                 sec, bar, prev = daily[key]
+                if bar.corporate_action_adj_factor != 1:
+                    truncated["pre-adjusted raw input"] += 1
+                    del active[key]
+                    continue
                 factor = 1.0
                 transition = []
                 if listing.adjustment_verified:
@@ -631,6 +643,25 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
         if next_day.year not in calendar_years:
             result.gaps.append(f"No verified calendar for {next_day.year}")
             break
+    # A closed report uses two price sessions only. Where the second date was
+    # a split, one additional already archived identity can establish a predecessor.
+    # No extra bar is appended to the signal, the estimator or the validation book.
+    if (closed_context and joins.after and joins.after[0] == dates[1]
+            and any(e['ca_type']=='split' for e in joins.by_date.get(dates[1], ()))):
+        try:
+            prior = dates[2]
+            before = {}
+            original_ids = set()
+            for venue in ('NSE','BSE'):
+                rows, original_ids = _verified_copy(
+                    archive / venue / str(prior), None, result,
+                    lambda folder, evidence: _daily(folder, prior, venue, cutoff, root, evidence, original_ids),
+                    conflict_at=conflicts.get((str(prior),venue)))
+                before.update(rows)
+            joins.advance(prior, before, result, actions, result.reference, special_dates)
+        except _READ_ERRORS as exc:
+            result.gaps.append(f"Historical classification predecessor unavailable ({type(exc).__name__})")
+    staged.split_predecessors = joins.confirmed
     result.sources.extend(f"Continuity only {older} to {newer} {venue} matched listings: {total}"
                           for (older, newer, venue), total in sorted(bridged.items()))
     result.gaps.extend(f"{older} to {newer} {venue} previous-close mismatches: {total}"

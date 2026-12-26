@@ -1369,9 +1369,12 @@ def adapt(
             raise ValueError("Breadth date mismatch")
         result.update(status="VALIDATED_SNAPSHOT", coverage=scope, point_in_time_reconstruction=False)
         if key == "shareholding":
-            from titan.ingest.bse_details import fetch_details, latest_filings
+            from titan.ingest.bse_details import fetch_details
+            from titan.ingest.ownership_selection import plan
 
-            items = latest_filings(rows)
+            items = plan(rows, datetime.fromisoformat(now()))
+            result["issuer_population"] = len({x["scrip_code"] for x in items})
+            result["interpretation"] = "Period eligibility needs issuer, revision and body checks."
             result["_detail_capture_active"] = True
             try:
                 details, errors = fetch_details(page, items, dest, "ownership", target)
@@ -1388,12 +1391,12 @@ def adapt(
                         details,
                         ["scrip_code", "url", "quarter", "tables"],
                         r["url"],
-                        "Latest original filing per issuer in the one-year index; original ownership tables parsed and retained",
+                        "Latest disclosures and period candidates, including unresolved ties. No current position inferred.",
                     )
                 )
             result.update(
                 status="VALIDATED_SNAPSHOT" if len(details) == len(items) and not errors else "PARTIAL",
-                coverage="One-year filing index plus latest original ownership tables per issuer.",
+                coverage="Latest publication and reporting-period candidates from the one-year index. Capture only.",
             )
         if key == "corporate_actions":
             dates = [datetime.strptime(str(x["exdate"]), "%Y%m%d").date() for x in rows]

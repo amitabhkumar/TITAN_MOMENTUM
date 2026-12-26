@@ -440,7 +440,10 @@ def attention(directory, day):
     path = Path(directory).parents[4] / "processed" / "sop_v3_latest_session_digest.json"
     if not path.is_file():
         return {}
-    payload = json.loads(path.read_bytes())
+    from titan.pipeline.handoff import read_pair
+    mode = {"ingest-eod":"EVENING_DISCOVERY","ingest-morning":"MORNING_SCAN"}.get(
+        Path(directory).parents[2].name)
+    payload = read_pair(path.parent, session=day, mode=mode, as_of=datetime.now(IST))
     history = payload.get("research_follow_up", {}).get("review", {}).get("history", {})
     if (payload.get("run_metadata", {}).get("session_date") != day
             or history.get("status") != "LOADED"):
@@ -572,6 +575,9 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                   counts["same_unreadable_url"] + counts["document_held"] - initial_holds,
                   remaining=len(eligible)+len(holds)-counts["saved"], stopped=failure,
                   pending_review=True, forecast_credit=False, finished=stamp())
+    result.update(collection_complete=not any((issues, failure, result["remaining"],
+                  result["pending_downloads"], result["held_or_retained"], text.get("remaining", 1))),
+                  assessment_complete=False)
     archive.put("status-" + key + ".json", pack(result))
     return result
 
@@ -603,10 +609,11 @@ def run(directory, day, start, budget):
     from titan.ingest.research_receipt import finish
     if getattr(store, "invalid_reviews", False):
         LOG.warning("TITAN_RESEARCH_RECEIPT held conflicting readback")
-        return
+        return False
     joined = finish(directory, day, store, deadline, stamp())
     if joined:
         LOG.warning("TITAN_RESEARCH_RECEIPT %s", json.dumps(joined))
+    return status["collection_complete"]
 
 
 def filing_limit(started, observed):
@@ -623,19 +630,22 @@ def after_sync(job, root, day, started):
         limit = filing_limit(started, datetime.now(IST))
         if limit < 30:
             LOG.warning("TITAN_FILING_DEFERRED budget")
-            return
+            return False
         directory = root / JOBS[job] / day / "bse_data" / "announcements"
         proc = subprocess.run([sys.executable, "-m", __name__, str(directory), day,
                                started.isoformat(), str(limit-10)], timeout=limit, check=False)
         if proc.returncode:
             LOG.warning("TITAN_FILING_INCOMPLETE worker exit %d", proc.returncode)
+        return proc.returncode == 0
     except Exception as exc:
         LOG.warning("TITAN_FILING_INCOMPLETE %s", type(exc).__name__)
+        return False
 
 
 if __name__ == "__main__":
     try:
-        run(*sys.argv[1:])
+        if not run(*sys.argv[1:]):
+            sys.exit(2)
     except Exception as exc:
         LOG.error("TITAN_FILING_INCOMPLETE %s", type(exc).__name__)
         sys.exit(1)

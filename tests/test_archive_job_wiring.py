@@ -30,12 +30,26 @@ def dispatch_with_drive(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_run_formal_pipeline_job", pipeline)
     monkeypatch.setattr(cli, "_run_manual_command", manual)
 
+    # This fixture stubs every job stage, including the post-sync sidecar.
+    worker = MagicMock(return_value=True)
+    monkeypatch.setattr("titan.ingest.filing_archive.after_sync", worker)
+
     def run(job, day):
         assert cli.dispatch(job, day, None, False, staging_dir=tmp_path / "staging") == 0
         sync.sync_up.assert_called_once_with()
+        if job == "run-morning" and day is None:
+            worker.assert_called_once()
         return sync.sync_down.call_args.kwargs, ingest, pipeline, manual
 
+    run.worker = worker
     return run
+
+
+def test_incomplete_sidecar_prevents_success(dispatch_with_drive):
+    dispatch_with_drive.worker.return_value = False
+    with pytest.raises(RuntimeError, match="Filing stage incomplete"):
+        dispatch_with_drive("run-morning", None)
+    dispatch_with_drive.worker.assert_called_once()
 
 
 @pytest.mark.parametrize("job,day,session,cutoff,trading", [

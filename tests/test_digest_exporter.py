@@ -232,6 +232,12 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     # Verify prior post-market recall is preserved across subsequent ephemeral morning runs
     frozen_json = next(p for p in frozen_dir.glob("TITAN_V3.0_*.json") if not p.name.endswith(".freeze_receipt.json"))
     rep = TitanRunReport.model_validate_json(frozen_json.read_text(encoding="utf-8"))
+    from datetime import datetime
+    from hashlib import sha256
+    from titan.schemas.sop_v3_models import FreezeRecord
+    verified = FreezeRecord.model_validate_json(next(frozen_dir.glob("*.freeze_receipt.json")).read_bytes())
+    assert verified.durably_frozen and verified.json_sha256 == sha256(frozen_json.read_bytes()).hexdigest()
+    rep = rep.model_copy(update={"freeze_record": verified})
     zero_metric = RecallMetricSummary(
         label="test",
         denominator=20,
@@ -259,6 +265,7 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     export_sop_v3_processed_artifacts(
         processed_dir=processed_dir,
         report=rep,
+        observed_cutoff=datetime.fromisoformat(rep.calendar_gate.cutoff_time_ist),
         staged_data=None,
         staging_dir=staging_dir,
         outcome_ledger=OutcomeLedger(ledger_dir / "outcomes.jsonl"),
@@ -268,6 +275,7 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
     export_sop_v3_processed_artifacts(
         processed_dir=processed_dir,
         report=rep,
+        observed_cutoff=datetime.fromisoformat(rep.calendar_gate.cutoff_time_ist),
         staged_data=None,
         staging_dir=staging_dir,
         outcome_ledger=OutcomeLedger(ledger_dir / "outcomes.jsonl"),

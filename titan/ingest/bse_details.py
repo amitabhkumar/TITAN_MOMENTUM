@@ -56,30 +56,9 @@ class Tables(HTMLParser):
 
 
 def latest_filings(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    latest: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        code = str(r["FLD_ScripCode"])
-        stamp = str(r.get("D") or "")
-        if not re.fullmatch(r"\d{6}", code):
-            raise ValueError("Invalid issuer identifier")
-        if code not in latest or stamp > str(latest[code].get("D") or ""):
-            latest[code] = r
-    out: list[dict[str, Any]] = []
-    for code, r in sorted(latest.items()):
-        url = urljoin("https://www.bseindia.com/", str(r.get("XBRLAttachment") or ""))
-        if not re.search("/" + code + r"_[^/]+\.html$", url, re.I):
-            raise ValueError("Unbound original filing URL for " + code)
-        out.append(
-            {
-                "scrip_code": code,
-                "url": url,
-                "publication_time": r.get("D"),
-                "quarter": r.get("sQtrName"),
-                "index_end_date": r.get("EndDate"),
-                "issuer": r.get("Company_NAme"),
-            }
-        )
-    return out
+    from datetime import datetime
+    from titan.ingest.ownership_selection import plan, IST
+    return plan(rows, datetime.now(IST))
 
 
 def fetch_details(

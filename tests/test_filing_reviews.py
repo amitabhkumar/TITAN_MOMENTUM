@@ -126,7 +126,10 @@ def test_formal_morning_freezes_only_cutoff_eligible_original_review(tmp_path, m
         assert output["accounting"]["assessed_items"] == int(credited)
         assert output["accounting"]["pending_items"] == int(not credited)
         if credited:
-            [card] = output["flagged_decisions"]
+            # A verified filing cannot itself grant trading access.
+            assert not output["flagged_decisions"] and not output["headline_decisions"]
+            [card] = output["developing_restriction_items"]
+            assert card["access_status"]["label"] == "Unknown"
             assert card["extension_review"]["prior_rise_pct"] is None
             assert "Unavailable" in card["prior_price_response"] and "+0.00%" not in card["prior_price_response"]
             for key in ("news_id", "attachment", "document_locator", "verified_facts"):

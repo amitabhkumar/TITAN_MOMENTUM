@@ -892,8 +892,6 @@ def export_sop_v3_processed_artifacts(
             digest_payload, staged_data, getattr(staged_data, "open_questions", None), observed_cutoff)
         from titan.pipeline.filing_continuity import compare
         digest_payload["filing_continuity"] = compare(digest_payload["triage_summary"])
-        from titan.pipeline.four_levels import context
-        digest_payload["four_levels"] = context(staged_data, digest_payload)
         if getattr(staged_data, "bse_delivery_history", None):
             from titan.pipeline.bse_delivery import export as export_delivery
             digest_payload["bse_delivery_history"] = export_delivery(staged_data.bse_delivery_history)
@@ -901,6 +899,9 @@ def export_sop_v3_processed_artifacts(
         if digest_payload["historical_industry"].get("status") == "HISTORICAL_ONLY":
             digest_payload["historical_industry"] = dict(
                 digest_payload["historical_industry"], industry_field_level="Basic Industry")
+    if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY):
+        from titan.pipeline.four_levels import context
+        digest_payload["four_levels"] = context(staged_data, digest_payload)
     if digest_payload.get("triage_summary", {}).get("pending_items"):
         from titan.pipeline.assessment_workflow import technical_queue
         from titan.pipeline.consolidation import join, review_seed, summary as research_summary
@@ -918,7 +919,6 @@ def export_sop_v3_processed_artifacts(
                 "status": "HELD", "reason": type(exc).__name__, "trade_clearance": False,
                 "forecast_credit": False
             }
-    _atomic_write_json(digest_path, digest_payload)
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
     recall_path = processed_dir / RECALL_SUMMARY_FILENAME
@@ -988,6 +988,8 @@ def export_sop_v3_processed_artifacts(
     }
     if recall_unavailable_reason:
         recall_payload["current_session_recall_unavailable_reason"] = recall_unavailable_reason
-    _atomic_write_json(recall_path, recall_payload)
+    from titan.pipeline.handoff import publish
+    publish(digest_path, recall_path, digest_payload, recall_payload,
+            staged_data, observed_cutoff, _atomic_write_json)
 
     return digest_path, recall_path

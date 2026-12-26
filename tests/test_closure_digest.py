@@ -41,7 +41,12 @@ def test_closed_digest_dates_evidence_and_keeps_only_earlier_outcomes(tmp_path, 
         "rolling_sessions_history": [{"session_date": day} for day in (friday, saturday, monday)],
     }))
 
+    from datetime import datetime
+    from titan.freeze.freezer import LocalFilesystemStorage, freeze_and_verify_report
+    report, _ = freeze_and_verify_report(report, storage=LocalFilesystemStorage(tmp_path / "fixture_frozen"))
+    assert report.freeze_record.durably_frozen
     digest_path, recall_path = export_sop_v3_processed_artifacts(
+        observed_cutoff=datetime.fromisoformat(report.calendar_gate.cutoff_time_ist),
         processed_dir=processed, report=report, staged_data=staged, staging_dir=staging,
         outcome_ledger=OutcomeLedger(tmp_path / "outcomes"), failure_ledger=FailureLedger(tmp_path / "failures"),
     )

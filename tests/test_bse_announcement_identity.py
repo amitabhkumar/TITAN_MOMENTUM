@@ -86,7 +86,14 @@ def test_compact_digest_exports_the_same_exact_identities(staged, tmp_path):
         freeze_record=FreezeRecord(artifact_basename=f"TITAN_V3.0_{DAY}_EVENING_RUN1",
                                    json_state="Unverified", durably_frozen=False),
     )
+    from datetime import datetime
+    from titan.freeze.freezer import LocalFilesystemStorage, freeze_and_verify_report
+    report, _ = freeze_and_verify_report(report, storage=LocalFilesystemStorage(tmp_path / "fixture_frozen"))
+    assert report.freeze_record.durably_frozen
+    # No independent price history for this single-day identity fixture.
+    staged.price_basis = {}
     path, _ = export_sop_v3_processed_artifacts(
+        observed_cutoff=datetime.fromisoformat(report.calendar_gate.cutoff_time_ist),
         processed_dir=tmp_path / "processed", report=report, staged_data=staged, staging_dir=tmp_path,
         outcome_ledger=OutcomeLedger(tmp_path / "outcomes.jsonl"), failure_ledger=FailureLedger(tmp_path / "failures.jsonl"),
     )

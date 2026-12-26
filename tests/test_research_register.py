@@ -12,7 +12,7 @@ from titan.schemas.sop_v3_models import SecurityIdentifier, CohortType, Decision
 CUTOFF = datetime.fromisoformat("2026-12-08T08:30:00+05:30")
 
 
-def exercise(tmp_path, *, count=1, mode=True, routine=False, attach=True, read=True, late=False):
+def exercise(tmp_path, *, count=1, mode=True, routine=False, attach=True, read=True, late=False, access=False):
     staged = StagedSessionData("2026-12-08", tmp_path)
     reviews = {}
     for j in range(count):
@@ -23,6 +23,10 @@ def exercise(tmp_path, *, count=1, mode=True, routine=False, attach=True, read=T
         sec = SecurityIdentifier(issuer_name=f"Example {j}", exchange="BSE", ticker=code,
                                  series="A", isin=isin, segment="BSEOnly")
         staged.bse_announcement_listings[code] = sec
+        if access:
+            from titan.schemas.sop_v3_models import AccessStatus, AccessLabel
+            staged.access_by_symbol_series[(code, "A")] = AccessStatus(
+                label=AccessLabel.NO_KNOWN_CONSTRAINT, effective_date="2026-12-08")
         staged.bse_announcements.append(dict(
             SCRIP_CD=code, NEWSID=key, ATTACHMENTNAME=name, NEWS_DT="2026-12-08T08:00:00",
             HEADLINE="Closure of Trading Window" if routine else "Contract update",
@@ -47,9 +51,16 @@ def test_research_does_not_fill_slots_or_create_rejections(tmp_path):
         assert card.bucket == DecisionBucket.DEVELOPING_RESTRICTION
 
 
+def test_review_alone_never_clears_unknown_access(tmp_path):
+    held = exercise(tmp_path, count=5, mode=False)
+    assert not held.flagged_decisions and not held.headline_decisions
+    assert len(held.developing_restriction_items) == 5
+    assert all(c.cohort == CohortType.FROZEN_UNISSUED for c in held.developing_restriction_items)
+
+
 def test_assessed_overflow_keeps_the_same_top_five(tmp_path):
-    five = exercise(tmp_path, count=5, mode=False)
-    more = exercise(tmp_path, count=9, mode=False)
+    five = exercise(tmp_path, count=5, mode=False, access=True)
+    more = exercise(tmp_path, count=9, mode=False, access=True)
     assert len(five.flagged_decisions) == 5
     assert five.flagged_decisions == more.flagged_decisions
     assert not more.rejected_thesis_items

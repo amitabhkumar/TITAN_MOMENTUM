@@ -65,6 +65,8 @@ def inspect_listing(bars, row, turnover, annual):
                                    close_location=None if bar.high == bar.low else
                                    (bar.close - bar.low)/(bar.high-bar.low),
                                    prior_sessions=len(bars)-1, prior_high=high)
+        values['structure']['window'] = '20/50 normal sessions'
+        values['structure']['annual_verified'] = bool(annual_ok)
         if annual_ok:
             values['4'] = {'prior_high_52w': high, 'breakout_52w': bar.close > high}
     return values
@@ -103,6 +105,7 @@ def measure(history, listings):
     return dict(status='Measured', session=history.signal_session, universe=len(expected),
                 all_keys=expected == set(map(identity, listings)) and len(expected)==len(listings),
                 fingerprint=fingerprint(listings), checked=dict(counts),
+                structure_20_50_checked=counts['structure'], annual_checked=counts['4'],
                 annual_prior_sessions=max(0, len(history.annual_dates)-1), measurements=stats)
 
 

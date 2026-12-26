@@ -109,7 +109,21 @@ class Consolidate(TestCase):
             store = SimpleNamespace(files={}, proofs={}, put=lambda name,b:saves.update({name:b}))
             for job, mode in (("ingest-morning","MORNING_SCAN"),("ingest-eod","EVENING_DISCOVERY")):
                 self.doc["run_metadata"]["mode"] = mode
-                file.write_bytes(encode(self.doc))
+                from titan.pipeline.handoff import publish, LISTS
+                self.doc.pop("handoff", None)
+                self.doc["run_metadata"].update(cutoff_time_ist=STAMP,
+                    artifact_basename="test-freeze",completeness="PRELIMINARY")
+                self.doc.update(generated_at_ist=STAMP,four_levels={"status":"UNAVAILABLE"},
+                    market_movers={k:[] for k in LISTS},
+                    pdf_delivery=dict(durably_frozen=True,frozen_sha256="1"*64,
+                        json_state="Verified",artifact_basename="test-freeze"),
+                    routes_coverage=[dict(route_id=i,status="Partial") for i in range(1,10)])
+                self.doc["triage_summary"].update(headline_decisions=[],flagged_decisions=[],
+                    routine_items=[],accounting=dict(raw_items=1,unique_items=1,
+                        pending_items=1,routine_items=0,assessed_items=0))
+                recall=dict(generated_at_ist=STAMP,latest_session_date=STAMP[:10],latest_run_mode=mode)
+                publish(file,folder/"sop_v3_recall_summary.json",self.doc,recall,None,
+                        datetime.fromisoformat(STAMP),lambda p,value:p.write_bytes(encode(value)))
                 source = Path(temp)/"staging"/job/STAMP[:10]/"bse_data"/"announcements"
                 obj = finish(source, STAMP[:10], store, monotonic()+90, STAMP)
                 self.assertEqual(obj["sha256"],digest(saves[obj["name"]]))

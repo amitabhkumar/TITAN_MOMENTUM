@@ -781,17 +781,24 @@ class GoogleDriveStateSync:
         processed_files_pushed = 0
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
-            for p in sorted(processed_dir.glob("*.json")):
+            # Publish the verified pair first and its commit receipt last.
+            for p in sorted(processed_dir.glob("*.json"),
+                            key=lambda q: (q.name == "sop_v3_publication_receipt.json", q.name)):
                 if p.name.startswith(("sop_v3_review_seed_", "sop_v3_open_questions_", "sop_v3_admitted_", "sop_v3_primary_")):
                     continue  # Private inputs are immutable. Preserve their availability time.
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name == "sop_v3_bse_filing_reviews.json":
                     continue
-                self.client.upsert_bytes(
+                uploaded = self.client.upsert_bytes(
                     processed_folder_id,
                     p.name,
                     p.read_bytes(),
                     mimetype="application/json",
                 )
+                if p.name in ("sop_v3_latest_session_digest.json", "sop_v3_recall_summary.json",
+                              "sop_v3_publication_receipt.json"):
+                    remote, _ = uploaded
+                    if self.client.download_bytes(remote) != p.read_bytes():
+                        raise ValueError("Research publication differs from the local record")
                 processed_files_pushed += 1
 
         if archive_failures:
