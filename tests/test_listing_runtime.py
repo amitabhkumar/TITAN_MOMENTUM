@@ -74,6 +74,19 @@ class TestListingRuntime(unittest.TestCase):
             attach(data, None, None, DAY, NOW, "ingest-eod")
             self.assertEqual(access(data, "NSE", *KEY, ISIN).label, AccessLabel.UNKNOWN)
 
+    def test_complete_same_venue_decision_and_explicit_hold(self):
+        ctx, data = staged()
+        record = data.market_references[KEY]
+        record.update(checks_complete=True, pending_checks=[])
+        ctx.exact[KEY] = (ISIN, dict(sha=digest(record), normal_market="Unknown", mode="NORMAL_MAINBOARD"))
+        data.access_by_symbol_series[KEY] = AccessStatus(label=AccessLabel.NO_KNOWN_CONSTRAINT)
+        with patch("titan.ingest.listing_runtime.load", return_value=ctx):
+            attach(data, None, None, DAY, NOW, "ingest-eod")
+            self.assertEqual(access(data, "NSE", *KEY, ISIN).label, AccessLabel.NO_KNOWN_CONSTRAINT)
+            ctx.conflicts[CODE] = (ISIN, OTHER)
+            attach(data, None, None, DAY, NOW, "ingest-eod")
+            self.assertEqual(access(data, "NSE", *KEY, ISIN).label, AccessLabel.UNKNOWN)
+
     def test_pinned_conflict_does_not_substitute(self):
         ctx, _ = staged()
         raw = reference()

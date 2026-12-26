@@ -5,6 +5,7 @@ Listing observations can withhold a label but can never confer trading access.
 """
 from __future__ import annotations
 
+from collections import Counter
 import csv
 import io
 import json
@@ -196,10 +197,11 @@ def load(saved, session, cutoff, job):
         rows, rejects = session_rows(payload, signal, target)
         if rejects:
             ctx.issues.append("NSE:excluded_rows=" + str(sum(rejects.values())))
+        counts = Counter(pair for pairs in ctx.nse.by_isin.values() for pair in pairs)
         for key, proof in rows.items():
             sym, series, isin = json.loads(key)
             if (ctx.nse.by_isin.get(isin, []).count((sym, series)) == 1
-                    and ctx.nse.by_symbol.get(sym) == {isin}):
+                    and counts[(sym, series)] == 1):
                 ctx.exact[(sym, series)] = (isin, proof)
     except Exception as exc:
         ctx.issues.append("NSE:" + type(exc).__name__)
@@ -222,6 +224,12 @@ def attach(staged, client, root, session, cutoff, job):
         label = "Unknown"
         if isin and record and proof["sha"] == row_digest(record):
             label = proof["normal_market"]
+            # The session comparison alone cannot grant clearance. Preserve
+            # an independently completed same-session access decision only.
+            if (label == "Unknown" and proof["mode"] in {"NORMAL_SME", "NORMAL_MAINBOARD"}
+                    and record.get("checks_complete") is True and record.get("pending_checks") == []
+                    and staged.access_by_symbol_series[key].label == AccessLabel.NO_KNOWN_CONSTRAINT):
+                label = AccessLabel.NO_KNOWN_CONSTRAINT.value
             if label != "Unavailable" and (isin in held or not ctx.register_sha):
                 label = "Unknown"
         original = staged.access_by_symbol_series[key]
