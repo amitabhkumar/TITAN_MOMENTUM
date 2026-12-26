@@ -894,13 +894,21 @@ def dispatch(
                 ingest_job,
                 pipeline_job,
             )
-            ingest_rc = _run_ingest_job(
-                ingest_job,
-                target_date,
-                now_ist=start_ist,
-                watermark_ledger=watermark_ledger,
-                staging_dir=staging_dir,
-            )
+            from contextlib import nullcontext
+
+            scope = nullcontext()
+            if job == "run-weekly" and drive_sync is not None:
+                from titan.ingest.weekly_ownership import weekly_session
+
+                scope = weekly_session(drive_client, start_ist)
+            with scope:
+                ingest_rc = _run_ingest_job(
+                    ingest_job,
+                    target_date,
+                    now_ist=start_ist,
+                    watermark_ledger=watermark_ledger,
+                    staging_dir=staging_dir,
+                )
             if ingest_rc != 0:
                 logger.warning(
                     "Sequential Run '%s': '%s' returned rc=%d; proceeding to '%s' so PRELIMINARY JSON & PDF are still delivered (SOP-04/15).",
