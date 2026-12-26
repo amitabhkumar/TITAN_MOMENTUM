@@ -1,18 +1,60 @@
 {
   "year": 2027,
-  "status": "provisional",
-  "official": false,
-  "reviewed_at": "2026-12-06",
-  "note": "Provisional 2027 calendar pending official NSE/BSE 2027 trading holiday circular (typically published mid-to-late December 2026). Replace immediately with official exchange circular dates once published.",
-  "source": "https://www.bseindia.com/static/markets/marketinfo/listholi.aspx",
+  "status": "official",
+  "official": true,
+  "reviewed_at": "2026-12-26",
+  "source": "https://www.bseindia.com/downloads/UploadDocs/Notices/20261222-8/20261222-8.html",
   "nse_sources": [
-    "https://www.nseindia.com/resources/exchange-communication-holidays?apiversion=v2"
+    "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf"
   ],
+  "segment": "Equity",
+  "circulars": {
+    "NSE": "NSE/CMTR/78111",
+    "BSE": "20261222-8"
+  },
+  "published_at": "2026-12-22",
+  "note": "Regular equity sessions only. Verify later exchange amendments and the separate Muhurat timing circular before activating any special session.",
   "holidays": [
-    "2027-01-26"
+    "2027-01-26",
+    "2027-03-10",
+    "2027-03-22",
+    "2027-03-26",
+    "2027-04-14",
+    "2027-04-15",
+    "2027-04-19",
+    "2027-05-17",
+    "2027-06-16",
+    "2027-10-29"
   ],
   "holiday_names": {
-    "2027-01-26": "Republic Day"
+    "2027-01-26": "Republic Day",
+    "2027-03-10": "Ramzan Id (Id-Ul-Fitr)",
+    "2027-03-22": "Holi",
+    "2027-03-26": "Good Friday",
+    "2027-04-14": "Dr. Babasaheb Ambedkar Jayanti",
+    "2027-04-15": "Shri Ram Navami",
+    "2027-04-19": "Shri Mahavir Jayanti",
+    "2027-05-17": "Bakri Id",
+    "2027-06-16": "Muharram",
+    "2027-10-29": "Diwali Laxmi Pujan (Muhurat trading announced, hours pending)"
   },
-  "special_sessions": []
+  "weekend_holidays": {
+    "2027-03-06": "Mahashivratri",
+    "2027-05-01": "Maharashtra Day",
+    "2027-08-15": "Independence Day",
+    "2027-09-04": "Ganesh Chaturthi",
+    "2027-10-02": "Mahatma Gandhi Jayanti",
+    "2027-10-09": "Dussehra",
+    "2027-10-30": "Diwali-Balipratipada",
+    "2027-11-14": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2027-12-25": "Christmas"
+  },
+  "special_sessions": [],
+  "pending_special_sessions": {
+    "2027-10-29": {
+      "name": "Muhurat Trading",
+      "hours_ist": null,
+      "status": "announced_hours_pending"
+    }
+  }
 }

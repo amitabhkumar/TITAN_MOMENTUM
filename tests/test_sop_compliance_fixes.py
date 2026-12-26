@@ -18,18 +18,29 @@ def test_previous_trading_day_skips_weekend_and_holiday():
     assert previous_trading_day("2026-12-28") == "2026-12-24"
 
 
-def test_2027_provisional_and_uncovered_year_disclosure():
+def test_2027_official_and_uncovered_year_disclosure():
     rep_day = evaluate_calendar_gate(RunMode.EVENING_DISCOVERY, "2027-01-26")
     assert rep_day.is_trading_day is False
     assert "Republic Day" in rep_day.notes
-    assert "PROVISIONAL 2027" in rep_day.notes
+    assert "PROVISIONAL 2027" not in rep_day.notes
 
     regular_2027 = evaluate_calendar_gate(RunMode.EVENING_DISCOVERY, "2027-01-27")
     assert regular_2027.is_trading_day is True
-    assert "PROVISIONAL 2027" in regular_2027.notes
+    assert "PROVISIONAL 2027" not in regular_2027.notes
 
     with pytest.raises(ValidationError, match="SOP-02"):
         evaluate_calendar_gate(RunMode.EVENING_DISCOVERY, "2029-05-02")
+
+
+def test_provisional_calendar_disclosure(tmp_path):
+    (tmp_path / "example.json").write_text(
+        '{"year":2027,"status":"provisional","official":false,'
+        '"holidays":["2027-01-26"],"holiday_names":{"2027-01-26":"Republic Day"}}'
+    )
+    for day, regular in (("2027-01-26", False), ("2027-01-27", True)):
+        gate = evaluate_calendar_gate(RunMode.EVENING_DISCOVERY, day, calendar_dir=tmp_path)
+        assert gate.is_trading_day is regular
+        assert "PROVISIONAL 2027" in gate.notes
 
 
 class _FakeDriveClient:

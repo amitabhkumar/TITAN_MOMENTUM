@@ -87,6 +87,13 @@ def _parse_int(raw: str | None) -> int | None:
         return None
 
 
+def _apply_pending_sessions(saved: dict[str, Any], holidays: set[date], special: set[date]) -> None:
+    """A live notice announcing a date alone cannot verify special session hours."""
+    pending = {date.fromisoformat(day) for day in saved.get("pending_special_sessions", {})}
+    special.difference_update(pending)
+    holidays.update(pending)
+
+
 def targets(
     now: datetime,
     explicit: str | None = None,
@@ -353,6 +360,7 @@ def collect(
                 if cal_dir.exists():
                     for file in cal_dir.glob("*.json"):
                         saved = json.loads(file.read_text())
+                        _apply_pending_sessions(saved, holidays, special)
                         if saved["year"] in years:
                             continue
                         holidays.update(date.fromisoformat(x) for x in saved["holidays"])
