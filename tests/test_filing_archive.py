@@ -353,3 +353,20 @@ def test_match_versioned_file_by_both_content_hashes(tmp_path):
     info.update(sha256Checksum="0" * 64)
     assert ar.Archive(store).recorded(items[0])
     store.download_bytes.assert_called_once_with(key)
+
+
+@pytest.mark.parametrize("job", ["run-morning", "run-evening"])
+def test_worker_receives_only_remaining_time_after_a_long_sync(job, tmp_path, monkeypatch):
+    from datetime import timedelta
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return START + timedelta(seconds=900)
+    task = MagicMock()
+    task.return_value.returncode = 0
+    monkeypatch.setattr(ar, "datetime", Clock)
+    monkeypatch.setattr(ar.subprocess, "run", task)
+    ar.after_sync(job, tmp_path, DAY, START)
+    task.assert_called_once()
+    assert task.call_args.kwargs["timeout"] == 870
+    assert task.call_args.args[0][-1] == "860"
