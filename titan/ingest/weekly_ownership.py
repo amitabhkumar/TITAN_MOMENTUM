@@ -16,6 +16,7 @@ from pathlib import Path
 
 from titan.ingest.bse_data import now, official, page_blocked
 from titan.ingest.bse_details import Tables
+from titan.ingest.ownership_selection import header, qualification
 
 current_session = ContextVar("weekly_ownership_session", default=None)
 COLLECT_SECONDS = 32 * 60  # measured from job start, including preceding ingest steps
@@ -87,7 +88,7 @@ class Drive:
                 match = NAME.fullmatch(meta["name"])
                 if not match or match[1] > target:
                     continue
-                _check(meta.get("shared") is False and meta.get("sha256Checksum") == match[3]
+                _check(meta.get("shared") is False and meta.get("sha256Checksum") in (None, match[3])
                        and 0 < int(meta["size"]) < 2 * MAX_BATCH, "Invalid archive metadata")
                 desc = meta["description"].encode()
                 _check(_sha(desc) == match[2], "Index digest mismatch")
@@ -107,7 +108,8 @@ class Drive:
         _check(result["id"] == file_id and self.folder in result["parents"]
                and result["name"] == name and not result.get("trashed")
                and result.get("shared") is False and int(result["size"]) == len(data)
-               and result["sha256Checksum"] == _sha(data)
+               and (result.get("sha256Checksum") == _sha(data)
+                    or (result.get("sha256Checksum") is None and self.client.download_bytes(file_id) == data))
                and (description is None or result.get("description") == description),
                "Drive checkpoint readback failed")
         return file_id
@@ -127,6 +129,7 @@ def _restore(store, meta, wanted, target):
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         _check(len(z.infolist()) == 2 * len(keys) + 1 and
                sum(x.file_size for x in z.infolist()) <= 2 * MAX_BATCH, "Unbounded archive")
+        _check(len(set(z.namelist())) == len(z.namelist()), "Duplicate archive member")
         def member(path):
             _check(z.getinfo(path).file_size <= MAX_FILE, "Oversized member")
             return z.read(path)
@@ -143,7 +146,9 @@ def _restore(store, meta, wanted, target):
             for obj in (entry, entry["table_file"]):
                 body = member(obj["file"])
                 _check(len(body) == obj["bytes"] and _sha(body) == obj["sha256"], "Invalid member")
-            _check(len(json.loads(body)) == entry["tables"], "Invalid ownership tables")
+            parsed = json.loads(body)
+            _check(len(parsed) == entry["tables"], "Invalid ownership tables")
+            entry["ownership_header"] = header(parsed)
             records[key] = _decorate(entry, file_id, name, target, True)
     _check(records.keys() == wanted, "Incomplete checkpoint")
     return records
@@ -162,7 +167,8 @@ class Batch:
         return dict(file=name, bytes=len(data), sha256=_sha(data))
 
     def add(self, item, raw, tables, count, target):
-        stem = "ownership_" + item["scrip_code"]
+        stem = "ownership_" + item["scrip_code"] + "_" + _key(item)
+        item = {**item, "ownership_header": header(json.loads(tables))}
         self.rows.append(dict(item, **self.member(stem + ".html", raw),
                               table_file=self.member(stem + "_tables.json", tables),
                               tables=count, captured_for=target, retrieved_at=now(),
@@ -298,7 +304,10 @@ def collect(session, page, items, dest: Path, target):
     store = None
     try:
         _check(date.fromisoformat(target).isoformat() == target, "Invalid run date")
-        _check(items and len({i["scrip_code"] for i in items}) == len(items), "Ambiguous weekly population")
+        _check(items and len(set(keys)) == len(items) == len({i["url"] for i in items}),
+               "Duplicate weekly filing")
+        _check(len({i["scrip_code"] for i in items}) == len(items) or
+               all("selection" in i for i in items), "Ambiguous weekly population")
         for item in items:
             code = item["scrip_code"]
             _check(re.fullmatch(r"[0-9]{6}", code) and official(item["url"])
@@ -331,12 +340,27 @@ def collect(session, page, items, dest: Path, target):
         store = None
 
     rows = [accepted[k] for k in keys if k in accepted]
+    reference = {}
+    if any("selection" in i for i in items):
+        from types import SimpleNamespace
+        from titan.pipeline.four_levels import load
+        levels = load(client, SimpleNamespace(session_date=target), datetime.fromisoformat(now()))
+        reference = {r['bse']: isin for isin, r in levels.get('by_isin', {}).items() if r['bse']}
+    for item, key in zip(items, keys):
+        if key in accepted and "selection" in item:
+            row = accepted[key]
+            # The same immutable document can have a different role on a later run.
+            row["selection"] = item["selection"]
+            row["qualification"] = qualification(item, row["ownership_header"], reference)
     remaining = [row for row, k in zip(items, keys) if k not in accepted]
     if remaining and not errors:
         errors.append({"error": "UNFINISHED_OWNERSHIP"})
     progress = dict(schema=SCHEMA, target=target, population=len(items), validated=len(rows),
                     reused=sum(bool(r["reused_from_run"]) for r in rows), remaining=remaining,
                     errors=errors, finished_at=now(), complete=not errors and not remaining)
+    progress.update(issuer_count=len({i["scrip_code"] for i in items}),
+                    current_positions_verified=0,
+                    selection_checks=sum(bool(r.get("qualification", {}).get("holds")) for r in rows))
     receipts = _json(rows)
     if store is not None:
         try:

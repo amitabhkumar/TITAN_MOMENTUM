@@ -706,7 +706,7 @@ def _run_formal_pipeline_job(
         from titan.pipeline.sector_evidence import historical_context
         staged_data.industry_context = historical_context(drive_client, staged_data, observed_cutoff)
     if (mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY)
-            and not closed_discovery and staged_data):
+            and staged_data):
         from titan.pipeline.four_levels import load as load_levels
         staged_data.four_levels = load_levels(drive_client, staged_data, observed_cutoff)
     digest_path, recall_summary_path = export_sop_v3_processed_artifacts(
@@ -968,7 +968,8 @@ def dispatch(
             if job in ("run-evening", "run-morning") and target_date is None and sys.exc_info()[0] is None:
                 from titan.ingest.filing_archive import after_sync
 
-                after_sync(job, staging_dir, session_date, start_ist)
+                if after_sync(job, staging_dir, session_date, start_ist) is False:
+                    raise RuntimeError("Filing stage incomplete. Preserve this run and resume only missing work.")
 
 
 def build_parser() -> argparse.ArgumentParser:

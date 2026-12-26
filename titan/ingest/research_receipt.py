@@ -58,11 +58,13 @@ def finish(directory, day, store, deadline, prepared):
     path = folder / "sop_v3_latest_session_digest.json"
     if not path.is_file():
         return None
+    from titan.pipeline.handoff import read_pair
     raw = path.read_bytes()
-    doc = json.loads(raw)
-    run = doc["run_metadata"]
     mode = {"ingest-eod":"EVENING_DISCOVERY","ingest-morning":"MORNING_SCAN"}.get(
         Path(directory).parents[2].name)
+    doc = read_pair(folder, session=day, mode=mode, as_of=instant(prepared))
+    check(json.loads(raw) == doc, "Digest changed during handoff")
+    run = doc["run_metadata"]
     check(mode and run["mode"] == mode and run["session_date"] == day and
           instant(run["completion_time_ist"]) <= instant(prepared), "Worker and digest differ")
     if not run["is_trading_day"] or not doc.get("triage_summary", {}).get("pending_items"):

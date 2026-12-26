@@ -207,7 +207,9 @@ def run_discovery_triage(
         seen_lineages.add(lineage_id)
         seq = len(seen_lineages)
         review = ev.get("review")
-        event_id = f"EV-{session_date.replace('-', '')}-{seq:04d}"
+        from titan.pipeline.handoff import event_key
+        event_id = event_key(ev["source"], ev["raw_id"], lineage_id,
+                             ev.get("scrip_code") or isin_key, ev.get("attachment") or "")
         decision_id = f"DEC-{run_id}-{seq:04d}"
         notice = ev.get("notice")
         attachment = ev.get("attachment", "")
