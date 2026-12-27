@@ -7,6 +7,7 @@ import json
 import re
 
 from titan.pipeline.scan_validation import identity, reference, same
+from titan.pipeline.window_evidence import components, seal
 
 
 def fingerprint(rows):
@@ -31,7 +32,7 @@ def turnover20(values, bars):
     return amounts[0] * 20 / fsum(amounts[1:])
 
 
-def inspect_listing(bars, row, turnover, annual):
+def inspect_listing(bars, row, turnover, annual, *, detail=None):
     """SourceBook.window supplies independent adjusted quotes, newest first."""
     values = {}
     if not bars or not row.adjustment_verified or row.signal_session != str(bars[0].day):
@@ -48,6 +49,8 @@ def inspect_listing(bars, row, turnover, annual):
     bar = bars[0]
     if bar.volume <= 0 or not 0 < bar.low <= bar.close <= bar.high:
         return values
+    if detail is not None:
+        detail.update(components(bars, matches))
     # Never substitute an issue price, zero, stale close or a different listing.
     from titan.pipeline.scan_validation import linked
     if (len(bars) > 1 and matches("previous_close") and bars[1].day < bar.day and bars[1].volume > 0
@@ -88,6 +91,7 @@ def measure(history, listings):
         return {'status': 'No reference'}
     counts = Counter()
     stats = {}
+    parts = {}
     expected = set(book.series)
     for row in listings:
         key = identity(row)
@@ -107,14 +111,20 @@ def measure(history, listings):
                 moves = [f for d, f in book.moves.get(key, {}).items() if bars[1].day < d <= bars[0].day]
                 if len(moves) == 1 and moves[0] and linked(original[1].close * moves[0], bars[1].close):
                     bars = [bars[0]._replace(previous=bars[1].close), *bars[1:]]
-        result = inspect_listing(bars, row, history.reported_values.get(key, {}), history.annual_dates)
+        detail = {}
+        result = inspect_listing(bars, row, history.reported_values.get(key, {}),
+                                 history.annual_dates, detail=detail)
+        if detail:
+            parts['/'.join(key)] = detail
         counts.update(result.keys())
         # Retain actual measurements for review, without adding signals.
         if result:
             stats['/'.join(key)] = result
+    stamp = fingerprint(listings)
     return dict(status='Measured', session=history.signal_session, universe=len(expected),
                 all_keys=expected == set(map(identity, listings)) and len(expected)==len(listings),
-                fingerprint=fingerprint(listings), checked=dict(counts),
+                fingerprint=stamp, checked=dict(counts), components=parts,
+                components_sha256=seal(history.signal_session, stamp, parts),
                 structure_20_50_checked=counts['structure'], annual_checked=counts['4'],
                 annual_prior_sessions=max(0, len(history.annual_dates)-1), measurements=stats)
 
