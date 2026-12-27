@@ -70,3 +70,28 @@ def validate(folder, *, report, freeze, expected_run, revision, session, mode, a
                 revision=revision, parent=proof["frozen_sha256"], completeness=run["completeness"],
                 routes={r["route_id"]: r["status"] for r in doc["routes_coverage"]},
                 requires_review=True, trade_clearance=False, forecast_credit=False)
+
+
+def recover_review(folder, *, handoff, review, check_record, render, check_pdf,
+                   lookup, publish, **expected):
+    """Opt-in only. Callers pin a single journal before reading attachments.
+
+    Validate the already selected session before handing a research inventory
+    to the reviewer. Re-entering after delivery only verifies persisted bytes.
+    """
+    from titan.pipeline.review_recovery import preflight
+
+    preflight()
+    result = {}
+
+    def verify():
+        checked = validate(folder, **expected)
+        stamp = checked['session'] + 'T' + MODE_CUTOFF_TIMES[RunMode(checked['mode'])]
+        pin = {k: checked[k] for k in ('mode', 'session', 'run', 'revision', 'target')}
+        require(dict(pin, cutoff=stamp) == handoff.pin)
+        result.update(checked)
+        return True
+
+    return handoff.deliver(validate=verify, review=lambda: review(result),
+                           check_record=check_record, render=render,
+                           check_pdf=check_pdf, lookup=lookup, publish=publish)
