@@ -232,8 +232,10 @@ class StagedSessionData:
                 key = (exchange, symbol, row.series, row.bar.session_date, None if nse else row.isin)
                 raw = getattr(row, "turnover_lacs" if nse else "turnover_value", None)
                 paise = None
-                if (key not in reported and row.validation.is_valid and row.session_date == row.bar.session_date
-                        and type(raw) in (int, float)):
+                if (key not in reported and type(raw) in (int, float)
+                        and getattr(getattr(row, "validation", None), "is_valid", False) is True
+                        and row.bar.session_date
+                        and getattr(row, "session_date", None) == row.bar.session_date):
                     amount = Decimal(str(raw)) * (10_000_000 if nse else 100)
                     if amount.is_finite() and amount > 0 and amount == amount.to_integral_value():
                         paise = int(amount)

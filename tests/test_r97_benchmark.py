@@ -26,6 +26,8 @@ def from_staging(exchange, amount, duplicate=False, session=DAY, lookup="EQ"):
     row = N(symbol="TEST",scrip_code="123456",series="EQ" if nse else "A",isin=isin,
             session_date=session,bar=bar,turnover_lacs=amount,turnover_value=amount,
             validation=N(is_valid=True))
+    if session is None:
+        del row.session_date
     e=N(issuer_name="Example",ticker=row.symbol if nse else row.scrip_code,series=row.series,
         isin=isin,exchange=exchange,signal_bar=bar,prev_close=100,rvol20=3.)
     rows=[row]*(1+int(duplicate))
@@ -87,6 +89,10 @@ class Benchmark(TestCase):
     def test_wrong_session_and_duplicate(self):
         self.assertIsNone(from_staging("NSE",10,session="2024-04-01"))
         self.assertIsNone(from_staging("BSE",100,duplicate=True))
+
+    def test_no_unstamped_turnover(self):
+        for exchange in ["NSE", "BSE"]:
+            self.assertIsNone(from_staging(exchange, 10, session=None))
 
     def test_late_benchmark_rejected(self):
         with self.assertRaises(ValueError):
