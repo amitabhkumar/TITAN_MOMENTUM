@@ -105,3 +105,26 @@ class TestReviewContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate(folder, **args)
 
+
+    def test_market_holiday_followed_by_weekend(self):
+        from titan.common.calendar_gate import RunMode, evaluate_calendar_gate, next_trading_day
+        from titan.pipeline.handoff import price_day
+
+        for session in ("2026-12-25", "2026-12-26", "2026-12-27"):
+            gate = evaluate_calendar_gate(RunMode.EVENING_DISCOVERY, session)
+            self.assertTrue(gate.exchange_calendar_checked)
+            self.assertFalse(gate.is_trading_day)
+            price = price_day({"mode": MODES[0], "session_date": session,
+                               "is_trading_day": gate.is_trading_day})
+            self.assertEqual(price, "2026-12-24")
+            self.assertEqual(next_trading_day(session), "2026-12-28")
+            args = dict(mode=MODES[0], session="2026-12-25", target="2026-12-28",
+                        price_session=price, review_day=session, last_close="2026-12-24",
+                        next_session=next_trading_day(session), closed=True)
+            self.assertEqual(calendar_scope(**args), "SAME_SESSION" if session == args["session"]
+                             else "PRICES_ONLY")
+            with self.assertRaises(ValueError):
+                calendar_scope(**(args | dict(price_session=session)))
+        self.assertEqual(price_day({"session_date": "2026-12-28", "mode": MODES[1],
+                                    "is_trading_day": True}), "2026-12-24")
+        self.assertTrue(evaluate_calendar_gate(RunMode.MORNING_SCAN, "2026-12-28").is_trading_day)
