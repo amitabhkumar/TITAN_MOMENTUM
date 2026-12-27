@@ -41,6 +41,9 @@ def validate(folder, *, report, freeze, expected_run, revision, session, mode, a
     meta = doc.get("handoff") or {}
     require(doc["sop_version"] == original["sop_version"] == recall.get("sop_version") == SOP_VERSION_LOCK)
     require((run["run_id"], run["session_date"], run["mode"]) == (expected_run, session, mode))
+    from titan.pipeline.handoff import price_day
+    from titan.pipeline.review_contract import binding
+    require(proof.get("review_binding") == binding(doc, recall, price_day(run)))
     require(proof["run"] == run and proof["handoff"] == meta and not checks(doc))
     require(meta.get("version") == VERSION and meta.get("holds") == [] and meta.get("purpose") == "RESEARCH_ONLY")
     require(meta.get("trade_clearance") is False and meta.get("forecast_credit") is False)
@@ -95,3 +98,35 @@ def recover_review(folder, *, handoff, review, check_record, render, check_pdf,
     return handoff.deliver(validate=verify, review=lambda: review(result),
                            check_record=check_record, render=render,
                            check_pdf=check_pdf, lookup=lookup, publish=publish)
+
+
+def closed_price_context(folder, *, report, freeze, expected_run, revision, session,
+                         as_of, withdrawn=()):
+    """Read an earlier verified evening strictly as prices on a subsequent closure."""
+    from datetime import timedelta
+    from titan.common.calendar_gate import previous_trading_day
+    from titan.pipeline.handoff import LISTS
+    from titan.pipeline.review_contract import calendar_scope
+    require(as_of.utcoffset() is not None)
+    review = as_of.astimezone(IST).date()
+    day = review.isoformat()
+    require(session < day and previous_trading_day(str(review + timedelta(days=1))) < day)
+    # Validate at the end of the publisher's day without changing its dates or decision time.
+    archived = datetime.fromisoformat(session + "T23:59:59.999999+05:30")
+    raw = (Path(folder) / "sop_v3_latest_session_digest.json").read_bytes()
+    doc = json.loads(raw, object_pairs_hook=object_pairs)
+    require(fingerprint(doc) == revision)
+    checked = validate(folder, report=report, freeze=freeze, expected_run=expected_run,
+                       revision=revision, session=session, mode="EVENING_DISCOVERY",
+                       as_of=archived, withdrawn=withdrawn)
+    last = previous_trading_day(day)
+    movers = doc["market_movers"]
+    rows = [row for key in LISTS for row in movers[key]]
+    require(rows and all(row["price_session_date"] == last for row in rows))
+    scope = calendar_scope(mode=checked["mode"], session=session, target=checked["target"],
+                           price_session=last, review_day=day, last_close=last,
+                           next_session=next_trading_day(day), closed=True)
+    return dict(scope=scope, publication=expected_run, revision=revision, review_day=day,
+                price_session=last, target=checked["target"], news_coverage="UNVERIFIED",
+                market_movers={key: movers[key] for key in LISTS},
+                trade_clearance=False, forecast_credit=False, allow_decisions=False)
