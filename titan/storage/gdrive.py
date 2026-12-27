@@ -342,6 +342,7 @@ class GoogleDriveStateSync:
         self.frozen_dir = frozen_dir
         self.staging_dir = staging_dir
         self._downloaded_eod_hashes: dict[Path, bytes] = {}
+        self._publication_versions = {}
         self._job: str | None = None
         self._session_date: str | None = None
 
@@ -566,7 +567,10 @@ class GoogleDriveStateSync:
         processed_dir.mkdir(parents=True, exist_ok=True)
         processed_pulled = 0
         processed_folder_id = self.client.ensure_folder("processed")
-        for item in self.client.list_files(processed_folder_id):
+        from titan.pipeline.publication_sync import versions
+        processed_items = self.client.list_files(processed_folder_id)
+        self._publication_versions = versions(processed_items)
+        for item in processed_items:
             name = str(item.get("name", ""))
             if name.endswith(".json"):
                 raw = self.client.download_bytes(str(item["id"]))
@@ -721,6 +725,19 @@ class GoogleDriveStateSync:
         for item in sorted(manifests, key=lambda pair: pair[1].name == "ingest_summary.json"):
             upload(self.client, item)
 
+    def _needs_publication(self, folder: Path) -> bool:
+        """An empty historical archive sync has no review. Never skip a live or partial set."""
+        from titan.pipeline.publication_sync import NAMES
+        job = self._job or ""
+        if job.startswith("run-"):
+            return True
+        if not job.startswith("pipeline-"):
+            return False
+        if not self._session_date or self._session_date >= datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat():
+            return True
+        return bool(self._publication_versions or any((folder / name).exists() for name in NAMES)
+                    or any(self.frozen_dir.glob(f"TITAN_V3.0_{self._session_date}_*.json")))
+
     def sync_up(
         self,
         *,
@@ -779,27 +796,30 @@ class GoogleDriveStateSync:
         self._push_staging(staging_tasks)
         processed_dir = self.staging_dir.parent / "processed"
         processed_files_pushed = 0
+        publish_review = self._needs_publication(processed_dir)
+        if publish_review and not processed_dir.is_dir():
+            raise ValueError("Missing review publication directory")
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
-            # Publish the verified pair first and its commit receipt last.
-            for p in sorted(processed_dir.glob("*.json"),
-                            key=lambda q: (q.name == "sop_v3_publication_receipt.json", q.name)):
+            from titan.pipeline.publication_sync import NAMES, commit, snapshot
+            for p in sorted(processed_dir.glob("*.json")):
+                if p.name in NAMES:
+                    continue  # Only the formal publisher owns these files.
                 if p.name.startswith(("sop_v3_review_seed_", "sop_v3_open_questions_", "sop_v3_admitted_", "sop_v3_primary_")):
                     continue  # Private inputs are immutable. Preserve their availability time.
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name == "sop_v3_bse_filing_reviews.json":
                     continue
-                uploaded = self.client.upsert_bytes(
+                self.client.upsert_bytes(
                     processed_folder_id,
                     p.name,
                     p.read_bytes(),
                     mimetype="application/json",
                 )
-                if p.name in ("sop_v3_latest_session_digest.json", "sop_v3_recall_summary.json",
-                              "sop_v3_publication_receipt.json"):
-                    remote, _ = uploaded
-                    if self.client.download_bytes(remote) != p.read_bytes():
-                        raise ValueError("Research publication differs from the local record")
                 processed_files_pushed += 1
+            if publish_review:
+                raw = snapshot(processed_dir, self.frozen_dir, job=self._job, session=self._session_date)
+                processed_files_pushed += commit(self.client, processed_folder_id, raw,
+                                                 self._publication_versions)
 
         if archive_failures:
             raise OSError(f"EOD archive publication failed; pruning skipped: {archive_failures}")

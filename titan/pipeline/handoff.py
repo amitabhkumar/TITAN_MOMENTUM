@@ -203,6 +203,8 @@ def publish(path, recall_path, doc, recall, staged, observed, write):
         raise ValueError("Digest readback mismatch")
     receipt = dict(run=doc["run_metadata"], revision_sha256=digest, handoff=meta, queue=queue,
                    frozen_sha256=doc["pdf_delivery"]["frozen_sha256"])
+    from titan.pipeline.review_contract import binding
+    receipt["review_binding"] = binding(reopened, recall, price_day(receipt["run"]))
     commit = path.with_name("sop_v3_publication_receipt.json")
     write(commit, receipt)
     if json.loads(commit.read_bytes()) != receipt:
