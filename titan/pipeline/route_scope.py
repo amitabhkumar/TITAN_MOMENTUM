@@ -4,6 +4,8 @@ from datetime import date
 from math import isfinite, isclose
 import re
 
+from titan.pipeline.window_evidence import annotate
+
 
 def numeric(value):
     return type(value) in (int, float) and isfinite(value)
@@ -87,11 +89,11 @@ def market_scope(scan):
             problems.append("count_mismatch")
         if count != total:
             problems.append("unmeasured_listings")
-        if key == "4" and (proof.get("annual_prior_sessions") or 0) < 50:
+        if key == "4" and (count != total or (proof.get("annual_prior_sessions") or 0) < 50):
             problems.append("unverified_annual_history")
         coverage[key] = dict(checked=count, declared=total, outstanding=total-count,
                              by_exchange=dict(by_venue), issues=sorted(set(problems)))
-    coverage["4"]["shorter_window_checked"] = coverage.pop("structure")["checked"]
+    annotate(coverage, scan, proof, val.get("held") or {})
     return coverage
 
 
