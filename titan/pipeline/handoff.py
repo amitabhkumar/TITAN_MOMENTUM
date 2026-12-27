@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from titan.common.calendar_gate import IST, next_trading_day, previous_trading_day
+from titan.pipeline.queue_integrity import inventory
 
 LISTS = ('top_gainers', 'top_losers', 'high_delivery_movers', 'high_turnover_movers')
 DISCOVERY = ('EVENING_DISCOVERY', 'MORNING_SCAN')
@@ -63,7 +64,12 @@ def checks(doc):
             or datetime.fromisoformat(run['completion_time_ist']) < datetime.fromisoformat(run['cutoff_time_ist'])):
         reasons.append('UNSUPPORTED_COMPLETION')
     gates = doc.get("route_evidence_checks")
-    if gates and run["completeness"] == "COMPLETE" and gates.get("pending_checks") != 0:
+    if gates is not None and "coverage_pending" in gates and "INVALID_ROUTE_SET" not in reasons:
+        from titan.pipeline.reference_refresh import route_controls
+        if fingerprint(gates) != fingerprint(route_controls(doc)):
+            reasons.append("STALE_ROUTE_EVIDENCE")
+    if run["completeness"] == "COMPLETE" and run["mode"] in DISCOVERY and (
+            not gates or gates.get("pending_checks") != 0 or gates.get("coverage_pending") != 0):
         reasons.append("UNVERIFIED_ROUTE_EVIDENCE")
     carry = doc.get("carried_question_scope")
     if carry is not None and run["completeness"] == "COMPLETE":
@@ -145,7 +151,7 @@ def seal(doc, recall, staged, observed):
         holds.append("MIXED_RECALL")
     return dict(version=VERSION, target=target, observed=observed.isoformat() if observed else None,
                 holds=sorted(set(holds)), purpose="RESEARCH_ONLY", trade_clearance=False, forecast_credit=False,
-                all_routes_done=not holds and not doc.get("route_evidence_checks", {}).get("pending_checks")
+                all_routes_done=not holds and doc.get("route_evidence_checks", {}).get("coverage_pending") == 0
                 and all(r['status']=='Done' for r in doc['routes_coverage']),
                 digest_sha256=fingerprint(doc), recall_sha256=fingerprint(recall))
 
@@ -176,6 +182,12 @@ def publish(path, recall_path, doc, recall, staged, observed, write):
     # Publish the commit record last. A torn pair cannot pass the reader.
     meta = seal(doc, recall, staged, observed)
     doc["handoff"] = meta
+    if not meta["holds"]:
+        try:
+            queue = inventory(doc)
+            meta["queue_sha256"] = queue["queue_sha256"]
+        except (ValueError, TypeError, KeyError):
+            meta["holds"].append("INVALID_QUEUE_INVENTORY")
     if meta["holds"]:
         # The previous run is invalid for this run ID. Retain an explicit failure receipt.
         write(path.with_name("sop_v3_publication_receipt.json"),
@@ -186,9 +198,10 @@ def publish(path, recall_path, doc, recall, staged, observed, write):
         raise ValueError("Recall readback mismatch")
     write(path, doc)
     digest = fingerprint(doc)
-    if fingerprint(json.loads(path.read_bytes())) != digest:
+    reopened = json.loads(path.read_bytes())
+    if fingerprint(reopened) != digest or inventory(reopened) != queue:
         raise ValueError("Digest readback mismatch")
-    receipt = dict(run=doc["run_metadata"], revision_sha256=digest, handoff=meta,
+    receipt = dict(run=doc["run_metadata"], revision_sha256=digest, handoff=meta, queue=queue,
                    frozen_sha256=doc["pdf_delivery"]["frozen_sha256"])
     commit = path.with_name("sop_v3_publication_receipt.json")
     write(commit, receipt)
@@ -208,6 +221,10 @@ def read_pair(folder, *, session, mode, as_of, expected_run=None, expected_hash=
     proof = read("sop_v3_publication_receipt.json")
     doc = read("sop_v3_latest_session_digest.json")
     if (proof["run"] != doc["run_metadata"] or proof["handoff"] != doc.get("handoff")
+            or ("queue_sha256" in doc.get("handoff", {}) and (
+                "queue" not in proof or proof["queue"].get("queue_sha256") != doc["handoff"]["queue_sha256"]))
+            or ("queue" in proof and proof["queue"] != inventory(doc))
+            or proof.get("frozen_sha256") != doc["pdf_delivery"]["frozen_sha256"]
             or proof.get("revision_sha256") != fingerprint(doc)
             or (expected_hash is not None and expected_hash != proof["revision_sha256"])
             or (expected_run is not None and expected_run != proof["run"]["run_id"])):

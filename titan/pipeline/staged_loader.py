@@ -220,11 +220,37 @@ class StagedSessionData:
 
     def build_baseline_candidates(self) -> list[PreCutoffBaselineCandidate]:
         """Build PreCutoffBaselineCandidate list for SOP-19 same-cutoff RVOL20 baseline."""
+        from decimal import Decimal
+
+        # Build the lookup once. NSE reports lakh rupees and BSE reports rupees.
+        # Missing, inconsistent or duplicate entries never use a price-volume proxy.
+        reported = {}
+        for exchange, rows in (("NSE", self.nse_equity_rows), ("BSE", self.bse_equity_rows)):
+            for row in rows:
+                nse = exchange == "NSE"
+                symbol = row.symbol if nse else row.scrip_code
+                key = (exchange, symbol, row.series, row.bar.session_date, None if nse else row.isin)
+                raw = getattr(row, "turnover_lacs" if nse else "turnover_value", None)
+                paise = None
+                if (key not in reported and row.validation.is_valid and row.session_date == row.bar.session_date
+                        and type(raw) in (int, float)):
+                    amount = Decimal(str(raw)) * (10_000_000 if nse else 100)
+                    if amount.is_finite() and amount > 0 and amount == amount.to_integral_value():
+                        paise = int(amount)
+                reported[key] = paise
+
         candidates: list[PreCutoffBaselineCandidate] = []
         for entry in self.build_market_mover_entries():
             if entry.signal_bar.close is None or entry.prev_close <= 0:
                 continue
             ret_pct = ((entry.signal_bar.close - entry.prev_close) / entry.prev_close) * 100.0
+            key = (entry.exchange, entry.ticker, entry.series, entry.signal_bar.session_date,
+                   None if entry.exchange == "NSE" else entry.isin)
+            amount = reported.get(key)
+            if entry.exchange == "NSE" and amount is not None:
+                listing = self.universe.get_exchange_record(entry.isin, "NSE")
+                if not listing or (listing.security.ticker, listing.security.series) != (entry.ticker, entry.series):
+                    amount = None
             candidates.append(
                 PreCutoffBaselineCandidate(
                     issuer_name=entry.issuer_name,
@@ -234,6 +260,7 @@ class StagedSessionData:
                     isin=entry.isin,
                     prior_return_pct=round(ret_pct, 4),
                     rvol20=entry.rvol20,
+                    reported_turnover_paise=amount,
                 )
             )
         return candidates

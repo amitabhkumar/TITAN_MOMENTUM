@@ -37,25 +37,35 @@ def inspect_listing(bars, row, turnover, annual):
     if not bars or not row.adjustment_verified or row.signal_session != str(bars[0].day):
         return values
     expected = reference(bars)
-    if any(not same(getattr(row, name), value) for name, value in expected.items()):
+    # Validate the shared observation first. A missing or inconsistent optional
+    # measurement cannot suppress a supported, independent measurement.
+    def matches(*names):
+        return all(hasattr(row, name) and same(getattr(row, name), expected[name]) for name in names)
+
+    shared = ("signal_session", "close", "volume", "prior_sessions", "history_start", "history_end")
+    if not matches(*shared):
         return values
     bar = bars[0]
     if bar.volume <= 0 or not 0 < bar.low <= bar.close <= bar.high:
         return values
     # Never substitute an issue price, zero, stale close or a different listing.
     from titan.pipeline.scan_validation import linked
-    if (len(bars) > 1 and bars[1].day < bar.day and bars[1].volume > 0
+    if (len(bars) > 1 and matches("previous_close") and bars[1].day < bar.day and bars[1].volume > 0
             and linked(getattr(bar, "previous", None), bars[1].close) and linked(row.previous_close, bars[1].close)):
         values["1"] = dict(prior_session=str(bars[1].day), close=bar.close,
                            prior_close=bars[1].close, change_pct=(bar.close / bars[1].close - 1) * 100)
     ratio = turnover20(turnover, bars)
-    if ratio is not None and row.rvol20 is not None and row.volume_20d_high is not None:
+    if (ratio is not None and matches("rvol20", "volume_20d_high", "prior_max_volume_20d")
+            and row.rvol20 is not None and row.volume_20d_high is not None):
         values['2'] = {'reported_value_ratio20': ratio}
-    if (len(bars) >= 21 and all(b.delivery is not None and 0 <= b.delivery <= b.volume
+    if (len(bars) >= 21 and matches("delivery_pct", "delivery_vs_20d_mean_ratio")
+            and all(b.delivery is not None and 0 <= b.delivery <= b.volume
                                 for b in bars[:21]) and row.delivery_pct is not None
             and row.delivery_vs_20d_mean_ratio is not None):
         values['3'] = {'delivery_pct': row.delivery_pct, 'quantity_ratio20': row.delivery_vs_20d_mean_ratio}
-    if (len(bars) >= 51 and row.ma50 is not None and row.ma50_cross is not None and
+    if (len(bars) >= 51 and matches("ma50", "previous_ma50", "ma50_cross", "previous_close")
+            and matches(*(name for name in expected if name.endswith(("_20d", "_50d"))))
+            and row.ma50 is not None and row.ma50_cross is not None and
             all(getattr(row, f'{name}_{n}d') is not None for n in (20, 50)
                 for name in ('breakout', 'breakdown'))):
         high = max(b.high for b in bars[1:])

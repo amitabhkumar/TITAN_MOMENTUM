@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import groupby
+from math import isfinite
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -36,6 +38,7 @@ class PreCutoffBaselineCandidate(BaseModel):
     isin: str
     prior_return_pct: float
     rvol20: float | None = None
+    reported_turnover_paise: int | None = Field(default=None, gt=0, strict=True)
 
 
 class BaselinePick(BaseModel):
@@ -51,6 +54,7 @@ class BaselinePick(BaseModel):
     isin: str
     prior_return_pct: float
     rvol20: float
+    reported_turnover_paise: int | None = Field(default=None, gt=0, strict=True)
     realized_daily_return_pct: float | None = None
     realized_signed_return_pct: float | None = None
 
@@ -66,6 +70,7 @@ class SameCutoffRvol20Baseline(BaseModel):
     cutoff_time_ist: str
     created_at_ist: str
     is_backfilled_after_outcomes: Literal[False] = False
+    turnover_tie_holds: dict[str, list[str]] = Field(default_factory=dict)
     top5_positive: list[BaselinePick] = Field(default_factory=list, max_length=5)
     top5_negative: list[BaselinePick] = Field(default_factory=list, max_length=5)
 
@@ -109,7 +114,7 @@ def build_same_cutoff_rvol20_baseline(
         clean_isin = c.isin.strip().upper()
         if not is_ordinary_equity(exchange=c.exchange, series=c.series, isin=clean_isin):
             continue
-        if c.rvol20 is None or c.rvol20 <= 0:
+        if c.rvol20 is None or not isfinite(c.rvol20) or c.rvol20 <= 0 or not isfinite(c.prior_return_pct):
             continue
         if abs(c.prior_return_pct) <= 1e-9:
             continue
@@ -126,15 +131,28 @@ def build_same_cutoff_rvol20_baseline(
 
     deduped = list(by_isin.values())
 
-    pos_sorted = sorted(
-        [c for c in deduped if c.prior_return_pct > 0],
-        key=lambda x: (-float(x.rvol20 or 0.0), -x.prior_return_pct, x.ticker),
-    )[:5]
+    # Apply the V3 benchmark tie rule only within an exact RVOL20 group.
+    # An unresolved group touching a scored slot blocks that side without
+    # substituting a lower-ranked candidate. A tie below the budget is immaterial.
+    holds: dict[str, list[str]] = {}
 
-    neg_sorted = sorted(
-        [c for c in deduped if c.prior_return_pct < 0],
-        key=lambda x: (-float(x.rvol20 or 0.0), x.prior_return_pct, x.ticker),
-    )[:5]
+    def select(side: str, pool: list[PreCutoffBaselineCandidate]) -> list[PreCutoffBaselineCandidate]:
+        chosen: list[PreCutoffBaselineCandidate] = []
+        ordered = sorted(pool, key=lambda x: -float(x.rvol20 or 0))
+        for _, group in groupby(ordered, key=lambda x: x.rvol20):
+            tie = list(group)
+            if len(tie) > 1:
+                if any(c.reported_turnover_paise is None for c in tie):
+                    holds[side] = sorted(c.isin.strip().upper() for c in tie)
+                    return []
+                tie.sort(key=lambda x: (-(x.reported_turnover_paise or 0), x.isin.strip().upper()))
+            chosen.extend(tie[:5-len(chosen)])
+            if len(chosen) == 5:
+                break
+        return chosen
+
+    pos_sorted = select("Positive", [c for c in deduped if c.prior_return_pct > 0])
+    neg_sorted = select("Negative", [c for c in deduped if c.prior_return_pct < 0])
 
     top5_pos = [
         BaselinePick(
@@ -148,6 +166,7 @@ def build_same_cutoff_rvol20_baseline(
             isin=c.isin.strip().upper(),
             prior_return_pct=c.prior_return_pct,
             rvol20=float(c.rvol20),
+            reported_turnover_paise=c.reported_turnover_paise,
         )
         for idx, c in enumerate(pos_sorted, start=1)
     ]
@@ -164,6 +183,7 @@ def build_same_cutoff_rvol20_baseline(
             isin=c.isin.strip().upper(),
             prior_return_pct=c.prior_return_pct,
             rvol20=float(c.rvol20),
+            reported_turnover_paise=c.reported_turnover_paise,
         )
         for idx, c in enumerate(neg_sorted, start=1)
     ]
@@ -173,6 +193,7 @@ def build_same_cutoff_rvol20_baseline(
         session_date=session_date,
         cutoff_time_ist=cutoff_time_ist,
         created_at_ist=created_at_ist,
+        turnover_tie_holds=holds,
         top5_positive=top5_pos,
         top5_negative=top5_neg,
     )
@@ -324,6 +345,9 @@ def _aggregate_window(
 
     # Same-cutoff baseline realized performance
     base_picks: list[BaselinePick] = []
+    # A one-sided or incomplete comparison cannot support a combined edge claim.
+    if any(b.turnover_tie_holds for b in baselines or []):
+        baselines = None
     for b in baselines or []:
         base_picks.extend(b.top5_positive)
         base_picks.extend(b.top5_negative)
