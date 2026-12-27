@@ -725,6 +725,19 @@ class GoogleDriveStateSync:
         for item in sorted(manifests, key=lambda pair: pair[1].name == "ingest_summary.json"):
             upload(self.client, item)
 
+    def _needs_publication(self, folder: Path) -> bool:
+        """An empty historical archive sync has no review. Never skip a live or partial set."""
+        from titan.pipeline.publication_sync import NAMES
+        job = self._job or ""
+        if job.startswith("run-"):
+            return True
+        if not job.startswith("pipeline-"):
+            return False
+        if not self._session_date or self._session_date >= datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat():
+            return True
+        return bool(self._publication_versions or any((folder / name).exists() for name in NAMES)
+                    or any(self.frozen_dir.glob(f"TITAN_V3.0_{self._session_date}_*.json")))
+
     def sync_up(
         self,
         *,
@@ -783,6 +796,9 @@ class GoogleDriveStateSync:
         self._push_staging(staging_tasks)
         processed_dir = self.staging_dir.parent / "processed"
         processed_files_pushed = 0
+        publish_review = self._needs_publication(processed_dir)
+        if publish_review and not processed_dir.is_dir():
+            raise ValueError("Missing review publication directory")
         if processed_dir.exists():
             processed_folder_id = self.client.ensure_folder("processed")
             from titan.pipeline.publication_sync import NAMES, commit, snapshot
@@ -800,7 +816,7 @@ class GoogleDriveStateSync:
                     mimetype="application/json",
                 )
                 processed_files_pushed += 1
-            if (self._job or "").startswith(("pipeline-", "run-")):
+            if publish_review:
                 raw = snapshot(processed_dir, self.frozen_dir, job=self._job, session=self._session_date)
                 processed_files_pushed += commit(self.client, processed_folder_id, raw,
                                                  self._publication_versions)

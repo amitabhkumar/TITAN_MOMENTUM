@@ -128,3 +128,31 @@ class TestReviewContract(unittest.TestCase):
         self.assertEqual(price_day({"session_date": "2026-12-28", "mode": MODES[1],
                                     "is_trading_day": True}), "2026-12-24")
         self.assertTrue(evaluate_calendar_gate(RunMode.MORNING_SCAN, "2026-12-28").is_trading_day)
+    def test_empty_history_sync_can_never_publish_a_partial_set(self):
+        from titan.storage.gdrive import GoogleDriveStateSync
+        from titan.pipeline.publication_sync import NAMES
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            sync = GoogleDriveStateSync(None, frozen_dir=folder)
+            sync._job = "pipeline-evening"
+            sync._session_date = "2000-01-03"
+            self.assertFalse(sync._needs_publication(folder))
+            for name in NAMES:
+                (folder / name).touch()
+                self.assertTrue(sync._needs_publication(folder))
+                (folder / name).unlink()
+            sync._publication_versions = {NAMES[0]: ("key", "v", "hash")}
+            self.assertTrue(sync._needs_publication(folder))
+            sync._publication_versions = {}
+            seal = folder / "TITAN_V3.0_2000-01-03_REVIEW.json"
+            seal.touch()
+            self.assertTrue(sync._needs_publication(folder))
+            seal.unlink()
+            sync._job = "run-evening"
+            self.assertTrue(sync._needs_publication(folder))
+            sync._job = "pipeline-morning"
+            sync._session_date = "2999-01-01"
+            self.assertTrue(sync._needs_publication(folder))
+            sync._job = "ingest-eod"
+            self.assertFalse(sync._needs_publication(folder))
