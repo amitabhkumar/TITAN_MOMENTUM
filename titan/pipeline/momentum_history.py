@@ -520,6 +520,9 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
                 sme = read(folder, day, cutoff)
             except _READ_ERRORS + (EOFError,) as exc:
                 result.gaps.append(f"{day} separate SME evidence held ({type(exc).__name__})")
+        elif ("NSE" in open_exchanges and (offset or morning or closed_context)
+              and getattr(staged, "sme_history", None) is not None):
+            sme = staged.sme_history.get(archive, day, cutoff, result.gaps)
         for exchange in ("NSE", "BSE"):
             if exchange not in open_exchanges:
                 continue

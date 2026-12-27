@@ -33,7 +33,7 @@ def read(folder, day, cutoff):
     check(sha256(raw).hexdigest()==band["sha256"] and len(raw)==band["bytes"]<=2_000_000)
     rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), strict=True))
     check(len(rows)==band["rows"] and rows)
-    ids = dated_master(path, day.isoformat(), cutoff)
+    ids = dated_master(path, day.isoformat(), cutoff, active_only=True)
     seen = Counter((r["Symbol"].strip(),r["Series"].strip()) for r in rows)
     candidates = {}
     for x in rows:
