@@ -42,12 +42,31 @@ def snapshot(folder, frozen, *, job, session, as_of=None):
     return raw
 
 
+def _verify_duplicate(client, parent, raw, baseline, current):
+    """Reconcile a listing change only when no write is needed or permitted."""
+    def identical(items):
+        return (set(items) == set(NAMES)
+                and len({items[k][0] for k in NAMES}) == len(NAMES)
+                and all(items[k][0] == baseline[k][0]
+                        and items[k][2] == sha256(raw[k]).hexdigest() for k in NAMES))
+
+    if not identical(baseline) or not identical(current):
+        raise ValueError("Drive publication changed since input selection")
+    for name in NAMES:
+        if client.download_bytes(current[name][0]) != raw[name]:
+            raise ValueError("Duplicate publication readback mismatch")
+    if not identical(versions(client.list_files(parent))):
+        raise ValueError("Duplicate publication changed during readback")
+    return 0
+
+
 def commit(client, parent, raw, baseline):
     """Only a known, byte-identical remote save can resolve an uncertain response."""
     if set(raw) != set(NAMES) or any(not raw[k] for k in NAMES):
         raise ValueError("Incomplete publication")
-    if versions(client.list_files(parent)) != baseline:
-        raise ValueError("Drive publication changed since input selection")
+    current = versions(client.list_files(parent))
+    if current != baseline:
+        return _verify_duplicate(client, parent, raw, baseline, current)
     expected = {}
     written = 0
     for name in NAMES:

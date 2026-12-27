@@ -80,6 +80,78 @@ class TestPublication(unittest.TestCase):
             commit(remote, "test", self.raw, {})
         self.assertEqual(remote.written, [NAMES[0]])
 
+    def changed_listing(self):
+        remote = Remote()
+        remote.data.update(self.raw)
+        baseline = versions(remote.list_files("test"))
+        original = remote.list_files
+        remote.list_files = lambda parent: [dict(v, version="2") for v in original(parent)]
+        return remote, baseline
+
+    def test_changed_version_requires_full_duplicate_readback(self):
+        remote, baseline = self.changed_listing()
+        with patch.object(remote, "download_bytes", wraps=remote.download_bytes) as get:
+            self.assertEqual(commit(remote, "test", self.raw, baseline), 0)
+            self.assertEqual([c.args[0] for c in get.call_args_list], list(NAMES))
+        self.assertFalse(remote.written)
+
+    def test_version_change_never_allows_new_writes(self):
+        remote, baseline = self.changed_listing()
+        with self.assertRaises(ValueError):
+            commit(remote, "test", {**self.raw, NAMES[1]: b"new data"}, baseline)
+        self.assertFalse(remote.written)
+
+    def test_changed_listing_requires_original_ids_and_checksums(self):
+        for mutation in ("id", "missing", "checksum", "aliased", "changed", "duplicate"):
+            with self.subTest(mutation=mutation):
+                remote, baseline = self.changed_listing()
+                items = remote.list_files("test")
+                if mutation == "id":
+                    items[0]["id"] = "replacement"
+                elif mutation == "missing":
+                    items.pop()
+                elif mutation == "checksum":
+                    items[0].pop("sha256Checksum")
+                elif mutation == "aliased":
+                    items[1]["id"] = items[0]["id"]
+                elif mutation == "changed":
+                    items[1]["sha256Checksum"] = sha256(b"other").hexdigest()
+                else:
+                    items.append(items[0])
+                remote.list_files = lambda parent: items
+                with self.assertRaises(ValueError):
+                    commit(remote, "test", self.raw, baseline)
+                self.assertFalse(remote.written)
+
+    def test_changed_listing_wrong_bytes_rejected(self):
+        remote, baseline = self.changed_listing()
+        remote.download_bytes = lambda key: b"wrong"
+        with self.assertRaisesRegex(ValueError, "readback mismatch"):
+            commit(remote, "test", self.raw, baseline)
+        self.assertFalse(remote.written)
+
+    def test_update_during_duplicate_readback_rejected(self):
+        remote, baseline = self.changed_listing()
+        def racing_read(name):
+            if name == NAMES[-1]:
+                remote.data[NAMES[0]] = b"replaced after read"
+            return remote.data[name]
+        remote.download_bytes = racing_read
+        with self.assertRaisesRegex(ValueError, "changed during readback"):
+            commit(remote, "test", self.raw, baseline)
+        self.assertFalse(remote.written)
+
+    def test_partial_and_unpinned_baseline_blocked(self):
+        for absent in (True, False):
+            remote, baseline = self.changed_listing()
+            if absent:
+                del baseline[NAMES[-1]]
+            else:
+                baseline[NAMES[0]] = (NAMES[0], "1", None)
+            with self.assertRaises(ValueError):
+                commit(remote, "test", self.raw, baseline)
+            self.assertFalse(remote.written)
+
     def test_mixed_final(self):
         remote = Remote()
         original = remote.list_files
