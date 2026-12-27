@@ -239,11 +239,11 @@ class SourceBook:
         return output
 
 
-def screen(history, compute):
+def screen(history, compute, *, excluded_etfs=()):
     """Build a checked input list. Nothing from a failed listing goes to triggers or lookups."""
     book = history.reference
     issues = defaultdict(list)
-    missing = set(history.unmatched)
+    missing = set(history.unmatched).difference(excluded_etfs)
     notes = []
     accepted = []
     counted = Counter()

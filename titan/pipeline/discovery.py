@@ -136,7 +136,9 @@ def run_discovery_triage(
             venue, tail = key.split("/", 1)
             symbol, series, _ = tail.rsplit("/", 2)
             staged.momentum_holds.add((venue, symbol, series))
-        for key in momentum_scan.validation["unmatched_symbols"]:
+        # Exclusions still block any stock join, including on a prior-close morning.
+        funds = momentum_scan.validation.get("etf_reconciliation", {}).get("excluded", [])
+        for key in [*momentum_scan.validation["unmatched_symbols"], *funds]:
             symbol, series = key.rsplit("/", 1)
             staged.momentum_holds.add(("NSE", symbol, series))
         staged.momentum_by_listing = {
