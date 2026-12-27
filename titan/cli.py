@@ -427,6 +427,9 @@ def _run_formal_pipeline_job(
             )
             if staged_data.sector_issues and sector_route.status == RouteStatus.DONE:
                 sector_route.status = RouteStatus.PARTIAL
+        if drive_client is not None:
+            from titan.pipeline.sme_history import History
+            staged_data.sme_history = History(drive_client)
         if gate.is_trading_day and not closed_discovery:
             from titan.pipeline.bse_delivery import prepare as prepare_delivery
             staged_data.bse_delivery_history = prepare_delivery(drive_client, staging_dir, observed_cutoff)

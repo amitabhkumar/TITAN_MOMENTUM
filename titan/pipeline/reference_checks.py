@@ -18,7 +18,7 @@ def _require(test):
         raise ValueError("Unverified NSE master")
 
 
-def dated_master(folder, day, cutoff):
+def dated_master(folder, day, cutoff, *, active_only=False):
     source = Path(folder)
     report = source / "nse_reports"
     filename = f"NSE_CM_security_{date.fromisoformat(day):%d%m%Y}.csv.gz"
@@ -45,7 +45,9 @@ def dated_master(folder, day, cutoff):
     count = 0
     for x in reader:
         count += 1
-        rows[x["TckrSymb"].strip(), x["SctySrs"].strip()].append(x["ISIN"].strip())
+        # A deleted row is never positive listing evidence. Preserve ambiguity.
+        isin = x["ISIN"].strip() if not active_only or x.get("DelFlg", "N") == "N" else ""
+        rows[x["TckrSymb"].strip(), x["SctySrs"].strip()].append(isin)
     _require(count and count == rec["rows"])
     return {k:v[0] for k, v in rows.items() if len(v) == 1 and re.fullmatch(r"IN[A-Z0-9]{9}[0-9]", v[0])}
 
