@@ -504,6 +504,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
     joins = SplitHistory(source_actions, saved_confirmation(eod, archive, cutoff, result))
     cumulative = {}
     truncated = defaultdict(int)
+    verified_sessions = defaultdict(set)
     next_day = signal_day
     for offset in range(2 if closed_context else max(51, len(dates))):
         day = next_day
@@ -544,6 +545,8 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
                         result.gaps.append(f"BSE delivery {day} {receipt['state']}: "
                                            f"{receipt['matched']}/{receipt['expected']}")
                 daily.update(rows)
+                if rows:
+                    verified_sessions[exchange].add(day)
             except _READ_ERRORS as exc:
                 result.gaps.append(f"{day} {exchange}: {exc}")
                 open_exchanges.remove(exchange)
@@ -664,6 +667,9 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
             joins.advance(prior, before, result, actions, result.reference, special_dates)
         except _READ_ERRORS as exc:
             result.gaps.append(f"Historical classification predecessor unavailable ({type(exc).__name__})")
+    if not closed_context:
+        from titan.pipeline.history_window import record_window
+        record_window(result, signal_day, verified_sessions)
     staged.split_predecessors = joins.confirmed
     result.sources.extend(f"Continuity only {older} to {newer} {venue} matched listings: {total}"
                           for (older, newer, venue), total in sorted(bridged.items()))
