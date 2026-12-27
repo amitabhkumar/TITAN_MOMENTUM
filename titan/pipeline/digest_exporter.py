@@ -1007,7 +1007,7 @@ def export_sop_v3_processed_artifacts(
                 "status": carry["status"], "sha256": carry.get("sha256"),
                 "items": [q for q in carry.get("questions", [])
                           if q["id"] not in carry.get("primary", {}).get("resolved", {})]}
-    if "disclosure_identity" in digest_payload:
+    if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY):
         from titan.pipeline.reference_refresh import route_controls
         digest_payload["route_evidence_checks"] = route_controls(digest_payload)
     from titan.pipeline.handoff import publish

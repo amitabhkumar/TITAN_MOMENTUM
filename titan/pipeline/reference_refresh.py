@@ -329,35 +329,44 @@ def route_controls(doc):
     reference = doc.get("disclosure_identity") or {}
     levels = (doc.get("four_levels") or {}).get("refresh") or {}
     audit = (doc.get("research_follow_up") or {}).get("market", {}).get("routes", {})
-    validation = (doc.get("momentum_scan") or {}).get("validation") or {}
+    from titan.pipeline.route_scope import market_scope, issuer_only
+    measured = market_scope(doc.get("momentum_scan") or {})
     coverage = {row["route_id"]: row for row in doc["routes_coverage"]}
     rows = {}
     for k in range(1, 10):
+        key = str(k)
         row = coverage.get(k, {})
-        gaps = []
+        gaps, reviews = [], []
         if row.get("status") != "Done":
             gaps.append("source_coverage_incomplete")
-        if not all(row.get(a) for a in ("scope", "source", "window")):
+        if any(not str(row.get(a) or "").strip() for a in ("scope", "source", "window")):
             gaps.append("scope_or_source_missing")
-        if k <= 4 and not validation.get("route_checks"):
-            gaps.append("measurements_missing")
+        if k <= 4:
+            gaps.extend(measured[key]["issues"])
         if k == 5:
-            if reference.get("issues") or reference.get("bindings") and not reference.get("receipt"):
+            if not reference or reference.get("issues") or (
+                    reference.get("bindings") and not reference.get("receipt")):
                 gaps.append("check_identity_receipt")
             if any(x.get("source") == "BSE_ANNOUNCEMENTS" and x.get("is_consequential", True)
                    for x in pending):
-                gaps.append("disclosure_review_pending")
+                reviews.append("disclosure_review_pending")
         if k == 6 and any(x.get("source") == "NSE_BULK_BLOCK_DEALS" for x in pending):
-            gaps.append("deal_review_pending")
-        if k == 7 and not audit.get("7", {}).get("complete_universe_verified"):
+            reviews.append("deal_review_pending")
+        if k == 7 and audit.get("7", {}).get("complete_universe_verified") is not True:
             gaps.append("broker_originals_incomplete")
         if k == 8:
             if not levels.get("receipt") or levels.get("effective_date_proven") is not True:
                 gaps.append("classification_effective_date_unverified")
-            if not audit.get("8", {}).get("global_verified"):
+            if audit.get("8", {}).get("global_verified") is not True:
                 gaps.append("global_context_incomplete")
         if k == 9 and (doc.get("listing_scope") or {}).get("holds"):
-            gaps.append("listing_restrictions_pending")
-        rows[str(k)] = dict(status=row.get("status", "Unavailable"), gaps=gaps)
+            reviews.append("listing_restrictions_pending")
+        rows[key] = dict(status=row.get("status", "Unavailable"), gaps=gaps+reviews,
+                         coverage_gaps=gaps, review_holds=reviews)
+        if k <= 4:
+            rows[key]["measurements"] = measured[key]
     return dict(routes=rows, pending_checks=sum(bool(v["gaps"]) for v in rows.values()),
-                trade_clearance=False)
+                coverage_pending=sum(bool(v["coverage_gaps"]) for v in rows.values()),
+                review_pending=sum(bool(v["review_holds"]) for v in rows.values()),
+                issuer_only=issuer_only(reference.get("bindings") or {}),
+                trade_clearance=False, forecast_credit=False)
