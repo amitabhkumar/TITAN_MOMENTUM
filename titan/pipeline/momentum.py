@@ -83,7 +83,10 @@ def scan_momentum(
     listings = []
     observations = []
     pending = []
-    checked, validation = screen(history, _listing_evidence)
+    from titan.pipeline.etf_audit import partition
+    excluded, receipt = partition(staged, history, cutoff)
+    checked, validation = screen(history, _listing_evidence, excluded_etfs=excluded)
+    validation["etf_reconciliation"] = receipt
     for listing, row in checked:
         listings.append(row)
         counts = verified if row.adjustment_verified else provisional
