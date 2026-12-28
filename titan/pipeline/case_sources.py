@@ -155,7 +155,8 @@ def _archive_result(client, item, row, q, cutoff, *, leads=None):
           and row["public"] <= instant(src["collected"]) <= instant(meta["saved_for_review_at"]) <= when)
     reader = PdfReader(BytesIO(pdf))
     check(0 < len(reader.pages) <= 25)
-    pages = [p.extract_text() or "" for p in reader.pages]
+    from titan.ingest.pdf_guard import page_text
+    pages = [page_text(p, meta["sha256"], i) for i, p in enumerate(reader.pages, 1)]
     if leads is not None:
         from titan.pipeline.evidence_intake import qualify
         leads.append(qualify(q, row, meta, pages))
