@@ -39,6 +39,20 @@ class Announcements(TestCase):
                 self.assertEqual(visited, [1,2,3,4,3,2,1])
                 self.assertEqual(page.wait_for_timeout.call_args_list, [mock.call(bse.BSE_PACING_MS)]*6)
 
+    def test_incomplete_capture_never_reaches_publication(self):
+        from titan.pipeline.filing_publication import scope
+        for state in ("FAILED", "PARTIAL", "UNVERIFIED"):
+            with self.subTest(state=state):
+                # Missing acquisition must never have the effect of an official zero.
+                data = dict(status=state, source_rows=0, excluded_unknown_time=0,
+                            excluded_after_cutoff=0, public_by_cutoff=0)
+                doc = dict(incoming_evidence=dict(bse_announcements=dict(
+                    acquisition=data, rows=[], total_raw=0, total_unique=0)))
+                with self.assertRaisesRegex(ValueError, "unverified announcement coverage"):
+                    scope(doc)
+                data["status"] = "VERIFIED_ZERO"
+                self.assertEqual(scope(doc), {})
+
     def test_persistent_or_repeated_change(self):
         for n, total, backwards in [(3,162,False), (3,164,False), (2,162,True), (1,162,True)]:
             state = dict(expected_rows=163,first_page_rows=50)
