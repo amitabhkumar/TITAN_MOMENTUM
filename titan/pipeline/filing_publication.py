@@ -159,16 +159,25 @@ def result(client, stored, ref, doc, expected, digest, started, now):
 def release(sync, job, staging, day, started, scheduled, ok, trading):
     """The CLI stages once, runs at most one worker, then explicitly releases the review."""
     sync.sync_up()
+    from titan.pipeline.withheld_review import preserve
+    staged = getattr(sync, "_daily_snapshot", None)
     if not ok:
+        preserve(sync, staged, job, day, started, scheduled, "UPSTREAM")
         return
-    if job in archive.JOBS and scheduled:
-        directory = staging / archive.JOBS[job] / day / "bse_data" / "announcements"
-        if trading or (directory / "manifest.json").is_file():
-            require(not marker(staging.parent / "processed", started.isoformat()).exists(),
-                    "worker already observed")
-            if archive.after_sync(job, staging, day, started) is not True:
-                raise RuntimeError("Filing stage incomplete. Preserve this run and resume only missing work.")
-    sync.publish_daily((started, scheduled, ok))
+    stage = "FILING"
+    try:
+        if job in archive.JOBS and scheduled:
+            directory = staging / archive.JOBS[job] / day / "bse_data" / "announcements"
+            if trading or (directory / "manifest.json").is_file():
+                require(not marker(staging.parent / "processed", started.isoformat()).exists(),
+                        "worker already observed")
+                if archive.after_sync(job, staging, day, started) is not True:
+                    raise RuntimeError("Filing stage incomplete. Preserve this run and resume only missing work.")
+        stage = "PUBLICATION_UNCONFIRMED"
+        sync.publish_daily((started, scheduled, ok))
+    except Exception:
+        preserve(sync, staged, job, day, started, scheduled, stage)
+        raise
 
 
 def authorize(client, raw, job, staging, context):

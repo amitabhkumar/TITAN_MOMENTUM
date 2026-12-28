@@ -204,37 +204,92 @@ def parse_indices_close_csv(body: bytes) -> dict[str, NseIndexCloseRow]:
     return out
 
 
+def _check_reports(page, status):
+    import re
+    from titan.ingest.nse_reports import check_nse_access
+    loc = urlparse(page.url)
+    if (loc.scheme != "https" or loc.netloc not in ("www.nseindia.com", "www.nseindia.in")
+            or loc.path.rstrip("/") != "/all-reports"):
+        raise PermissionError("Unexpected NSE reports page")
+    check_nse_access(page.url, status, page.title())
+    if status != 200:
+        raise PermissionError("NSE reports page unavailable")
+    if re.search(r"access denied|verify you are human|captcha|request blocked",
+                 page.locator("body").inner_text(), re.I):
+        raise PermissionError("NSE access restriction")
+
+
+def _select_download(page, kind, name, url, status):
+    import re
+    _check_reports(page, status)
+    cards = page.locator(".card-body").filter(has=page.get_by_text(name, exact=True)).filter(visible=True)
+    if cards.count() == 0 and kind == "indices":
+        tabs = page.get_by_role("tab", name=re.compile(r"^(?:Nifty )?Indices$", re.I)).filter(visible=True)
+        if tabs.count() != 1 or tabs.get_attribute("aria-selected") == "true":
+            raise ValueError("No unique visible index tab with the required report")
+        tabs.click()
+        _check_reports(page, status)
+        cards.first.wait_for(state="visible", timeout=45000)
+    if cards.count() != 1:
+        raise ValueError("Missing or ambiguous visible dated card: " + name)
+    action = cards.get_by_label("Download File", exact=True).filter(visible=True)
+    if action.count() != 1:
+        raise ValueError("Missing or ambiguous visible download control")
+    _check_reports(page, status)
+    with page.expect_download(timeout=60000) as pending:
+        action.click()
+    obj = pending.value
+    source = urlparse(obj.url)
+    if (source.scheme != "https" or source.netloc != "nsearchives.nseindia.com"
+            or obj.url != url or obj.suggested_filename != name):
+        raise PermissionError("Unexpected NSE archive origin or filename")
+    if obj.failure():
+        raise IOError("NSE download incomplete")
+    path = obj.path()
+    if path is None or path.stat().st_size > 50_000_000:
+        raise ValueError("Missing or oversized NSE file")
+    body = path.read_bytes()
+    if not body or body.lstrip().startswith(b"<"):
+        raise ValueError("NSE download not a CSV")
+    return body
+
+
+def _market_clicks(page, items):
+    import re
+    results = {}
+    try:
+        response = page.goto("https://www.nseindia.com/all-reports", wait_until="domcontentloaded", timeout=60000)
+        status = response.status if response else None
+        _check_reports(page, status)
+        page.locator(".reportCardSegmentDaily").filter(has_text=re.compile(r"\.csv$")).first.wait_for(timeout=45000)
+    except Exception as error:
+        return {kind: (None, error) for kind, _, _ in items}
+
+    stopped = None
+    for kind, name, url in items:
+        if stopped is not None:
+            results[kind] = (None, stopped)
+            continue
+        try:
+            results[kind] = (_select_download(page, kind, name, url, status), None)
+        except Exception as error:
+            results[kind] = (None, error)
+            if not isinstance(error, ValueError):
+                stopped = PermissionError("Acquisition stopped after a denied or uncertain interaction")
+            elif str(error) == "NSE download not a CSV":
+                stopped = PermissionError("Acquisition stopped on a non-CSV response")
+    return results
+
+
 def _fetch_all_playwright(items: list[tuple[str, str, str]]) -> dict[str, tuple[bytes | None, Exception | None]]:
     from playwright.sync_api import sync_playwright
-
-    headless_mode = os.getenv("PLAYWRIGHT_HEADLESS", "false").lower() == "true"
-    results: dict[str, tuple[bytes | None, Exception | None]] = {}
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=headless_mode,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"],
-        )
-        context = browser.new_context()
-        page = context.new_page()
+    with sync_playwright() as engine:
+        browser = engine.chromium.launch(headless=False, args=["--disable-dev-shm-usage"])
         try:
-            page.goto("https://www.nseindia.com/all-reports", wait_until="domcontentloaded", timeout=60000)
-            for kind, _name, url in items:
-                try:
-                    response = context.request.get(url, timeout=60000)
-                    if response.status != 200:
-                        raise ValueError("HTTP " + str(response.status))
-                    parsed = urlparse(response.url)
-                    if parsed.scheme != "https" or parsed.hostname != "nsearchives.nseindia.com":
-                        raise ValueError("Unexpected source redirect")
-                    body = response.body()
-                    if len(body) > 50_000_000:
-                        raise ValueError("Oversized report")
-                    results[kind] = (body, None)
-                except Exception as exc:
-                    results[kind] = (None, exc)
+            context = browser.new_context(accept_downloads=True)
+            return _market_clicks(context.new_page(), items)
         finally:
             browser.close()
-    return results
 
 
 def collect(
