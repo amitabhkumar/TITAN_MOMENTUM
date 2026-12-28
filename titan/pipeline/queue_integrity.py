@@ -35,7 +35,16 @@ def inventory(doc):
         values = [row[key] for row in queue]
         if any(not isinstance(k, str) or not k.strip() for k in values) or len(set(values)) != len(queue):
             raise ValueError("Missing or repeated queue identity")
-    return {"scope": "FULL", "run_id": doc["run_metadata"]["run_id"],
+    scope = "FULL"
+    if "postmarket_continuity" in doc:
+        from titan.pipeline.postmarket_continuity import validate_inventory
+        validate_inventory(doc)
+        meta = doc["postmarket_continuity"]
+        capture = doc["incoming_evidence"]["bse_announcements"]["acquisition"]
+        if (meta["status"] != "PARENT_VERIFIED" or meta["conflicts"]
+                or capture["status"] not in ("VERIFIED_EXPORT", "VERIFIED_ZERO")):
+            scope = "PARTIAL"
+    return {"scope": scope, "run_id": doc["run_metadata"]["run_id"],
             "pending": len(queue), "accounting": dict(accounting),
             "queue_sha256": canonical_hash(queue),
             "triage_sha256": canonical_hash(triage),

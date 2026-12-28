@@ -88,6 +88,16 @@ def binding(doc, recall, price_session):
         require(all(isinstance(x, str) and x.strip() for x in ids) and len(set(ids)) == len(ids))
     if "carry_forward" in doc:
         checked_carry(doc["carry_forward"])
+    if run["mode"] == "POST_MARKET_REVIEW" and "price_evidence" in run:
+        evidence = run["price_evidence"]
+        require(evidence["target"] == run["session_date"])
+        price_session = evidence["reference"]
+        if evidence["current_session_verified"]:
+            require(price_session == run["session_date"] and run["price_session"]["gaps"] == []
+                    and all(run["price_session"][k] == [price_session] for k in
+                            ("nse_equity", "bse_equity", "nse_indices")))
+        else:
+            require(price_session is None or price_session < run["session_date"])
     warnings = list(warning_rows([doc, recall]))
     return dict(schema="TITAN_REVIEW_1", run_id=run["run_id"], session=run["session_date"],
                 mode=run["mode"], target=meta["target"], price_session=price_session,

@@ -453,6 +453,7 @@ def export_sop_v3_processed_artifacts(
     frozen_history: FrozenHistory | None = None,
     outstanding_pdfs: list[FreezeRecord] | None = None,
     parent_research: dict[str, Any] | None = None,
+    review_state: tuple | None = None,
     observed_cutoff: datetime | None = None,
 ) -> tuple[Path, Path]:
     """
@@ -774,7 +775,7 @@ def export_sop_v3_processed_artifacts(
             "status": "UNAVAILABLE", "source_rows": None, "reason": "No staged BSE announcement evidence for this scan.",
         }
 
-    if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY) and not closed_daily:
+    if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY, RunMode.POST_MARKET_REVIEW) and not closed_daily:
         digest_payload["run_metadata"]["price_session"] = {
             "expected": previous_trading_day(session_date) if report.mode == RunMode.MORNING_SCAN else session_date,
             "nse_equity": sorted({r.session_date for r in staged_data.nse_equity_rows}) if staged_data else [],
@@ -901,7 +902,10 @@ def export_sop_v3_processed_artifacts(
                     ann["identity_reference"] = binding["code"]
                     ann["identity_status"] = "RESEARCH_ONLY"
                     ann["access_label"] = "Unknown"
-    if digest_payload.get("triage_summary", {}).get("pending_items"):
+    if review_state is not None:
+        from titan.pipeline.postmarket_continuity import attach
+        attach(digest_payload, review_state, getattr(staged_data, "bse_announcement_evidence", None))
+    if review_state is None and digest_payload.get("triage_summary", {}).get("pending_items"):
         from titan.pipeline.assessment_workflow import technical_queue
         from titan.pipeline.consolidation import join, review_seed, summary as research_summary
         try:
@@ -1010,6 +1014,13 @@ def export_sop_v3_processed_artifacts(
     if report.mode in (RunMode.MORNING_SCAN, RunMode.EVENING_DISCOVERY):
         from titan.pipeline.reference_refresh import route_controls
         digest_payload["route_evidence_checks"] = route_controls(digest_payload)
+    # The scan time is a target. Record what was actually observed independently.
+    if observed_cutoff is not None:
+        run = digest_payload["run_metadata"]
+        run["source_coverage"] = dict(
+            observed_at=observed_cutoff.isoformat(), scheduled_cutoff=run["cutoff_time_ist"],
+            through_cutoff_verified=False,
+            per_source={w["source_name"]: w["last_successful_coverage"] for w in run["watermarks"]})
     from titan.pipeline.handoff import publish
     publish(digest_path, recall_path, digest_payload, recall_payload,
             staged_data, observed_cutoff, _atomic_write_json)

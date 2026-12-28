@@ -761,7 +761,7 @@ class GoogleDriveStateSync:
             folder, path = item
             client.upsert_bytes(folder, path.name, path.read_bytes(), mimetype=self._guess_mimetype(path))
 
-        if (self._job not in ("run-evening", "run-morning") or len(tasks) < 16
+        if (self._job not in ("run-evening", "run-morning", "run-postmarket") or len(tasks) < 16
                 or type(self.client) is not GoogleDriveClient):
             for item in tasks:
                 upload(self.client, item)
@@ -770,6 +770,11 @@ class GoogleDriveStateSync:
         if not config or config.root_folder_id != self.client.root_folder_id:
             for item in tasks:
                 upload(self.client, item)
+            return
+        if hasattr(self.client, "list_files") and hasattr(self.client, "create_bytes"):
+            from titan.storage.staging_transfer import transfer
+            transfer(self.client, lambda: GoogleDriveClient(build_drive_service(config), config.root_folder_id),
+                     tasks, STAGING_MANIFEST_NAMES, self._guess_mimetype)
             return
         workers = local()
         def send(item):
