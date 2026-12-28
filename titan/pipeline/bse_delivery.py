@@ -102,7 +102,11 @@ def seed(client, cutoff):
 def _previous(file, cutoff):
     if not file.is_file():
         return {}
-    prior = json.loads(file.read_bytes()).get('bse_delivery_history')
+    return decode_history(json.loads(file.read_bytes()).get('bse_delivery_history'), cutoff)
+
+
+def decode_history(prior, cutoff):
+    """Only checksummed, dated quantities can cross a review boundary."""
     if not prior:
         return {}
     raw = b64decode(prior['payload'], validate=True)

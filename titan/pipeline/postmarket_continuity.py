@@ -151,6 +151,18 @@ def prior_context(doc, recall):
 
 def build(raw_rows, run_id, cutoff, doc=None, recall=None, worker=None):
     old, options, meta = prior_context(doc, recall) if doc else ({}, {}, {})
+    history = doc and doc.get("bse_delivery_history")
+    if history:
+        from titan.pipeline.bse_delivery import decode_history, export
+        try:
+            recent = decode_history(history, cutoff)
+            require(all(day < doc["run_metadata"]["session_date"] for day in recent))
+            # No new session, signal, or settlement inference. Carry quantities
+            # only, leaving morning coverage and matches with the original.
+            if recent:
+                meta["_prior_delivery"] = export(dict(recent=recent, status={}, errors=[], seed_sha256=None))
+        except (ValueError, KeyError, TypeError, OSError, EOFError, AttributeError):
+            meta["prior_delivery_issue"] = "Unverified morning history"
     original = doc["triage_summary"]["pending_items"] if doc else []
     pending = [PendingItem.model_validate(p) for p in original]
     require(canonical_hash([p.model_dump(mode="json") for p in pending]) == canonical_hash(original))
@@ -251,6 +263,9 @@ def prepare(folder, storage, history, staged, session, cutoff, run_id):
 
 def attach(doc, state, acquisition):
     meta, refs, previous = state
+    if "_prior_delivery" in meta:
+        meta = dict(meta)
+        doc["bse_delivery_history"] = meta.pop("_prior_delivery")
     current = doc["incoming_evidence"]["bse_announcements"]
     current["acquisition"] = acquisition or {"status":"UNVERIFIED"}
     conflicts = set(meta["conflicts"])

@@ -587,20 +587,7 @@ def announcement_ui_response(
             raise ValueError("Invalid official announcement ROWCNT")
         count = int(value)
         expected = result.setdefault("expected_rows", count)
-        if count != expected:
-            # A single late increase on the way back still permits the
-            # scheduled page-one check. No extra page requests or retries.
-            width = result.get("first_page_rows")
-            if (not width or width != 50 or n == 1 or count < expected
-                    or (backward and result.get("row_count_changes"))
-                    or count - result.get("initial_rows", expected) >= width
-                    or (count - 1) // width != (expected - 1) // width):
-                raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
-            if backward:
-                result["return_increase_at"] = n
-            result.setdefault("initial_rows", expected)
-            result["expected_rows"] = count
-            result.setdefault("row_count_changes", []).append(dict(page=n, before=expected, after=count))
+        observe_announcement_count(result, n, backward, count, expected)
         if not isinstance(obj["Table"], list) or (count == 0) != (obj["Table"] == []):
             raise ValueError("Announcement rows inconsistent with official ROWCNT")
         if count > len(obj["Table"]):
@@ -610,6 +597,73 @@ def announcement_ui_response(
         return obj
     finally:
         write_blob(dest, label + "_after_dom.json", json.dumps(snapshot_page(page), ensure_ascii=False).encode())
+
+
+def observe_announcement_count(result, n, backward, count, expected):
+    """Only defer judgment on one interior page. Never shrink the expected total."""
+    if count == expected:
+        return
+    if (not backward and n == 2 and result.get("first_page_rows") == 50
+            and count == expected - 1 and count > 100
+            and (count - 1) // 50 == (expected - 1) // 50
+            and not result.get("row_count_changes") and "lower_count" not in result):
+        result["lower_count"] = dict(page=n, before=expected, observed=count)
+        return
+    if "lower_count" in result:
+        raise ValueError("Announcement ROWCNT changed again during verification")
+    # A single late increase on the way back still permits the
+    # scheduled page-one check. No extra page requests or retries.
+    width = result.get("first_page_rows")
+    if (not width or width != 50 or n == 1 or count < expected
+            or (backward and result.get("row_count_changes"))
+            or count - result.get("initial_rows", expected) >= width
+            or (count - 1) // width != (expected - 1) // width):
+        raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
+    if backward:
+        result["return_increase_at"] = n
+    result.setdefault("initial_rows", expected)
+    result["expected_rows"] = count
+    result.setdefault("row_count_changes", []).append(dict(page=n, before=expected, after=count))
+
+
+def verify_lower_count(forward, returning, target):
+    """Accept only a complete stable return, retaining every observed disclosure.
+
+    The saved page two can match the final slice exactly, or be displaced one
+    row by a newer first-page entry. A persistent decline or loss stays held.
+    """
+    total = forward[0][0]
+    if (total <= 101 or (total - 1) % 50 == 0 or len(forward) != (total + 49) // 50
+            or len(returning) != len(forward) or returning[-1] != forward[-1]):
+        raise ValueError("Incomplete announcement count check")
+    final = []
+    seen = set()
+    previous = None
+    for j, (count, batch) in enumerate(returning):
+        if count != total or len(batch) != min(50, total - j * 50):
+            raise ValueError("Incomplete return traversal")
+        for item in batch:
+            key = str(item.get("NEWSID") or "").strip().lower()
+            stamp = str(item.get("DissemDT") or "")
+            if (not key or key in seen or not re.fullmatch(r"[0-9]{6}", str(item.get("SCRIP_CD") or ""))
+                    or str(item.get("NEWS_DT"))[:10] != target or not stamp.startswith(target+"T")):
+                raise ValueError("Invalid announcement identity")
+            when = datetime.fromisoformat(stamp)
+            if when.tzinfo is not None or (previous is not None and when > previous):
+                raise ValueError("Invalid announcement order")
+            previous = when
+            seen.add(key)
+            final.append(item)
+    for j, (count, batch) in enumerate(forward):
+        # The announced target was never lowered. Every forward row, including
+        # those around the boundary, must be present byte-for-field on return.
+        if count != total:
+            raise ValueError("Different announcement target")
+        if batch != returning[j][1]:
+            if (j != 1 or batch != final[51:101] or
+                    datetime.fromisoformat(final[0]["DissemDT"]) <= datetime.fromisoformat(final[1]["DissemDT"])):
+                raise ValueError("Announcement changed or disappeared")
+    return final
 
 
 def verify_announcement_growth(forward, returning, target):
@@ -767,6 +821,14 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
     for n in range(pages - 1, 0, -1):
         check = fetch(n, "ann_recheck_%03d" % n)
         returning.append((result["expected_rows"], check["Table"]))
+    if "lower_count" in result:
+        final = verify_lower_count(forward, returning[::-1], target)
+        result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
+                      pagination_stable=False, unique_ids=True, record_dates_match=True,
+                      reconciliation="Original total restored, every observed row verified on full return",
+                      boundary_overlaps=duplicate_count, duplicate_records=0)
+        write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(final, ensure_ascii=False).encode())
+        return final
     if result.get("return_increase_at"):
         final = reconcile_late_prefix(forward, returning[::-1], target)
         result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
@@ -841,7 +903,9 @@ def announcement_pages(
         expected_rows=sum(d["expected_rows"] for d in days),
         captured_unique_rows=len(seen), duplicate_records=sum(d["duplicate_records"] for d in days),
         pagination_stable=all(d["pagination_stable"] for d in days), record_dates_match=True, unique_ids=True,
-        coverage=("Late prefix reconciled. Count changed on return. Attachment review is separate."
+        coverage=("One lower count checked against the full original total and all observed rows"
+                  if any(d.get("lower_count") for d in days)
+                  else "Late prefix reconciled. Count changed on return. Attachment review is separate."
                   if any(d.get("return_increase_at") for d in days)
                   else "Newer prefix verified against stable return ROWCNT; material attachments remain research work"
                   if any(d.get("row_count_changes") for d in days)
@@ -868,6 +932,25 @@ def fill_dates(page: Any, target: str) -> list[str]:
             except Exception:
                 pass
     return filled
+
+
+def select_deals(page, target, result):
+    """Select each report before setting its filters. Require a dated response downstream."""
+    result["requested_controls"] = {}
+    for value in ("1", "2"):
+        select = page.locator("#SelectDeal")
+        select.select_option(value)
+        market = page.locator("#checkId")
+        if market.count():
+            market.check()
+        fields = fill_dates(page, target)
+        expected = date.fromisoformat(target).strftime("%d/%m/%Y")
+        if (select.input_value() != value or (market.count() and not market.is_checked())
+                or len(fields) != 2 or any(page.locator("#"+key).input_value() != expected for key in fields)):
+            raise ValueError("Unverified deal controls")
+        result["date_controls_filled"] = fields
+        result["requested_controls"][value] = dict(day=target, fields=fields)
+        submit(page)
 
 
 def submit(page: Any) -> None:
@@ -1286,12 +1369,7 @@ def adapt(
         except ValueError:
             result["form_note"] = "No visible report Submit; preserve page controls and downloads"
     if key == "bulk_block":
-        if page.locator("#checkId").count():
-            page.locator("#checkId").check()
-        result["date_controls_filled"] = fill_dates(page, target)
-        for value in ["1", "2"]:
-            page.locator("#SelectDeal").select_option(value)
-            submit(page)
+        select_deals(page, target, result)
 
     snap = snapshot_page(page)
     (dest / "page_snapshot_after.json").write_text(json.dumps(snap, indent=2))

@@ -52,6 +52,36 @@ def capture(store, name, raw):
         store.proofs[notice] = proof
 
 
+def reusable_keys(seeds, prepared, run):
+    """Index eligible research only. The final join still enforces conflicts and body hashes."""
+    kept = {}
+    for seed in seeds:
+        if not seed or instant(seed["prepared"]) > instant(prepared):
+            continue
+        for row in seed["filings"]:
+            if row.get("status") not in ("Routine", "Assessed"):
+                continue
+            if seed["parent"] != run and (row.get("linked_reply") or row.get("event_group")):
+                continue
+            binding = row.get("binding")
+            if binding:
+                kept[binding] = row
+    return kept
+
+
+def verified_match(q, ann, prior):
+    """Do not suppress a saved body read merely because a prior answer exists."""
+    from titan.pipeline.consolidation import identity, link
+    row = prior.get(identity(q, ann))
+    if not row:
+        return False
+    try:
+        return (ann[row["notice"]]["isin"] == row["isin"]
+                and row["binding"] == link(q, row, ann)["binding"])
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
 def finish(directory, day, store, deadline, prepared):
     from titan.ingest.filing_archive import request_key
     folder = Path(directory).parents[4] / "processed"
@@ -80,8 +110,9 @@ def finish(directory, day, store, deadline, prepared):
         old = store.read(name)
         check(name.endswith("-"+digest(old)+".json"), "Prior research checksum")
         seeds.append(json.loads(old))
-    seen = {r["notice"] for s in seeds if s and instant(s["prepared"]) <= instant(prepared)
-            for r in s["filings"] if r["status"] != "Pending"}
+    # A notice ID is not an assessment key. In particular the live
+    # question or security can change while the news ID stays the same.
+    reusable = reusable_keys(seeds, prepared, run["run_id"])
     ann = notice_map(doc)
     # Old verified, non-deferred sources can predate this worker. Never fetch PDFs again.
     groups = []
@@ -91,7 +122,9 @@ def finish(directory, day, store, deadline, prepared):
         if q["source"] != "BSE_ANNOUNCEMENTS" or not q["attachment"]:
             continue
         k = q["source_record_id"].lower()
-        if not ann.get(k) or k in store.proofs or k in seen:
+        if not ann.get(k) or k in store.proofs:
+            continue
+        if verified_match(q, ann, reusable):
             continue
         key = request_key(dict(news=k,code=ann[k]["scrip_code"],attachment=q["attachment"]))
         if key+".zip" in store.files:
