@@ -574,6 +574,7 @@ class GoogleDriveStateSync:
         cutoff: datetime | None = None,
         is_trading_day: bool = True,
     ) -> dict[str, int]:
+        self.review_context = None
         self._job = job
         self._session_date = session_date
         clock = cutoff or datetime.now(ZoneInfo("Asia/Kolkata"))
@@ -902,6 +903,13 @@ class GoogleDriveStateSync:
                 processed_files_pushed += 1
             if publish_review:
                 raw = snapshot(processed_dir, self.frozen_dir, job=self._job, session=self._session_date)
+                if archive_failures:
+                    raise OSError("EOD archive incomplete. Review publication withheld.")
+                if self._job in ("run-morning", "run-evening", "run-postmarket",
+                                 "pipeline-morning", "pipeline-evening", "pipeline-postmarket"):
+                    from titan.pipeline.filing_publication import authorize
+                    raw = authorize(self.client, raw, self._job, self.staging_dir,
+                                    getattr(self, "review_context", None))
                 processed_files_pushed += commit(self.client, processed_folder_id, raw,
                                                  self._publication_versions)
 

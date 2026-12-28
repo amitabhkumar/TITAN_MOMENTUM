@@ -1,0 +1,197 @@
+"""Release a daily research input only after its exact filing inventory is durable."""
+from datetime import datetime
+from hashlib import sha256
+import re
+
+from titan.common.calendar_gate import IST
+from titan.ingest import filing_archive as archive
+from titan.pipeline.postmarket_continuity import worker_record, validate_inventory
+from titan.pipeline.publication_sync import NAMES, MODES
+from titan.pipeline.review_contract import parse
+
+DIGEST, RECEIPT = NAMES[1:]
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError("Review withheld: " + why)
+
+
+def marker(folder, start):
+    return folder / (".filing-" + sha256(start.encode()).hexdigest())
+
+
+def record_worker(folder, start, status, joined):
+    """Child-to-parent reference only. No record here can authorize a remote write."""
+    name = status["plan"].replace("plan-", "status-", 1)
+    evidence = dict(status=name, status_hash=archive.checksum(archive.pack(status)),
+                    research=joined and joined["name"], research_hash=joined and joined["sha256"],
+                    digest=archive.checksum((folder / DIGEST).read_bytes()))
+    with marker(folder, start).open("xb") as stream:
+        stream.write(archive.pack(evidence))
+
+
+def scope(doc):
+    ann = doc["incoming_evidence"]["bse_announcements"]
+    rows = ann["rows"]
+    data = ann["acquisition"]
+    require(data["status"] == ("VERIFIED_EXPORT" if data["source_rows"] else "VERIFIED_ZERO")
+            and data["excluded_unknown_time"] == 0
+            and type(data["excluded_after_cutoff"]) is int and data["excluded_after_cutoff"] >= 0
+            and data["source_rows"] == len(rows) + data["excluded_after_cutoff"]
+            and data["public_by_cutoff"] == ann["total_raw"] == ann["total_unique"] == len(rows),
+            "unverified announcement coverage")
+    expected = {}
+    for row in rows:
+        news, code, name = row["news_id"].lower(), row["scrip_code"], row["attachment"]
+        require(news not in expected and re.fullmatch("[a-z0-9_-]{1,100}", news)
+                and re.fullmatch("[0-9]{6}", code) and (name == "" or archive.FILE.fullmatch(name)),
+                "ambiguous notice identity")
+        expected[news] = archive.request_key(dict(news=news, code=code, attachment=name)) if name else None
+    return expected
+
+
+def files(client):
+    folder = client.root_folder_id
+    for part in ("filing_evidence", "bse_v1"):
+        [folder] = [x["id"] for x in client.list_folders(folder) if x["name"] == part]
+    items = client.list_files(folder)
+    result = {x["name"]: x for x in items}
+    require(len(items) == len(result), "duplicate archive names")
+    return result
+
+
+def check_file(item, name):
+    checksum = item["sha256Checksum"]
+    require(item["id"] and item["name"] == name and re.fullmatch("[a-f0-9]{64}", checksum)
+            and re.fullmatch("[a-f0-9]{32}", item["md5Checksum"])
+            and item["description"] == ":".join([archive.VERSION, name, checksum, item["md5Checksum"]]),
+            "unverified archive checksum")
+    return checksum
+
+
+def inventory(client, stored, expected):
+    """Check each listed key. A deferred original needs a separate verified text receipt."""
+    verified, absent = {}, set()
+    for key in filter(None, expected.values()):
+        regular, original, text = key + ".zip", key + ".source.zip", key + ".text.json"
+        require("hold-" + key + ".json" not in stored, "held filing")
+        if regular in stored:
+            require(original not in stored and text not in stored, "multiple filing receipts")
+            verified[key] = [check_file(stored[regular], regular)]
+        elif original in stored:
+            require(text in stored, "deferred text pending")
+            verified[key] = [check_file(stored[k], k) for k in (original, text)]
+        else:
+            require(text not in stored, "orphaned filing text")
+            absent.add(key)
+    if absent:
+        # Only use the original, checksummed collection manifests, never a prior disposition.
+        for key in absent & archive.retained_batch_keys(client):
+            verified[key] = ["retained_pdf_and_text"]
+        absent.difference_update(verified)
+    if absent:
+        previous = archive.read_isolated_sources(client)
+        for key in absent & previous.keys():
+            verified[key] = [check_file(previous[key], key + ".zip")]
+        absent.difference_update(verified)
+    require(not absent, f"{len(absent)} missing required attachments")
+    return dict(notices=len(expected), listed=len(verified), inline_only=len(expected)-len(verified),
+                scope_sha256=archive.checksum(archive.pack(expected)),
+                inventory_sha256=archive.checksum(archive.pack(verified)))
+
+
+def verify_status(status, day):
+    require(status.get("schema") == archive.VERSION and status.get("day") == day
+            and status.get("missing_by_key") == {} and status.get("transport_complete") is True
+            and archive._transport_complete(status), "filing transport incomplete")
+
+
+def result(client, stored, ref, doc, expected, digest, started, now):
+    require(ref["digest"] == digest, "worker digest mismatch")
+
+    def read(name, checksum):
+        item = stored[name]
+        require(check_file(item, name) == checksum, "receipt metadata mismatch")
+        raw = client.download_bytes(item["id"])
+        require(archive.description(raw, name) == item["description"], "receipt readback mismatch")
+        return raw
+
+    run = doc["run_metadata"]
+    name = ref["status"]
+    require(re.fullmatch(r"status-[0-9]{20}[.]json", name), "invalid status reference")
+    status = parse(read(name, ref["status_hash"]))
+    verify_status(status, run["session_date"])
+    plan = status["plan"]
+    require(plan == name.replace("status-", "plan-", 1), "status and capture differ")
+    capture = parse(read(plan, stored[plan]["sha256Checksum"]))
+    require(capture["day"] == status["day"] and not capture["issues"]
+            and started <= datetime.fromisoformat(capture["as_of"])
+            <= datetime.fromisoformat(status["finished"]) <= now, "foreign capture")
+    seen = {row["news"]: row for row in capture["captured"]}
+    require(len(seen) == len(capture["captured"]), "ambiguous capture")
+    for news, key in expected.items():
+        row = seen[news]
+        require((key and row["state"] == "Listed" and key == archive.request_key(row))
+                or (not key and not row["attachment"] and row["state"] == "No attachment shown"),
+                "capture and digest disagree")
+    proof = dict(status_file=name, status_sha256=ref["status_hash"], finished=status["finished"],
+                 pending_downloads=0, pending_text=0)
+    if run["is_trading_day"] and doc["triage_summary"]["pending_items"]:
+        name, checksum = ref["research"], ref["research_hash"]
+        require(name and re.fullmatch(r"research-\d{8}T\d{12}-[0-9a-f]{64}[.]json", name)
+                and name.endswith("-" + checksum + ".json"), "research receipt missing")
+        worker = worker_record(read(name, checksum), digest, doc, now)
+        require(worker.pop("filing_status") == status, "research and worker status differ")
+        proof.update(research_file=name, research=worker)
+    return proof
+
+
+def authorize(client, raw, job, staging, context):
+    """Called after staging, before the first write of recall, digest or receipt."""
+    require(context and context[2] is True, "upstream stage unsuccessful")
+    started, scheduled, _ = context
+    doc, receipt = parse(raw[DIGEST]), parse(raw[RECEIPT])
+    run = doc["run_metadata"]
+    require(run == receipt["run"] and MODES[job.split("-", 1)[1]] == run["mode"]
+            and type(run["is_trading_day"]) is bool, "incorrect publication context")
+    day = run["session_date"]
+    digest = archive.checksum(raw[DIGEST])
+    folder = staging.parent / "processed"
+    require(not scheduled or (day == started.astimezone(IST).date().isoformat()
+            and started <= datetime.fromisoformat(run["completion_time_ist"])
+            <= datetime.fromisoformat(doc["generated_at_ist"]) <= datetime.now(IST)),
+            "stale or future snapshot")
+    ann = doc["incoming_evidence"]["bse_announcements"]
+    closed = (not run["is_trading_day"] and run.get("market_closure", {}).get("outcome_status")
+              == "NO_TRADING_SESSION" and not ann["rows"] and ann["total_raw"] == ann["total_unique"] == 0
+              and not doc["triage_summary"]["pending_items"])
+    gate = dict(status="NO_TRADING_SESSION" if closed else "VERIFIED_FILING_INPUTS",
+                source_digest_sha256=digest, run_id=run["run_id"], trade_clearance=False,
+                forecast_credit=False, assessment_complete=False)
+    if not closed:
+        expected = scope(doc)
+        if run["mode"] == "POST_MARKET_REVIEW":
+            validate_inventory(doc)
+            prior = doc["postmarket_continuity"]
+            require(prior["status"] == "PARENT_VERIFIED" and not prior["conflicts"]
+                    and prior["worker"]["status"] == "VERIFIED_RESEARCH_ONLY",
+                    "unverified morning continuity")
+            verify_status(prior["worker"]["filing_status"], day)
+        collect = job in archive.JOBS and scheduled
+        require(collect or run["mode"] == "POST_MARKET_REVIEW"
+                or not (any(expected.values()) or doc["triage_summary"]["pending_items"]),
+                "discovery requires a same-run worker")
+        if collect:
+            require(not marker(folder, started.isoformat()).exists(), "worker already observed")
+            require(archive.after_sync(job, staging, day, started) is True,
+                    "filing worker did not complete")
+        stored = files(client) if collect or any(expected.values()) else {}
+        if collect:
+            ref = parse(marker(folder, started.isoformat()).read_bytes())
+            gate["worker"] = result(client, stored, ref, doc, expected, digest, started, datetime.now(IST))
+        gate.update(inventory(client, stored, expected))
+    require(all((folder / name).read_bytes() == data for name, data in raw.items()),
+            "local snapshot changed during filing verification")
+    receipt["filing_evidence"] = gate
+    return {**raw, RECEIPT: archive.pack(receipt)}

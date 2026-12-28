@@ -919,6 +919,7 @@ def dispatch(
     failure_ledger = FailureLedger()
     weekly_ledger = WeeklyReviewLedger()
 
+    review_ok = False
     try:
         if job in SEQUENTIAL_JOBS:
             ingest_job, pipeline_job = SEQUENTIAL_JOBS[job]
@@ -962,7 +963,8 @@ def dispatch(
                 weekly_ledger=weekly_ledger,
                 staging_dir=staging_dir,
             )
-            return 0 if (ingest_rc == 0 and pipeline_rc == 0) else 1
+            review_ok = ingest_rc == 0 and pipeline_rc == 0
+            return 0 if review_ok else 1
 
         if job.startswith("ingest-"):
             return _run_ingest_job(
@@ -974,7 +976,7 @@ def dispatch(
             )
 
         if job.startswith("pipeline-"):
-            return _run_formal_pipeline_job(
+            pipeline_rc = _run_formal_pipeline_job(
                 job,
                 session_date,
                 watermark_ledger=watermark_ledger,
@@ -985,6 +987,8 @@ def dispatch(
                 weekly_ledger=weekly_ledger,
                 staging_dir=staging_dir,
             )
+            review_ok = pipeline_rc == 0
+            return pipeline_rc
 
         return _run_manual_command(
             job,
@@ -998,12 +1002,12 @@ def dispatch(
         )
     finally:
         if drive_sync is not None:
+            # Preserve the audit trail on failure. Only a successful dispatch may
+            # submit a current daily snapshot to the filing publication gate.
+            if job in ("run-morning", "run-evening", "run-postmarket",
+                       "pipeline-morning", "pipeline-evening", "pipeline-postmarket"):
+                drive_sync.review_context = (start_ist, target_date is None, review_ok)
             drive_sync.sync_up()
-            if job in ("run-evening", "run-morning") and target_date is None and sys.exc_info()[0] is None:
-                from titan.ingest.filing_archive import after_sync
-
-                if after_sync(job, staging_dir, session_date, start_ist) is False:
-                    raise RuntimeError("Filing stage incomplete. Preserve this run and resume only missing work.")
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -1,4 +1,4 @@
-"""Post-publication evidence archive. No calls to ranking, access or decision writers."""
+"""Pre-publication filing archive. No calls to ranking, access or decision writers."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -674,11 +674,14 @@ def run(directory, day, start, budget):
     if getattr(store, "invalid_reviews", False):
         LOG.warning("TITAN_RESEARCH_RECEIPT held conflicting readback")
         return False
-    # Pass the exact saved worker state through the separate, post-publication receipt.
+    # Keep the research receipt separate from issuance and bind it to the saved status.
     store.transport = status
     joined = finish(directory, day, store, deadline, stamp())
     if joined:
         LOG.warning("TITAN_RESEARCH_RECEIPT %s", json.dumps(joined))
+    if status["transport_complete"]:
+        from titan.pipeline.filing_publication import record_worker
+        record_worker(Path(directory).parents[4] / "processed", start, status, joined)
     return status["transport_complete"]
 
 
@@ -704,7 +707,7 @@ def filing_limit(started, observed, job):
 
 
 def after_sync(job, root, day, started):
-    """Bounded child only after normal publication and durable sync. Never mask original job status."""
+    """Bounded child after staging, before any review publication."""
     try:
         if job not in JOBS or day != started.date().isoformat():
             return
