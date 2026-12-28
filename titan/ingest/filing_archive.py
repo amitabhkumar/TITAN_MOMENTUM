@@ -372,9 +372,13 @@ class Archive:
                                                       else "application/json"),
                                             description=metadata)
         except (TimeoutError, ConnectionError):
-            # An uncertain create must stop new browser work. Reconcile by name on resume.
+            # Never create again. A completed write may have lost its response.
             LOG.warning("TITAN_FILING_SAVE_UNCERTAIN planned_id=%s", name)
-            raise
+            verify = getattr(type(self.drive), "committed_archive_id", None)
+            fid = verify(self.drive, self.folder, name, data, metadata) if verify else None
+            if not fid:
+                raise
+            LOG.info("TITAN_FILING_SAVE_LOCATED planned_id=%s", name)
         self.totals["upload_s"] += time.monotonic() - start
         self.files[name] = {"id": fid, "description": metadata}
         if self.read(name) != data:

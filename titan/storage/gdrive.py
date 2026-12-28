@@ -80,7 +80,17 @@ def build_drive_service(config: GDriveConfig) -> Any:
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
 
-    creds = Credentials(
+    from requests import Session
+
+    class DriveCredentials(Credentials):
+        def refresh(self, request):
+            # A long-lived upload transport may have a stale connection to the
+            # token endpoint. Use a fresh, isolated transport before sending data.
+            # Never replay the Drive operation on an auth failure.
+            with Session() as session:
+                return super().refresh(Request(session=session))
+
+    creds = DriveCredentials(
         token=None,
         refresh_token=config.refresh_token,
         token_uri=TOKEN_URI,
@@ -88,7 +98,7 @@ def build_drive_service(config: GDriveConfig) -> Any:
         client_secret=config.client_secret,
         scopes=DRIVE_SCOPES,
     )
-    creds.refresh(Request())
+    creds.refresh(None)
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
@@ -202,13 +212,23 @@ class GoogleDriveClient:
         )
         res = (
             self.service.files()
-            .list(q=q, fields="nextPageToken, files(id, name, webViewLink, modifiedTime, md5Checksum, version)", pageSize=5)
+            .list(q=q, fields="nextPageToken, files(id, name, webViewLink, modifiedTime, md5Checksum, sha256Checksum, version, description)", pageSize=5)
             .execute()
         )
         files = res.get("files", [])
         if require_unique and (len(files) > 1 or res.get("nextPageToken")):
             raise ValueError(f"Cannot verify a unique Drive file named {filename}")
         return files[0] if files else None
+
+    def committed_archive_id(self, folder_id: str, name: str, body: bytes, tag: str) -> str | None:
+        """Single metadata check after an uncertain create. The caller still verifies the bytes."""
+        item = self.find_file(folder_id, name, require_unique=True)
+        if (not item or item.get("name") != name or not item.get("id")
+                or item.get("description") != tag
+                or item.get("sha256Checksum") != hashlib.sha256(body).hexdigest()
+                or item.get("md5Checksum") != hashlib.md5(body, usedforsecurity=False).hexdigest()):
+            return None
+        return item["id"]
 
     @staticmethod
     def _make_media_upload(data: bytes, mimetype: str) -> Any:
@@ -354,6 +374,20 @@ def _eod_lookback(folders, lookback, through, indices_only):
     return chosen
 
 
+def _delivery_sessions(job, through):
+    """Restore the preceding close even when a holiday intervenes or the last publication was held."""
+    if through is None:
+        return ()
+    if job in ("run-morning", "pipeline-morning"):
+        close = previous_trading_day((through + timedelta(days=1)).isoformat())
+        # After a blocked evening the last digest may predate BOTH of these sessions.
+        return close, previous_trading_day(close)
+    if job in ("run-evening", "pipeline-evening"):
+        # The current session is acquired separately. Do not prefill today's collector.
+        return (previous_trading_day(through.isoformat()),)
+    return ()
+
+
 def _delivery_pair(drive, bse_dir, session):
     """Select exactly the collector's dated archive and receipt. Never borrow another date."""
     folders = [obj["id"] for obj in drive.list_folders(bse_dir) if obj["name"] == "delivery"]
@@ -466,6 +500,7 @@ class GoogleDriveStateSync:
             logger.info("staging/ingest-eod/ has no dated session folders — proceeding without prior EOD")
             return 0
 
+        delivery_sessions = () if indices_only else _delivery_sessions(self._job, through)
         pulled = 0
         for session_name, date_folder_id in reversed(dated_folders):
             subfolders = {
@@ -507,8 +542,7 @@ class GoogleDriveStateSync:
 
                 # Restore delivery beside the existing BSE price inputs. The standard
                 # bse_delivery reader still enforces the receipt, cutoff, date, hashes and volume.
-                if self._job in ("run-morning", "pipeline-morning") and through and (
-                        session_name == previous_trading_day((through + timedelta(days=1)).isoformat())):
+                if session_name in delivery_sessions:
                     try:
                         delivery = _delivery_pair(self.client, subfolders["bse_data"], date.fromisoformat(session_name))
                         if not delivery:
