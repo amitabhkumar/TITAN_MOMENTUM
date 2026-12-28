@@ -574,6 +574,7 @@ class GoogleDriveStateSync:
         cutoff: datetime | None = None,
         is_trading_day: bool = True,
     ) -> dict[str, int]:
+        self._daily_snapshot = None
         self._job = job
         self._session_date = session_date
         clock = cutoff or datetime.now(ZoneInfo("Asia/Kolkata"))
@@ -822,12 +823,29 @@ class GoogleDriveStateSync:
         return bool(self._publication_versions or any((folder / name).exists() for name in NAMES)
                     or any(self.frozen_dir.glob(f"TITAN_V3.0_{self._session_date}_*.json")))
 
+    def publish_daily(self, context):
+        """Consume the staged daily snapshot once, only after the worker returns."""
+        from titan.pipeline.filing_publication import authorize
+        from titan.pipeline.publication_sync import commit
+        pending, self._daily_snapshot = self._daily_snapshot, None
+        if pending is None:
+            if self._needs_publication(self.staging_dir.parent / "processed"):
+                raise ValueError("Missing staged review")
+            return 0
+        parent, raw = pending
+        verified = authorize(self.client, raw, self._job, self.staging_dir, context)
+        written = commit(self.client, parent, verified, self._publication_versions)
+        logger.info("TITAN_DAILY_REVIEW_VERIFIED job=%s writes=%d", self._job, written)
+        return written
+
     def sync_up(
         self,
         *,
         retention_days: int | None = None,
         reference_date: date | None = None,
     ) -> dict[str, int]:
+        self._daily_snapshot = None
+        daily_snapshot = None
         eod_root = self.staging_dir / "ingest-eod"
         archive_failures: dict[str, str] = {}
         if eod_root.is_dir() and self._job in (None, "run-evening", "ingest-eod"):
@@ -902,8 +920,14 @@ class GoogleDriveStateSync:
                 processed_files_pushed += 1
             if publish_review:
                 raw = snapshot(processed_dir, self.frozen_dir, job=self._job, session=self._session_date)
-                processed_files_pushed += commit(self.client, processed_folder_id, raw,
-                                                 self._publication_versions)
+                if archive_failures:
+                    raise OSError("EOD archive incomplete. Review publication withheld.")
+                if self._job in ("run-morning", "run-evening", "run-postmarket",
+                                 "pipeline-morning", "pipeline-evening", "pipeline-postmarket"):
+                    daily_snapshot = processed_folder_id, raw
+                else:
+                    processed_files_pushed += commit(self.client, processed_folder_id, raw,
+                                                     self._publication_versions)
 
         if archive_failures:
             raise OSError(f"EOD archive publication failed; pruning skipped: {archive_failures}")
@@ -913,6 +937,7 @@ class GoogleDriveStateSync:
             reference_date=reference_date,
         )
 
+        self._daily_snapshot = daily_snapshot
         logger.info(
             "Drive sync_up complete | ledgers=%d | staging_files=%d | staging_manifests=%d | processed_files=%d | staging_pruned=%d",
             ledgers_pushed,
