@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from titan.common.calendar_gate import previous_trading_day
+from titan.common.calendar_gate import _load_calendar_year_metadata, load_exchange_calendar, previous_trading_day
 from titan.storage.eod_history import EOD_WINDOW_SESSIONS, session_window
 from titan.storage.eod_sync import hydrate_eod_history, publish_eod_session
 from titan.storage.frozen_history import sync_frozen_history
@@ -326,6 +326,46 @@ class GoogleDrivePdfStorage:
         return str(item["id"]), str(item.get("webViewLink") or "")
 
 
+def _eod_lookback(folders, lookback, through, indices_only):
+    """Apply the calendar only to dated price restoration. Keep news ingestion independent."""
+    if lookback <= 0:
+        return []
+    if through is None or indices_only:
+        return folders[-lookback:]
+    holidays, special, _ = load_exchange_calendar()
+    years, provisional = _load_calendar_year_metadata()
+    confirmed = years - provisional
+    expected = set()
+    cursor = through
+    while len(expected) < lookback:
+        if cursor.year not in confirmed:
+            logger.warning("EOD calendar unverified for %s. Retaining dated folder fallback", cursor.year)
+            return folders[-lookback:]
+        day = cursor.isoformat()
+        if day in special or (cursor.weekday() < 5 and day not in holidays):
+            expected.add(day)
+        cursor -= timedelta(days=1)
+    chosen = [(day, ident) for day, ident in folders if day in expected]
+    present = {day for day, _ in chosen}
+    if len(chosen) != len(present):
+        raise ValueError("Ambiguous prior EOD session folder")
+    for day in sorted(expected - present):
+        logger.warning("No prior EOD staging folder for eligible session %s", day)
+    return chosen
+
+
+def _delivery_pair(drive, bse_dir, session):
+    """Select exactly the collector's dated archive and receipt. Never borrow another date."""
+    folders = [obj["id"] for obj in drive.list_folders(bse_dir) if obj["name"] == "delivery"]
+    if len(folders) != 1:
+        return []
+    names = (f"00_SCBSEALL{session:%d%m}.zip", "manifest.json")
+    files = [v for v in drive.list_files(folders[0]) if v["name"] in names]
+    if len(files) != 2 or {v["name"] for v in files} != set(names) or len({v["id"] for v in files}) != 2:
+        return []
+    return sorted(files, key=lambda v: v["name"] == "manifest.json")
+
+
 class GoogleDriveStateSync:
     """Pre-run pull and post-run push for JSONL ledgers, frozen history, and staging manifests."""
 
@@ -416,7 +456,11 @@ class GoogleDriveStateSync:
                 and (not indices_only or f["name"] == through.isoformat())
             ],
             key=lambda x: x[0],
-        )[-lookback:]
+        )
+        if self._job in ("run-morning", "run-evening", "pipeline-morning", "pipeline-evening"):
+            dated_folders = _eod_lookback(dated_folders, lookback, through, indices_only)
+        else:
+            dated_folders = dated_folders[-lookback:]
 
         if not dated_folders:
             logger.info("staging/ingest-eod/ has no dated session folders — proceeding without prior EOD")
@@ -460,6 +504,31 @@ class GoogleDriveStateSync:
                     master = self._call_with_retry(self.client.find_file, master_dir, "security_master.csv")
                     if master is not None:
                         files_to_pull.append(("bse_data/security_master", master))
+
+                # Restore delivery beside the existing BSE price inputs. The standard
+                # bse_delivery reader still enforces the receipt, cutoff, date, hashes and volume.
+                if self._job in ("run-morning", "pipeline-morning") and through and (
+                        session_name == previous_trading_day((through + timedelta(days=1)).isoformat())):
+                    try:
+                        delivery = _delivery_pair(self.client, subfolders["bse_data"], date.fromisoformat(session_name))
+                        if not delivery:
+                            logger.warning("No unique BSE delivery pair for %s", session_name)
+                        elif not dry_run:
+                            directory = self.staging_dir / "ingest-eod" / session_name / "bse_data" / "delivery"
+                            # Read both objects once before exposing either. Never upload restored bytes.
+                            saved = [(directory / obj["name"], self.client.download_bytes(obj["id"])) for obj in delivery]
+                            if any(path.exists() and path.read_bytes() != data for path, data in saved):
+                                raise ValueError("Local delivery conflict")
+                            directory.mkdir(parents=True, exist_ok=True)
+                            for path, data in saved:
+                                if not path.exists():
+                                    path.write_bytes(data)
+                                self._downloaded_eod_hashes[path] = hashlib.sha256(data).digest()
+                            pulled += len(saved)
+                    except Exception as exc:
+                        # Optional delivery never authorizes a signal. The downstream reader
+                        # reports unavailable or held when a verified pair is absent.
+                        logger.warning("BSE delivery restore unavailable for %s (%s)", session_name, type(exc).__name__)
 
             for subdir, hit in files_to_pull:
                 fname = str(hit["name"])
@@ -710,13 +779,23 @@ class GoogleDriveStateSync:
 
         manifests = []
         batch = []
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        # Only independent small staging objects use the wider window. Keep
+        # large bodies serial and commit every manifest after its content.
+        keys = {(folder, path.name) for folder, path in tasks}
+        if len(keys) != len(tasks):
+            raise ValueError("Ambiguous staging destinations")
+        with ThreadPoolExecutor(max_workers=4) as pool:
             for item in tasks:
                 if item[1].name in STAGING_MANIFEST_NAMES or item[1].name == "manifest.json":
                     manifests.append(item)
                     continue
+                size = item[1].stat().st_size
+                if size > 1024 * 1024 and batch:
+                    for future in batch:
+                        future.result()
+                    batch.clear()
                 batch.append(pool.submit(send, item))
-                if len(batch) == 2:
+                if size > 1024 * 1024 or len(batch) == 4:
                     for future in batch:
                         future.result()
                     batch.clear()
