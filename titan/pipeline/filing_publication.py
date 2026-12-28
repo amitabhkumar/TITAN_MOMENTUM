@@ -72,10 +72,19 @@ def check_file(item, name):
 
 def inventory(client, stored, expected):
     """Check each listed key. A deferred original needs a separate verified text receipt."""
+    from titan.ingest.held_filings import check_bundle, held, verify
     verified, absent = {}, set()
     for key in filter(None, expected.values()):
         regular, original, text = key + ".zip", key + ".source.zip", key + ".text.json"
-        require("hold-" + key + ".json" not in stored, "held filing")
+        if held(stored, key):
+            require(regular in stored, "held filing awaiting verified resolution")
+            proof, body, pages = verify(client, stored, key)
+            data = client.download_bytes(stored[regular]["id"])
+            require(archive.checksum(data) == check_file(stored[regular], regular),
+                    "held filing archive changed")
+            check_bundle(data, proof, body, pages)
+            verified[key] = [archive.checksum(data), proof["resolution_sha256"]]
+            continue
         if regular in stored:
             require(original not in stored and text not in stored, "multiple filing receipts")
             verified[key] = [check_file(stored[regular], regular)]
