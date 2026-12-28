@@ -147,6 +147,21 @@ def result(client, stored, ref, doc, expected, digest, started, now):
     return proof
 
 
+def release(sync, job, staging, day, started, scheduled, ok, trading):
+    """The CLI stages once, runs at most one worker, then explicitly releases the review."""
+    sync.sync_up()
+    if not ok:
+        return
+    if job in archive.JOBS and scheduled:
+        directory = staging / archive.JOBS[job] / day / "bse_data" / "announcements"
+        if trading or (directory / "manifest.json").is_file():
+            require(not marker(staging.parent / "processed", started.isoformat()).exists(),
+                    "worker already observed")
+            if archive.after_sync(job, staging, day, started) is not True:
+                raise RuntimeError("Filing stage incomplete. Preserve this run and resume only missing work.")
+    sync.publish_daily((started, scheduled, ok))
+
+
 def authorize(client, raw, job, staging, context):
     """Called after staging, before the first write of recall, digest or receipt."""
     require(context and context[2] is True, "upstream stage unsuccessful")
@@ -182,10 +197,6 @@ def authorize(client, raw, job, staging, context):
         require(collect or run["mode"] == "POST_MARKET_REVIEW"
                 or not (any(expected.values()) or doc["triage_summary"]["pending_items"]),
                 "discovery requires a same-run worker")
-        if collect:
-            require(not marker(folder, started.isoformat()).exists(), "worker already observed")
-            require(archive.after_sync(job, staging, day, started) is True,
-                    "filing worker did not complete")
         stored = files(client) if collect or any(expected.values()) else {}
         if collect:
             ref = parse(marker(folder, started.isoformat()).read_bytes())

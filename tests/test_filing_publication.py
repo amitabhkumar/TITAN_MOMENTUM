@@ -62,7 +62,7 @@ class TestFilingPublication(TestCase):
                                         ledger_dir=self.root / "ledger", frozen_dir=self.root / "frozen")
         self.sync._job = "run-morning"
         self.sync._session_date = DAY
-        self.sync.review_context = START, True, True
+        self.ok = True
         self.status = dict(day=DAY, plan=PLAN, schema=ar.VERSION, transport_complete=True,
                            pending_downloads=0, counts={}, held_or_retained=0, remaining=0,
                            prior_issues={}, stopped=None, deferred_text={"remaining":0},
@@ -84,6 +84,8 @@ class TestFilingPublication(TestCase):
         self.parent = "CURRENT"
 
     def worker(self, job, root, day, start):
+        self.assertIsNotNone(self.sync._daily_snapshot)
+        self.assertFalse(self.store.data.keys() & set(publication.NAMES))
         self.store.order.append("worker")
         self.store.data[STATUS] = ar.pack(self.status)
         self.store.data[PLAN] = ar.pack(dict(day=DAY, issues={}, captured=[ITEM],
@@ -106,10 +108,11 @@ class TestFilingPublication(TestCase):
         with patch.object(publication, "snapshot", return_value=self.raw), \
              patch.object(ar, "after_sync", side_effect=fn or self.worker), \
              patch.object(self.sync, "_prune_old_staging_folders", return_value=0):
-            self.sync.sync_up()
+            gate.release(self.sync, self.sync._job, self.sync.staging_dir, DAY, START,
+                         True, self.ok, self.run["is_trading_day"])
 
     def blocked(self, fn=None):
-        with self.assertRaises((ValueError, FileNotFoundError, KeyError)):
+        with self.assertRaises((ValueError, FileNotFoundError, KeyError, RuntimeError)):
             self.publish(fn)
         self.assertFalse(self.store.data.keys() & set(publication.NAMES))
         self.assertTrue((self.folder/gate.DIGEST).exists())
@@ -164,8 +167,9 @@ class TestFilingPublication(TestCase):
         self.assertEqual(self.store.order, [])
 
     def test_dispatch_failed(self):
-        self.sync.review_context = START, True, False
-        self.blocked()
+        self.ok = False
+        self.publish()
+        self.assertFalse(self.store.data.keys() & set(publication.NAMES))
         self.assertEqual(self.store.order, [])
 
     def test_mixed_local_snapshot(self):
@@ -251,3 +255,16 @@ class TestFilingPublication(TestCase):
     def test_rejected_worker_with_no_pending_downloads(self):
         self.status["deferred_text"]["remaining"] = 1
         self.blocked()
+
+
+    def test_cannot_release_staged_input_twice(self):
+        self.publish()
+        with self.assertRaises(ValueError):
+            self.sync.publish_daily((START,True,True))
+        self.assertEqual(self.store.order, ["worker", *publication.NAMES])
+
+    def test_worker_failure_retains_audit_and_forbids_any_writes(self):
+        with self.assertRaisesRegex(RuntimeError, "Filing stage incomplete"):
+            self.publish(lambda *args: False)
+        self.assertTrue((self.folder/gate.DIGEST).exists())
+        self.assertFalse(self.store.data.keys() & set(publication.NAMES))

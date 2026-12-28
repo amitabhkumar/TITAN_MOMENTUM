@@ -1006,8 +1006,11 @@ def dispatch(
             # submit a current daily snapshot to the filing publication gate.
             if job in ("run-morning", "run-evening", "run-postmarket",
                        "pipeline-morning", "pipeline-evening", "pipeline-postmarket"):
-                drive_sync.review_context = (start_ist, target_date is None, review_ok)
-            drive_sync.sync_up()
+                from titan.pipeline.filing_publication import release
+                release(drive_sync, job, staging_dir, session_date, start_ist,
+                        target_date is None, review_ok, gate.is_trading_day)
+            else:
+                drive_sync.sync_up()
 
 
 def build_parser() -> argparse.ArgumentParser:
