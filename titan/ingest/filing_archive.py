@@ -367,7 +367,9 @@ class Archive:
         start = time.monotonic()
         try:
             fid, _ = self.drive.create_bytes(self.folder, name, data,
-                                            mimetype="application/zip" if name.endswith(".zip") else "application/json",
+                                            mimetype=("application/zip" if name.endswith(".zip") else
+                                                      "application/octet-stream" if name.endswith(".bin")
+                                                      else "application/json"),
                                             description=metadata)
         except (TimeoutError, ConnectionError):
             # An uncertain create must stop new browser work. Reconcile by name on resume.
@@ -510,6 +512,7 @@ def _transport_complete(status):
 
 
 def process(items, issues, day, archive, collect, deadline, *, watch=None):
+    from titan.ingest.held_filings import held, preserve, use_verified
     old, since = archive.previous()
     # New installations start with the first live day. Do not backfill historical filings.
     since = since or day
@@ -527,12 +530,16 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                 holds.append(item)
         elif not item["attachment"] or attachment(item["url"]) != item["attachment"]:
             raise ValueError("Archive URL conflict")
+        elif held(archive.files, request_key(item)):
+            if use_verified(archive, item):
+                counts["reused"] += 1
+                reusable_urls[item["url"]] = request_key(item) + ".zip"
+            else:
+                counts["document_held"] += 1
+                holds.append(item)
         elif request_key(item) in getattr(archive, "batch_keys", set()):
             # A retained key prevents a repeat fetch. A new assessment still needs the verified body.
             counts["retained_for_review"] += 1
-            holds.append(item)
-        elif "hold-" + request_key(item) + ".json" in archive.files:
-            counts["document_held"] += 1
             holds.append(item)
         else:
             try:
@@ -549,6 +556,15 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                         reusable_urls[item["url"]] = name
             else:
                 eligible.append(item)
+    # An unresolved alias of a previously rejected link must not request the URL again.
+    blocked = {item["url"] for item in holds
+               if item["state"] == "Listed" and held(archive.files, request_key(item))}
+    if blocked:
+        aliases = [item for item in eligible if item["url"] in blocked]
+        if aliases:
+            counts["held_alias"] += len(aliases)
+            holds.extend(aliases)
+            eligible = [item for item in eligible if item["url"] not in blocked]
     if watch:
         eligible = prioritized(eligible, watch)
     key = datetime.now(IST).strftime("%Y%m%d%H%M%S%f")
@@ -604,10 +620,7 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
             data = evidence(item, raw, deferred=deferred)
             timers["validation_text_archive_s"] += time.monotonic() - started
         except Exception as exc:
-            # Preserve an independent error receipt for malformed or encrypted bodies.
-            memo = dict(schema=VERSION, row=item, reason=type(exc).__name__,
-                        body_hash=checksum(raw), size=len(raw), reviewed=False)
-            archive.put("hold-" + request_key(item) + ".json", pack(memo))
+            preserve(archive, item, raw, exc)
             counts["document_held"] += 1
             outstanding.pop(request_key(item))
             visited[item["url"]] = None
