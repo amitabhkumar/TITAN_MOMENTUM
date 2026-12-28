@@ -252,7 +252,11 @@ def load_parent_research(*, client, parent, raw, receipt, cutoff, target, curren
     fallback = {}
     try:
         from titan.common.calendar_gate import previous_trading_day
-        _check(parent.calendar_gate.session_date == previous_trading_day(target) and parent.mode == RunMode.EVENING_DISCOVERY
+        # A verified closed-day evening can carry open questions across a
+        # weekend. Never import its answers as a market-session review.
+        signal = previous_trading_day(target)
+        evening = parent.calendar_gate.session_date
+        _check(signal <= evening < target and parent.mode == RunMode.EVENING_DISCOVERY
                and parent_frozen_by_cutoff(
             parent, raw, receipt, receipt.json_file_id, cutoff), "unverified parent")
         _check(len(_index(parent.pending_items, lambda p: p.pending_id))
@@ -260,6 +264,9 @@ def load_parent_research(*, client, parent, raw, receipt, cutoff, target, curren
         fallback = {"parent_run_id": parent.run_id, "parent_sha256": receipt.json_sha256,
                     "retain_all_pending": True, "access_clearance": False, "forecast_credit": False,
                     "carried_open": [p.model_dump(mode="json") for p in parent.pending_items]}
+        if signal != evening:
+            LOG.warning("Closed-day evening %s after price session %s. Retaining pending only.", evening, signal)
+            return {"status": "NO_REVIEW", **fallback}
         from titan.pipeline.session_evidence import digest
         previous = _obs(parent)
         fallback["parent_signals"] = {

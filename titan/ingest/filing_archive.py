@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import md5, sha256
 from io import BytesIO
 import json
@@ -150,13 +150,14 @@ def read_capture(folder, day, start):
     return merge_rows(rows), dict(issues)
 
 
-def sample(reader):
+def sample(reader, document=None):
+    from titan.ingest.pdf_guard import page_text
     excerpts, sparse = [], []
     for number, page in enumerate(reader.pages):
         if number >= 25:
             break
         try:
-            text = page.extract_text() or ""
+            text = page_text(page, document, number + 1)
         except Exception:
             text = ""
         if len("".join(text.split())) < 80:
@@ -240,7 +241,7 @@ def evidence(item, raw, *, deferred=False):
     reader = PdfReader(BytesIO(raw), strict=False)
     if reader.is_encrypted or not len(reader.pages):
         raise ValueError("Unreadable PDF")
-    excerpts, sparse = ([], []) if deferred else sample(reader)
+    excerpts, sparse = ([], []) if deferred else sample(reader, checksum(raw))
     review = dict(schema=VERSION, row=item, sha256=checksum(raw), bytes=len(raw),
                   saved_for_review_at=stamp(), pages=len(reader.pages), sparse_pages=sparse,
                   text_deferred=deferred, text_sample_only=True, assessed=False, forecast_credit=False)
@@ -425,7 +426,7 @@ def finish_text(archive, deadline, stopped):
         reader = PdfReader(BytesIO(raw), strict=False)
         if len(reader.pages) != proof["pages"]:
             raise ValueError("Page count changed")
-        excerpts, sparse = sample(reader)
+        excerpts, sparse = sample(reader, proof["sha256"])
         archive.put(key + ".text.json", pack(dict(
             schema=VERSION, key=key, sha256=proof["sha256"], pages=proof["pages"],
             page_text=excerpts, sparse_pages=sparse, text_sample_only=True,
@@ -616,10 +617,25 @@ def run(directory, day, start, budget):
     return status["collection_complete"]
 
 
-def filing_limit(started, observed):
-    """Bound the worker by the 30 minute task deadline with startup and exit headroom."""
-    elapsed = (observed - started).total_seconds()
-    return max(0, int(1800 - 30 - elapsed)) if elapsed >= 0 else 0
+# Keep aligned with the two deployed Cloud Run job templates. Count ingestion
+# and publication against the same task. A late start cannot move the SOP cutoff.
+TASK_SECONDS = 3600
+READINESS_LEAD = timedelta(minutes=10)
+EXIT_RESERVE = 30
+
+
+def filing_limit(started, observed, job):
+    """Time remaining to save evidence before either deadline, in seconds."""
+    from titan.common.calendar_gate import MODE_CUTOFF_TIMES, RunMode
+    if job not in JOBS or started.utcoffset() is None or observed.utcoffset() is None:
+        return 0
+    start, now = started.astimezone(IST), observed.astimezone(IST)
+    if now < start or start.date() != now.date():
+        return 0
+    mode = RunMode.MORNING_SCAN if job == "run-morning" else RunMode.EVENING_DISCOVERY
+    cutoff = datetime.fromisoformat(f"{start.date()}T{MODE_CUTOFF_TIMES[mode]}")
+    stop = min(start + timedelta(seconds=TASK_SECONDS), cutoff - READINESS_LEAD)
+    return max(0, int((stop - now).total_seconds()) - EXIT_RESERVE)
 
 
 def after_sync(job, root, day, started):
@@ -627,7 +643,8 @@ def after_sync(job, root, day, started):
     try:
         if job not in JOBS or day != started.date().isoformat():
             return
-        limit = filing_limit(started, datetime.now(IST))
+        limit = filing_limit(started, datetime.now(IST), job)
+        LOG.info("TITAN_FILING_WINDOW job=%s task_s=%d remaining_s=%d", job, TASK_SECONDS, limit)
         if limit < 30:
             LOG.warning("TITAN_FILING_DEFERRED budget")
             return False

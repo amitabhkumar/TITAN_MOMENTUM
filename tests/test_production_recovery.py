@@ -127,11 +127,16 @@ def test_master_is_supplemental_and_must_match_receipt(tmp_path):
 
 def test_spooling_budget_and_queue():
     from titan.ingest.filing_archive import filing_limit, prioritized
-    assert filing_limit(NOW, NOW + timedelta(seconds=1700)) == 70
-    assert filing_limit(NOW, NOW + timedelta(seconds=1780)) == 0
-    assert filing_limit(NOW, NOW) == 1770
-    assert filing_limit(NOW, NOW + timedelta(seconds=600)) == 1170
-    assert filing_limit(NOW, NOW - timedelta(seconds=1)) == 0
+    # A delayed morning start has only half an hour before 08:20.
+    start = NOW.replace(hour=7, minute=50)
+    assert filing_limit(start, start + timedelta(seconds=1700), "run-morning") == 70
+    assert filing_limit(start, start + timedelta(seconds=1780), "run-morning") == 0
+    assert filing_limit(start, start, "run-morning") == 1770
+    assert filing_limit(start, start + timedelta(seconds=600), "run-morning") == 1170
+    assert filing_limit(start, start - timedelta(seconds=1), "run-morning") == 0
+    on_time = start - timedelta(minutes=30)
+    assert filing_limit(on_time, on_time, "run-morning") == 3570
+    assert filing_limit(on_time, start, "run-morning") == 1770
     base = [dict(code="2"), dict(code="1"), dict(code="1", subject="Settlement")]
     assert prioritized(base, {"1":ISIN}) == [base[2],base[1],base[0]]
 
