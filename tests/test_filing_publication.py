@@ -230,3 +230,24 @@ class TestFilingPublication(TestCase):
         self.store.data[KEY+".text.json"] = b"readback"
         self.publish()
         self.assertEqual(self.store.order, ["worker", *publication.NAMES])
+
+    def test_held_key_stays_blocked_even_with_archive(self):
+        self.store.data["hold-"+KEY+".json"] = b"hold"
+        self.blocked()
+
+    def test_one_inline_item_is_not_a_missing_pdf(self):
+        self.row["attachment"] = self.pending["attachment"] = ""
+        self.postmarket()
+        self.store.data.clear()
+        self.publish()
+        evidence = json.loads(self.store.data[gate.RECEIPT])["filing_evidence"]
+        self.assertEqual((evidence["listed"],evidence["inline_only"]), (0,1))
+        self.assertFalse(evidence["assessment_complete"])
+
+    def test_same_count_different_attachment(self):
+        self.row["attachment"] = "changed.pdf"
+        self.blocked()
+
+    def test_rejected_worker_with_no_pending_downloads(self):
+        self.status["deferred_text"]["remaining"] = 1
+        self.blocked()
