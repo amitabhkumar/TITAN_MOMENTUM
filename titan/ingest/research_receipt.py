@@ -84,6 +84,7 @@ def finish(directory, day, store, deadline, prepared):
             for r in s["filings"] if r["status"] != "Pending"}
     ann = notice_map(doc)
     # Old verified, non-deferred sources can predate this worker. Never fetch PDFs again.
+    groups = []
     for q in doc["triage_summary"]["pending_items"]:
         if time.monotonic()+20 >= deadline:
             break
@@ -94,18 +95,55 @@ def finish(directory, day, store, deadline, prepared):
             continue
         key = request_key(dict(news=k,code=ann[k]["scrip_code"],attachment=q["attachment"]))
         if key+".zip" in store.files:
-            store.read(key+".zip")
+            groups.append([key+".zip"])
         elif key+".source.zip" in store.files and key+".text.json" in store.files:
-            if key not in store.sources:
-                store.read(key+".source.zip")
-            store.read(key+".text.json")
+            groups.append(([] if key in store.sources else [key+".source.zip"]) + [key+".text.json"])
+    read_groups(store, groups, deadline)
     check(not getattr(store, "invalid_reviews", False), "Unverified archive source")
     from titan.ingest.filing_archive import stamp
     prepared = stamp()
     obj = join(doc, technical, prepared, seeds=seeds, proofs=store.proofs)
     obj["source_digest_sha256"] = digest(raw)
+    if getattr(store, "transport", None):
+        obj["filing_status"] = store.transport
     data = encode(obj)
     name = "research-"+instant(prepared).strftime("%Y%m%dT%H%M%S%f")+"-"+digest(data)+".json"
     check(time.monotonic()+6 < deadline, "Insufficient time for receipt readback")
     store.put(name, data)
     return dict(summary(obj), name=name, sha256=digest(data))
+
+def read_groups(store, groups, deadline):
+    """Read existing Drive objects in pairs. Consume each original before its text.
+    Do not share HTTP transports, mutate evidence in threads or contact the exchange.
+    """
+    if not groups:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import local
+    from titan.storage.gdrive import GoogleDriveClient, GDriveConfig, build_drive_service
+    cfg = GDriveConfig.from_env() if type(getattr(store, "drive", None)) is GoogleDriveClient else None
+    if not cfg or cfg.root_folder_id != store.drive.root_folder_id:
+        for group in groups:
+            if time.monotonic() + 20 >= deadline:
+                break
+            for key in group:
+                store.read(key)
+        return
+    workers = local()
+
+    def fetch(group):
+        if not hasattr(workers, "drive"):
+            workers.drive = GoogleDriveClient(build_drive_service(cfg), cfg.root_folder_id)
+        return [(key, workers.drive.download_bytes(store.files[key]["id"])) for key in group]
+
+    worst = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for pos in range(0, len(groups), 2):
+            start = time.monotonic()
+            if start + max(20, 12 + worst) >= deadline:
+                break
+            batch = [pool.submit(fetch, group) for group in groups[pos:pos+2]]
+            for result in batch:
+                for key, data in result.result():
+                    store.accept(key, data)
+            worst = max(worst, time.monotonic() - start)

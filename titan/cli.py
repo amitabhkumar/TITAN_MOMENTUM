@@ -399,7 +399,7 @@ def _run_formal_pipeline_job(
             ingest_job=paired_ingest,
             session_date=session_date,
             closed_session_cutoff=observed_cutoff if closed_discovery else None,
-            disclosure_cutoff=observed_cutoff if discovery_mode else None,
+            disclosure_cutoff=observed_cutoff if discovery_mode or mode == RunMode.POST_MARKET_REVIEW else None,
             **({"price_cutoff": observed_cutoff} if mode == RunMode.POST_MARKET_REVIEW else {}),
         )
         if closed_discovery:
@@ -504,6 +504,20 @@ def _run_formal_pipeline_job(
                 baseline.baseline_id,
                 len(candidates),
             )
+
+    review_state = None
+    if mode == RunMode.POST_MARKET_REVIEW and gate.is_trading_day:
+        from titan.pipeline.postmarket_continuity import prepare
+        triage, review_state = prepare(staging_dir.parent / "processed", frozen_storage, history,
+                                       staged_data, session_date, observed_cutoff, run_id)
+        continuity = review_state[0]
+        if (triage.pending_items or continuity["status"] != "PARENT_VERIFIED"
+                or continuity["conflicts"] or continuity["worker"]["status"] == "UNVERIFIED"):
+            completeness = ReportCompleteness.PRELIMINARY
+        history_notes.append(
+            f"Morning evidence {continuity['status']}. Inherited questions {continuity['inherited']}, "
+            f"additional notices {continuity['added']}. Worker {continuity['worker']['status']}. "
+            "Parent items are preserved independently of later research observations.")
 
     # SOP-17: Top-20 missed-mover recall once official EOD Bhavcopies are staged (16:02 post-market or 20:45 evening)
     recall_rep = None
@@ -741,6 +755,7 @@ def _run_formal_pipeline_job(
         frozen_history=history,
         outstanding_pdfs=outstanding,
         parent_research=parent_research,
+        review_state=review_state,
         observed_cutoff=observed_cutoff,
     )
     logger.info(

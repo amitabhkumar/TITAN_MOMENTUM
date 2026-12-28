@@ -818,7 +818,8 @@ def load_staged_session_data(
 
     # 7. BSE Announcements (ingest-morning/eod -> bse_data; ingest-postmarket -> bse_postmarket_snapshots)
     if disclosure_cutoff is not None:
-        _load_bse_announcements(run_dir / "bse_data/announcements", data, cutoff=disclosure_cutoff)
+        root = "bse_postmarket_snapshots" if ingest_job == "ingest-postmarket" else "bse_data"
+        _load_bse_announcements(run_dir / root / "announcements", data, cutoff=disclosure_cutoff)
     else:
         for bse_root_name in ("bse_data", "bse_postmarket_snapshots"):
             _load_bse_announcements(run_dir / bse_root_name / "announcements", data)

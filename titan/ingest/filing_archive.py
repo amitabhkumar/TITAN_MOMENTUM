@@ -335,6 +335,7 @@ class Archive:
         self.folder = drive.ensure_path(["filing_evidence", "bse_v1"])
         self.files = {}
         self.sources, self.proofs = {}, {}
+        self.totals = Counter()
         for row in drive.list_files(self.folder):
             name = row["name"]
             if name in self.files:
@@ -342,7 +343,12 @@ class Archive:
             self.files[name] = row
 
     def read(self, name):
+        start = time.monotonic()
         data = self.drive.download_bytes(self.files[name]["id"])
+        self.totals["readback_s"] += time.monotonic() - start
+        return self.accept(name, data)
+
+    def accept(self, name, data):
         if self.files[name].get("description") != description(data, name):
             raise ValueError("Archive hash mismatch")
         if hasattr(self, "proofs") and name.endswith((".zip", ".text.json")):
@@ -358,9 +364,16 @@ class Archive:
         if name in self.files:
             raise ValueError("Overwrite forbidden")
         metadata = description(data, name)
-        fid, _ = self.drive.create_bytes(self.folder, name, data,
-                                        mimetype="application/zip" if name.endswith(".zip") else "application/json",
-                                        description=metadata)
+        start = time.monotonic()
+        try:
+            fid, _ = self.drive.create_bytes(self.folder, name, data,
+                                            mimetype="application/zip" if name.endswith(".zip") else "application/json",
+                                            description=metadata)
+        except (TimeoutError, ConnectionError):
+            # An uncertain create must stop new browser work. Reconcile by name on resume.
+            LOG.warning("TITAN_FILING_SAVE_UNCERTAIN planned_id=%s", name)
+            raise
+        self.totals["upload_s"] += time.monotonic() - start
         self.files[name] = {"id": fid, "description": metadata}
         if self.read(name) != data:
             raise ValueError("Readback mismatch")
@@ -474,6 +487,28 @@ def prioritized(items, watch):
     return sorted(items, key=order)
 
 
+
+def _reserve(worst, real):
+    # Keep the final plan, status and research readback inside the existing budget.
+    # In-memory tests and alternate stores have no measured Drive latency.
+    return max(30, min(120, 20 + 2 * worst)) if real else 30
+
+
+def _transport_complete(status):
+    """Permission to finish the transport job only. This never clears an assessment."""
+    retained = status["counts"].get("retained_for_review", 0)
+    values = (retained, status["pending_downloads"], status["remaining"],
+              status["held_or_retained"], status["deferred_text"].get("remaining"))
+    if any(type(v) is not int or v < 0 for v in values):
+        return False
+    return (status["prior_issues"] == {} and status["stopped"] is None
+            and status["pending_downloads"] == 0
+            and status["deferred_text"].get("remaining") == 0
+            and status["remaining"] == status["held_or_retained"] == retained
+            and status["pending_review"] is True and status["assessment_complete"] is False
+            and status["forecast_credit"] is False)
+
+
 def process(items, issues, day, archive, collect, deadline, *, watch=None):
     old, since = archive.previous()
     # New installations start with the first live day. Do not backfill historical filings.
@@ -528,11 +563,16 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
     visited = dict(reusable_urls)
     failure = None
     initial_holds = counts["document_held"]
+    timers = Counter()
+    outstanding = {request_key(r):r["news"] for r in eligible}
+    worst = 0
     for item in eligible:
-        if collect is None or time.monotonic() + 30 >= deadline:
+        tick = time.monotonic()
+        if collect is None or tick + _reserve(worst, isinstance(archive, Archive)) >= deadline:
             failure = "Budget"
             break
         if item["url"] in visited and visited[item["url"]] is None:
+            outstanding.pop(request_key(item))
             counts["same_unreadable_url"] += 1
             continue
         try:
@@ -545,7 +585,13 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                         raise ValueError("Shared source mismatch")
                 counts["shared_url"] += 1
             else:
-                raw = collect(item["url"])
+                # Preserve the serial browser, pacing and stop conditions.
+                started = time.monotonic()
+                try:
+                    raw = collect(item["url"])
+                finally:
+                    timers["browser_s"] += time.monotonic() - started
+                timers["download_bytes"] += len(raw)
         except Exception as exc:
             failure = type(exc).__name__
             break
@@ -554,13 +600,16 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
             break
         try:
             deferred = len(raw) >= DEFER_TEXT_BYTES
+            started = time.monotonic()
             data = evidence(item, raw, deferred=deferred)
+            timers["validation_text_archive_s"] += time.monotonic() - started
         except Exception as exc:
             # Preserve an independent error receipt for malformed or encrypted bodies.
             memo = dict(schema=VERSION, row=item, reason=type(exc).__name__,
                         body_hash=checksum(raw), size=len(raw), reviewed=False)
             archive.put("hold-" + request_key(item) + ".json", pack(memo))
             counts["document_held"] += 1
+            outstanding.pop(request_key(item))
             visited[item["url"]] = None
             continue
         # Drive exceptions propagate. Do not make another request following an uncertain upload.
@@ -568,7 +617,14 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
         archive.put(name, data)
         visited[item["url"]] = name
         counts["saved"] += 1
+        outstanding.pop(request_key(item))
+        worst = max(worst, time.monotonic() - tick)
+    started = time.monotonic()
     text = finish_text(archive, deadline, failure)
+    timers["deferred_wall_s"] = time.monotonic() - started
+    timers["longest_completed_s"] = worst
+    timers.update(getattr(archive, "totals", {}))
+    LOG.info("TITAN_FILING_TIMING %s", dict(timers))
     pending_downloads = len(eligible) - counts["saved"] - counts["same_unreadable_url"] - (
         counts["document_held"] - initial_holds)
     result = dict(schema=VERSION, day=day, prior_issues=issues, counts=dict(counts), deferred_text=text,
@@ -579,6 +635,12 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
     result.update(collection_complete=not any((issues, failure, result["remaining"],
                   result["pending_downloads"], result["held_or_retained"], text.get("remaining", 1))),
                   assessment_complete=False)
+    # Separate a verified previous collection from a new transport error.
+    # Leave all prior entries in the review plan and the full collection flag intact.
+    if len(outstanding) != pending_downloads:
+        raise ValueError("Missing original accounting")
+    result.update(transport_complete=_transport_complete(result), missing_by_key=outstanding,
+                  timing=dict(timers), plan="plan-" + key + ".json")
     archive.put("status-" + key + ".json", pack(result))
     return result
 
@@ -604,17 +666,20 @@ def run(directory, day, start, budget):
     else:
         with Browser() as reader:
             status = process(items, issues, day, store, reader.download, deadline, watch=watch)
-    LOG.warning("TITAN_FILING_STATUS %s", json.dumps(status))
+    LOG.warning("TITAN_FILING_STATUS %s", json.dumps({k:v for k,v in status.items()
+                                                      if k != "missing_by_key"}))
     if status["pending_downloads"]:
         LOG.error("TITAN_FILING_INCOMPLETE pending=%d stop=%s", status["pending_downloads"], status["stopped"])
     from titan.ingest.research_receipt import finish
     if getattr(store, "invalid_reviews", False):
         LOG.warning("TITAN_RESEARCH_RECEIPT held conflicting readback")
         return False
+    # Pass the exact saved worker state through the separate, post-publication receipt.
+    store.transport = status
     joined = finish(directory, day, store, deadline, stamp())
     if joined:
         LOG.warning("TITAN_RESEARCH_RECEIPT %s", json.dumps(joined))
-    return status["collection_complete"]
+    return status["transport_complete"]
 
 
 # Keep aligned with the two deployed Cloud Run job templates. Count ingestion
