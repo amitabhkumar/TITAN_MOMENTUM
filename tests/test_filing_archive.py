@@ -176,11 +176,16 @@ def test_bad_prior_copy_is_not_trusted(tmp_path):
 def test_retrieval_is_isolated_and_bounded(monkeypatch, tmp_path):
     task = MagicMock(side_effect=subprocess.TimeoutExpired("worker", 5))
     monkeypatch.setattr(ar.subprocess, "run", task)
-    now = datetime.now(ar.IST)
+    class FixedStart(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return START
+    monkeypatch.setattr(ar, "datetime", FixedStart)
+    now = START
     ar.after_sync("run-postmarket", tmp_path, now.date().isoformat(), now)
     task.assert_not_called()
     ar.after_sync("run-morning", tmp_path, now.date().isoformat(), now)
-    assert task.call_count == 1 and 1760 <= task.call_args.kwargs["timeout"] <= 1770
+    assert task.call_count == 1 and task.call_args.kwargs["timeout"] == 3570
     assert "ingest-morning" in str(task.call_args.args)
 
 
@@ -270,7 +275,8 @@ def test_large_original_survives_interrupted_extraction(tmp_path, monkeypatch):
     original = pdf()
     process_text = ar.sample
 
-    def stop(reader):
+    def stop(reader, document):
+        assert document == ar.checksum(original)
         assert key + ".source.zip" in store.objects
         raise TimeoutError
 
@@ -368,5 +374,5 @@ def test_worker_receives_only_remaining_time_after_a_long_sync(job, tmp_path, mo
     monkeypatch.setattr(ar.subprocess, "run", task)
     ar.after_sync(job, tmp_path, DAY, START)
     task.assert_called_once()
-    assert task.call_args.kwargs["timeout"] == 870
-    assert task.call_args.args[0][-1] == "860"
+    assert task.call_args.kwargs["timeout"] == 2670
+    assert task.call_args.args[0][-1] == "2660"
