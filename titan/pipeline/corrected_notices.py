@@ -21,6 +21,7 @@ from titan.pipeline.review_contract import parse
 
 PREFIX = "sop_v3_corrected_notices_"
 VERSION = "TITAN_CORRECTED_NOTICES_1"
+EXTENSION = "TITAN_CORRECTED_NOTICES_2"
 UI = "https://www.bseindia.com/corporates/ann.html"
 API = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
 GOOD = "VALIDATED_DATED_RECORDS"
@@ -93,7 +94,7 @@ def revision(client, folder, day, cutoff):
         if p["day"] != day:
             continue
         require(set(p) == set(FLAGS) | set(ORIGINAL) | {"version", "day", "recorded", "supersedes"}
-                and p["version"] == VERSION and p["scope"] == FLAGS["scope"]
+                and p["version"] in (VERSION, EXTENSION) and p["scope"] == FLAGS["scope"]
                 and p["forecast_credit"] is p["trade_clearance"] is p["publishable"] is False
                 and all(re.fullmatch(HASH, p[k]) for k in ("collector_sha256", "receipt_sha256"))
                 and (p["supersedes"] is None or re.fullmatch(HASH, p["supersedes"]))
@@ -102,12 +103,28 @@ def revision(client, folder, day, cutoff):
     if not entries:
         return None
     head = chain(entries)
-    pin = entries[head]
-    require(len({v["file_id"] for v in entries.values()}) == len(entries)
-            and all(all(v[k] == pin[k] for k in ORIGINAL) for v in entries.values()), "CHANGED_ORIGINAL")
+    require(len({v["file_id"] for v in entries.values()}) == len(entries), "DUPLICATE_ID")
     require(all(p["supersedes"] is None or entries[p["supersedes"]]["observed"] <= stamp(p["recorded"])
                 for p in entries.values()), "CHAIN_CLOCK")
-    return dict(pin, sha256=head, first_recorded=min(stamp(v["recorded"]) for v in entries.values()))
+    # Re-read every distinct source. An annotation may never replace a source.
+    # A new capture requires an explicit successor to an already available pin.
+    ordered = []
+    while head is not None:
+        ordered.append(dict(entries[head], sha256=head))
+        head = entries[head]["supersedes"]
+    sources = []
+    for pin in reversed(ordered):
+        if pin["version"] == EXTENSION:
+            require(0 < len(sources) < 4 and all(
+                pin[k] != earlier[k] for earlier in sources
+                for k in ("execution", "folder_id", "receipt_id", "receipt_sha256")
+            ), "UNLINKED_OR_DUPLICATE_SOURCE")
+        elif sources:
+            require(all(pin[k] == sources[-1][k] for k in ORIGINAL), "CHANGED_ORIGINAL")
+            sources[-1] = dict(pin, first_recorded=sources[-1]["first_recorded"])
+            continue
+        sources.append(dict(pin, first_recorded=stamp(pin["recorded"])))
+    return dict(sources[-1], preceding=sources[:-1])
 
 
 def original(client, folders, pin):
@@ -291,8 +308,11 @@ def observations(receipt, data, times):
             batch.add(key)
             links[key].update(local[row["attachment"]])
             facts.setdefault(key, raw)
+            material = identity({k: v for k, v in raw.items()
+                                 if k not in {"RN", "TotalPageCnt", "OLD", "TimeDiff"}})
             seen.setdefault(key, dict(row, observed_at=req["retrieved_at"], page_url=req["url"],
-                                      page_sha256=req["sha256"], attachment_verified=False))
+                                      page_sha256=req["sha256"], material_sha256=material,
+                                      attachment_verified=False))
     skipped = []
     for key, row in list(seen.items()):
         name = row["attachment"]
@@ -345,6 +365,37 @@ def compare(seen, live, gaps):
     return sorted(carry, key=lambda v: (v["news_dt"], v["news_id"])), matched
 
 
+def reconcile_sources(client, folders, pin):
+    """Reopen the chain and require an exact, additive successor, never a smaller replacement."""
+    history = []
+    prior = {}
+    prior_time = None
+    for part in [*pin["preceding"], pin]:
+        receipt, raw, times = original(client, folders, part)
+        require(prior_time is None or prior_time <= stamp(receipt["start"]), "REPLAYED_ORIGINAL")
+        rows, totals, end, skipped = observations(receipt, unpack(raw, receipt), times)
+        if history:
+            require(not skipped and prior.keys() <= rows.keys(), "LOST_ORIGINAL")
+            for key, earlier in prior.items():
+                latest = rows[key]
+                require(all(earlier.get(k) == latest.get(k) for k in (
+                    "news_id", "news_dt", "scrip_code", "subject", "category",
+                    "company_name", "exchange_summary", "attachment", "material_sha256"
+                )), "CORRECTION_CONFLICT")
+                latest["first_observed_in_chain"] = earlier.get(
+                    "first_observed_in_chain", earlier["observed_at"])
+                latest["first_page_sha256"] = earlier.get("first_page_sha256", earlier["page_sha256"])
+            require(receipt["status"] == GOOD or
+                    (history[-1]["status"] != GOOD and len(rows) > len(prior)), "NO_PROGRESS")
+        history.append(dict(sha256=part["sha256"], pointer_id=part["file_id"],
+                            receipt_id=part["receipt_id"], receipt_sha256=part["receipt_sha256"],
+                            available=part["observed"].isoformat(), execution=part["execution"],
+                            observed=len(rows), status=receipt["status"], retained=len(prior),
+                            added=len(rows)-len(prior), captured_through=end.isoformat()))
+        prior, prior_time = rows, part["observed"]
+    return receipt, rows, totals, end, skipped, history
+
+
 def load(client, cutoff, day, live_rows):
     """Compare one selected session. Missing, late or held evidence cannot complete a live scan."""
     if client is None:
@@ -359,14 +410,14 @@ def load(client, cutoff, day, live_rows):
         pin = revision(client, processed, day, cutoff)
         if pin is None:
             return None
-        receipt, raw, times = original(client, folders, pin)
-        seen, totals, end, skipped = observations(receipt, unpack(raw, receipt), times)
+        receipt, seen, totals, end, skipped, history = reconcile_sources(client, folders, pin)
         gaps = [] if receipt["status"] == GOOD else [dict(reason="INCOMPLETE_CAPTURE")]
         gaps.extend(skipped)
         records, matched = compare(seen, live_rows, gaps)
         sources = dict(pointer_id=pin["file_id"], pointer_sha256=pin["sha256"],
                        available=pin["observed"].isoformat(), capture_end=end.isoformat(),
                        original_files=receipt["verified"], reported_status=receipt["status"],
+                       verified_sources=history,
                        **{k:pin[k] for k in ORIGINAL})
         counts = dict(observed=len(seen)+len(skipped), matched_live=matched, carried=len(records),
                       unverified_links=len(skipped),

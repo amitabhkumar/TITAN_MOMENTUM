@@ -622,6 +622,23 @@ def observe_announcement_count(result, n, backward, count, expected):
         # Do not revisit the page, lower the target or move the turning point.
         earlier = result.get("additional_reversals", [])
         previous = earlier[-1] if earlier else result["lower_count"]
+        if "initial_rows" not in result:
+            # An initial one-row shortfall may persist. Keep collecting
+            # only with the actual receipts for each intervening outward
+            # page. Count hints alone cannot establish a repeated snapshot.
+            receipts = result.get("requests", [])
+            if (not backward and previous["page"] < n < (expected + 49) // 50
+                    and previous["before"] == expected and count == expected - 1
+                    and len(receipts) == n and receipts[0].get("official_rows") == expected
+                    and receipts[previous["page"]-1].get("official_rows") == count
+                    and receipts[-1].get("official_rows") == count
+                    and all(r.get("page_number") == i and r.get("backward") is False
+                            and r.get("http_status") == 200 for i, r in enumerate(receipts, 1))):
+                result.setdefault("additional_reversals", []).append(
+                    dict(page=n, backward=False, before=expected, observed=count)
+                )
+                return
+            raise ValueError("Initial announcement lag did not recover")
         separated = (backward and not previous.get("backward")) or (
             n < previous["page"] - 1 if backward else n > previous["page"] + 1
         )
@@ -640,16 +657,17 @@ def observe_announcement_count(result, n, backward, count, expected):
             return
         if not earlier or count < expected:
             raise ValueError("Announcement ROWCNT changed again during verification")
-    # A single late increase on the way back still permits the
-    # scheduled page-one check. No extra page requests or retries.
+    # Retain rolling growth on the existing return traversal. A new count
+    # never extends navigation or certifies its own prefix.
     width = result.get("first_page_rows")
     if (not width or width != 50 or n == 1 or count < expected
-            or (backward and "return_increase_at" in result)
+            or (backward and "return_increase_at" in result and "lower_count" in result)
             or count - result.get("initial_rows", expected) >= width
             or (count - 1) // width != (expected - 1) // width):
         raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
     if backward:
-        result["return_increase_at"] = n
+        result.setdefault("return_increase_at", n)
+        result.setdefault("return_growth_pages", []).append(n)
     result.setdefault("initial_rows", expected)
     result["expected_rows"] = count
     result.setdefault("row_count_changes", []).append(dict(page=n, before=expected, after=count))
@@ -850,20 +868,73 @@ def verify_mixed_counts(forward, returning, target, lower_page=None, *, repeated
           or any(a[0] < b[0] for a, b in zip(returning, returning[1:]))):
         raise ValueError("Unconfirmed late announcement total")
 
+    previous = initial
+    if not repeated:
+        for page, (count, _) in enumerate(forward, start=1):
+            if page == lower_page:
+                if (count != previous - 1 or count not in {v for v, _ in forward[:page-1]}
+                        or previous != peak):
+                    raise ValueError("Unrecognized announcement reversal")
+            elif not previous <= count <= peak:
+                raise ValueError("Unstable forward announcement total")
+            else:
+                previous = count
+    return _announcement_positions(forward, returning, target, total)
+
+
+def _verify_changing_prefix(forward, returning, target, receipts, total, *, initial_lag):
+    """Check the original UI observations before admitting a new count trajectory.
+
+    Both lists are in page order with one common pivot. Reconstruct acquisition
+    order and use reported, not target, counts to position every observation.
+    """
+    pages = len(forward)
+    if (len(returning) != pages or len(receipts) != 2*pages-1 or pages < 4
+            or forward[-1] != returning[-1] or not 0 < total <= 50000):
+        raise ValueError("Incomplete announcement trajectory")
+    observed, prior = [], None
+    for i, ((reported, batch), receipt) in enumerate(zip(forward + returning[-2::-1], receipts)):
+        n = i+1 if i < pages else 2*pages-i-1
+        count = receipt.get("official_rows")
+        when = datetime.fromisoformat(str(receipt.get("retrieved_at") or ""))
+        if (receipt.get("page_number") != n or receipt.get("backward") is not (i >= pages)
+                or receipt.get("http_status") != 200 or type(count) is not int
+                or count != reported or not 0 < count <= total or (count + 49) // 50 != pages
+                or when.utcoffset() is None or (prior is not None and when <= prior)):
+            raise ValueError("Inconsistent announcement page receipt")
+        prior = when
+        for row in batch:
+            if not re.fullmatch(r"[a-z0-9_-]{1,100}", str(row.get("NEWSID") or "").strip().lower()):
+                raise ValueError("Invalid announcement identity")
+            stamp = datetime.fromisoformat(str(row.get("DissemDT") or ""))
+            if stamp.tzinfo is not None or stamp.replace(tzinfo=IST) > when:
+                raise ValueError("Announcement disseminated after observation")
+        observed.append((count, batch))
+    counts = [count for count, _ in observed]
+    if initial_lag:
+        # All lagging slices must match the shifted positions exactly.
+        # The pivot and entire return independently retain the original high.
+        if (counts[0] != total or counts.count(total-1) < 2
+                or min(counts) != total-1 or any(c != total for c in counts[pages-1:])):
+            raise ValueError("Unverified initial announcement shortfall")
+    else:
+        # Page one and two interior observations must agree at the final
+        # total. Every intervening return total must itself be corroborated.
+        pivot = counts[pages-1]
+        intermediate = [c for c in counts[pages:] if pivot < c < total]
+        if (any(a > b for a, b in zip(counts, counts[1:]))
+                or counts[-3:] != [total] * 3 or not intermediate
+                or any(intermediate.count(c) < 2 for c in set(intermediate))):
+            raise ValueError("Uncorroborated rolling announcement prefix")
+    return _announcement_positions(observed[:pages], observed[pages-1:][::-1], target, total)
+
+
+def _announcement_positions(forward, returning, target, total):
+    """Require an original observation at every position and match all overlaps."""
     slots = [None] * total
     boundaries = set()
-    previous = initial
-    for outward, observations in ((True, forward), (False, returning)):
+    for observations in (forward, returning):
         for page, (count, batch) in enumerate(observations, start=1):
-            if outward and not repeated:
-                if page == lower_page:
-                    if (count != previous - 1 or count not in {v for v, _ in forward[:page-1]}
-                            or previous != peak):
-                        raise ValueError("Unrecognized announcement reversal")
-                elif not previous <= count <= peak:
-                    raise ValueError("Unstable forward announcement total")
-                else:
-                    previous = count
             start = (page - 1) * 50
             if not isinstance(batch, list) or len(batch) != min(50, count - start):
                 raise ValueError("Missing mixed announcement records")
@@ -980,7 +1051,9 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
         returning.append((result["expected_rows"], check["Table"]))
     lower = result.get("lower_count")
     late = result.get("return_increase_at")
-    if forward[-1][0] > expected and (lower or late):
+    initial_lag = bool(lower and result.get("additional_reversals") and "initial_rows" not in result)
+    rolling = len(result.get("return_growth_pages", [])) > 1
+    if initial_lag or rolling or (forward[-1][0] > expected and (lower or late)):
         returning.reverse()
         additional = result.get("additional_reversals", [])
         for change in ([lower] if lower else []) + additional:
@@ -989,13 +1062,17 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
             observations = returning if change.get("backward") else forward
             at = change["page"] - 1
             observations[at] = (change["observed"], observations[at][1])
-        final = verify_mixed_counts(forward, returning, target, lower["page"] if lower else None,
-                                    repeated=bool(additional))
+        if initial_lag or rolling:
+            final = _verify_changing_prefix(forward, returning, target, result["requests"],
+                                            result["expected_rows"], initial_lag=initial_lag)
+        else:
+            final = verify_mixed_counts(forward, returning, target, lower["page"] if lower else None,
+                                        repeated=bool(additional))
         if len(final) != result["expected_rows"]:
             raise ValueError("Reconciled announcement target mismatch")
         result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
                       pagination_stable=False, unique_ids=True, record_dates_match=True,
-                      reconciliation="Forward growth and bounded changes verified at every observed position",
+                      reconciliation="Bounded changes verified at every observed position",
                       mixed_count_verified=True, prefix_count=len(final) - expected,
                       boundary_overlaps=duplicate_count, duplicate_records=0)
         write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(final, ensure_ascii=False).encode())
