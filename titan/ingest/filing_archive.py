@@ -582,8 +582,11 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
     if withheld:
         # Retain older pending rows. This restricted worker cannot retry, resolve or
         # newly request an earlier plan's URL, even if the notice was relisted.
-        prior_keys = {request_key(r) for r in old}
-        prior_urls = {r["url"] for r in old if r.get("url")}
+        # A dated overlap can include unrecorded older links. Never fetch these
+        # (or an alias of them) during an evidence-only hold.
+        protected = old + [r for r in items if r["public"][:10] != day]
+        prior_keys = {request_key(r) for r in protected}
+        prior_urls = {r["url"] for r in protected if r.get("url")}
         deferred = [r for r in eligible if request_key(r) in prior_keys or r["url"] in prior_urls]
         counts["withheld_prior"] = len(deferred)
         holds.extend(deferred)
