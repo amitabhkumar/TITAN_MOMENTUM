@@ -715,7 +715,7 @@ def _run_formal_pipeline_job(
 
     # Validate late evidence separately. It can never satisfy a publication or trade gate.
     from titan.pipeline.late_research import load as load_late
-    late = load_late(drive_client, observed_cutoff)
+    late = load_late(drive_client, observed_cutoff, prior_folder=staging_dir.parent / "processed")
     if late:
         if late["status"] == "HELD":
             completeness = ReportCompleteness.PRELIMINARY

@@ -228,10 +228,13 @@ def _phase(job, label):
             job, label, returned, monotonic() - t)
 
 
-def _pm_missing(job, staging, day, started):
+def _pm_missing(job, staging, day, started, recovery=None):
     from titan.ingest.postmarket_filings import scheduled as collect_new
     with _phase(job, "postmarket_missing"):
-        collect_new(staging, day, started)
+        if recovery is None:
+            collect_new(staging, day, started)
+        else:
+            collect_new(staging, day, started, recovery=recovery)
 
 
 def _local_hashes(raw):
@@ -239,7 +242,7 @@ def _local_hashes(raw):
     return {k: sha256(v).digest() for k, v in raw.items()}
 
 
-def _stage(sync, job, staging, day, started, concurrent_capture):
+def _stage(sync, job, staging, day, started, concurrent_capture, partial=None):
     """The isolated attachment process writes only private evidence and its own token.
 
     Keep the Drive client on its original thread. Join before attempting publication,
@@ -267,9 +270,13 @@ def _stage(sync, job, staging, day, started, concurrent_capture):
         before = prepare()
     except Exception:
         stage()  # Retain the ordinary staging and error path. No browser allowed.
+        if partial is not None:
+            return None
         raise
+    recovery = None if partial is None else dict(
+        summary=partial, publication={k:v.hex() for k,v in before.items()})
     with ThreadPoolExecutor(max_workers=1) as pool:
-        task = pool.submit(_pm_missing, job, staging, day, started)
+        task = pool.submit(_pm_missing, job, staging, day, started, recovery)
         stage()
     return before, task
 
@@ -277,14 +284,29 @@ def _stage(sync, job, staging, day, started, concurrent_capture):
 def release(sync, job, staging, day, started, scheduled, ok, trading):
     """The CLI stages once, runs at most one worker, then explicitly releases the review."""
     pm = job == "run-postmarket" and scheduled and trading is True and staging is not None
-    concurrent_capture = bool(ok and pm and (staging / "ingest-postmarket" / day /
+    partial = None
+    if ok is False and pm and scheduled is True:
+        from titan.ingest.postmarket_filings import partial_receipt
+        partial = partial_receipt(staging, day, started)
+    concurrent_capture = bool((ok or partial) and pm and (staging / "ingest-postmarket" / day /
                               "bse_postmarket_snapshots" / "announcements" / "manifest.json").is_file())
-    overlap = _stage(sync, job, staging, day, started, concurrent_capture)
+    overlap = _stage(sync, job, staging, day, started, concurrent_capture, partial)
     from titan.pipeline.withheld_review import preserve
     staged = getattr(sync, "_daily_snapshot", None)
     if not ok:
         with _phase(job, "preserve_upstream"):
             held = preserve(sync, staged, job, day, started, scheduled, "UPSTREAM")
+        if overlap is not None:
+            # Recovery can retain original bytes only. The dispatch still returns failure.
+            before, task = overlap
+            try:
+                task.result()
+                require(staged and _local_hashes(staged[1]) == before,
+                        "partial publication changed during parallel staging")
+            except Exception as exc:
+                logging.getLogger(__name__).error(
+                    "TITAN_PM_RECOVERY_HELD upstream=FAILED reason=%s", type(exc).__name__)
+            return
         if (held and trading is True and scheduled is True and staging is not None
                 and job in archive.JOBS and (staging / archive.JOBS[job] / day / "ingest_summary.json").is_file()
                 and not marker(staging.parent / "processed", started.isoformat()).exists()):
