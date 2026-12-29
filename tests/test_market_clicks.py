@@ -146,3 +146,82 @@ class VisibleMarketTests(unittest.TestCase):
         result=_market_clicks(self.p,items)
         self.assertEqual((self.p.clicks,self.p.selected),([E,I],0))
         self.assertIsNone(result['indices'][1])
+
+
+class ArchiveReceiptTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.p = Page(Path(tmp.name, 'test.csv'))
+        self.p.path.write_bytes(b'synthetic,columns')
+        self.india = items[0][2].replace('.com/', '.in/')
+
+    def test_visible_in_exact_host(self):
+        self.p.url = 'https://www.nseindia.in/all-reports'
+        self.p.link = self.india
+        res = _market_clicks(self.p, items[:1])
+        self.assertEqual(res['equity_delivery'], (b'synthetic,columns', None))
+        obs = res.observations['equity_delivery']
+        self.assertEqual(obs['download_url'], self.india)
+        self.assertEqual(obs['file_http_statuses'], [])
+        self.assertEqual(self.p.clicks, [E])
+
+    def test_index_archive_in(self):
+        self.p.link = items[1][2].replace('.com/', '.in/')
+        res = _market_clicks(self.p, items[1:])
+        self.assertIsNone(res['indices'][1])
+        self.assertEqual(self.p.clicks, [I])
+
+    def test_domain_path_and_query_variants_denied(self):
+        for link in [self.india + '?key=private', self.india+'#ref', self.india.replace('https:', 'http:'),
+                     self.india.replace('.in/', '.in.test/'), self.india.replace('.in/', '.in:8443/'),
+                     self.india.replace('products/', ''), self.india.replace('://', '://private@'),
+                     self.india.replace('/content/', '/content/../content/'), self.india.replace('12', '13')]:
+            self.p.link = link
+            self.p.clicks.clear()
+            result = _market_clicks(self.p, items)
+            self.assertEqual(self.p.clicks, [E])
+            self.assertIsInstance(result['equity_delivery'][1], PermissionError)
+            self.assertNotIn('private', str(result.observations))
+            self.assertEqual(result.observations['indices']['state'], 'NOT_ATTEMPTED')
+
+    def test_wrong_suggested_name_held(self):
+        self.p.link, self.p.override = self.india, 'previous.csv'
+        result = _market_clicks(self.p, items)
+        obs = result.observations['equity_delivery']
+        self.assertTrue(obs['exact_url'])
+        self.assertFalse(obs['exact_filename'])
+        self.assertIsNone(result['equity_delivery'][0])
+
+    def test_http_denials_distinct_from_navigation(self):
+        for status in [401, 403, 404, 429, 503]:
+            self.p.on = lambda event, fn: fn(SimpleNamespace(url=self.india, status=status))
+            self.p.remove_listener = lambda *args: None
+            result = _market_clicks(self.p, items)
+            obs = result.observations['equity_delivery']
+            self.assertEqual(obs['page_http_status'], 200)
+            self.assertEqual(obs['file_http_statuses'], [status])
+            self.assertIn(str(status), str(result['equity_delivery'][1]))
+            self.assertIsNone(result['indices'][0])
+
+    def test_page_status_no_claim_of_file_request(self):
+        self.p.status = 403
+        result = _market_clicks(self.p, items)
+        self.assertEqual(result.observations['indices'], dict(page_http_status=403, state="PAGE_FAILED"))
+        self.assertFalse(self.p.clicks)
+
+    def test_alternate_host_date_checked_and_receipted(self):
+        from unittest.mock import patch
+        from datetime import datetime
+        from titan.ingest import nse_market_data as nse
+        self.p.link = items[1][2].replace('.com/', '.in/')
+        self.p.path.write_bytes(b'Index Name,Index Date,Closing Index Value\nExample,12-03-2025,1\n')
+        with patch.object(nse, 'plan', return_value=(datetime(2025, 3, 12).date(), 'READY', items[1:])), \
+             patch.object(nse, '_fetch_all_playwright', side_effect=lambda plan: _market_clicks(self.p, plan)):
+            row = nse.collect(datetime(2025, 3, 12), self.p.path.parent)['datasets'][0]
+            self.assertEqual(row['status'], 'VALIDATED_DATED_CSV')
+            self.assertEqual(row['source'], self.p.link)
+            self.assertEqual(row['retrieval_utc'], row['observation']['received_at_utc'])
+            self.p.path.write_bytes(b'Index Name,Index Date,Closing Index Value\nExample,11-03-2025,1\n')
+            row = nse.collect(datetime(2025, 3, 12), self.p.path.parent)['datasets'][0]
+            self.assertEqual(row['status'], 'UNAVAILABLE_REQUIRED_DATE')

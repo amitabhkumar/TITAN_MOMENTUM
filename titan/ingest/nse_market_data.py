@@ -1,6 +1,6 @@
 """Exact-date NSE final equity/delivery and index files (SOP-03, SOP-04, SOP-08, SOP-16).
 
-One attempt per required date, strict nsearchives.nseindia.com origin check, no older-date fallback.
+One attempt per required date, exact NSE archive host and path checks, no older-date fallback.
 """
 from __future__ import annotations
 
@@ -219,12 +219,40 @@ def _check_reports(page, status):
         raise PermissionError("NSE access restriction")
 
 
-def _select_download(page, kind, name, url, status):
+_ARCHIVES = ("nsearchives.nseindia.com", "nsearchives.nseindia.in")
+
+
+class _Receipts(dict):
+    """Preserve the existing result format while carrying per-file observations."""
+    def __init__(self):
+        super().__init__()
+        self.observations = {}
+
+
+def _archive_urls(kind, name, planned):
+    import re
+    folder, prefix = {
+        "equity_delivery": ("products/content", "sec_bhavdata_full_"),
+        "indices": ("content/indices", "ind_close_all_"),
+    }[kind]
+    if not re.fullmatch(prefix + r"[0-9]{8}\.csv", name):
+        raise PermissionError("Unexpected archive filename pattern")
+    urls = tuple(f"https://{host}/{folder}/{name}" for host in _ARCHIVES)
+    if planned not in urls:
+        raise PermissionError("Unexpected planned NSE report path")
+    return urls
+
+
+def _select_download(page, kind, name, url, status, observation=None):
     import re
     _check_reports(page, status)
+    allowed = _archive_urls(kind, name, url)
+    info = observation if observation is not None else {}
     cards = page.locator(".card-body").filter(has=page.get_by_text(name, exact=True)).filter(visible=True)
     if cards.count() == 0 and kind == "indices":
         tabs = page.get_by_role("tab", name=re.compile(r"^(?:Nifty )?Indices$", re.I)).filter(visible=True)
+        if not tabs.count():
+            tabs = page.get_by_role("link", name=re.compile(r"^(?:Nifty )?Indices$", re.I)).filter(visible=True)
         if tabs.count() != 1 or tabs.get_attribute("aria-selected") == "true":
             raise ValueError("No unique visible index tab with the required report")
         tabs.click()
@@ -236,13 +264,38 @@ def _select_download(page, kind, name, url, status):
     if action.count() != 1:
         raise ValueError("Missing or ambiguous visible download control")
     _check_reports(page, status)
-    with page.expect_download(timeout=60000) as pending:
-        action.click()
-    obj = pending.value
-    source = urlparse(obj.url)
-    if (source.scheme != "https" or source.netloc != "nsearchives.nseindia.com"
-            or obj.url != url or obj.suggested_filename != name):
-        raise PermissionError("Unexpected NSE archive origin or filename")
+    statuses = info.setdefault("file_http_statuses", [])
+
+    def observe(response):
+        if response.url in allowed:
+            statuses.append(response.status)
+
+    listening = callable(getattr(page, "on", None))
+    if listening:
+        page.on("response", observe)
+    try:
+        info["clicked_at_utc"] = datetime.now(timezone.utc).isoformat()
+        with page.expect_download(timeout=60000) as pending:
+            action.click()
+        obj = pending.value
+    finally:
+        if listening:
+            page.remove_listener("response", observe)
+        failures = [n for n in statuses if n >= 400]
+        if failures:
+            raise PermissionError(f"NSE file HTTP {failures[0]}")
+    # Do not log untrusted URLs, credentials, query strings or arbitrary filenames.
+    actual = obj.url
+    host = urlparse(actual).netloc
+    info.update(archive_host=host if host in _ARCHIVES else "UNVERIFIED",
+                exact_url=actual in allowed, exact_filename=obj.suggested_filename == name)
+    if actual not in allowed:
+        raise PermissionError("Unexpected NSE archive origin or path")
+    info["download_url"] = actual
+    if not info["exact_filename"]:
+        raise PermissionError("NSE suggested filename differs from selected card")
+    if statuses and statuses[-1] != 200:
+        raise PermissionError("Unexpected NSE download response status")
     if obj.failure():
         raise IOError("NSE download incomplete")
     path = obj.path()
@@ -251,28 +304,41 @@ def _select_download(page, kind, name, url, status):
     body = path.read_bytes()
     if not body or body.lstrip().startswith(b"<"):
         raise ValueError("NSE download not a CSV")
+    info["received_at_utc"] = datetime.now(timezone.utc).isoformat()
     return body
 
 
 def _market_clicks(page, items):
     import re
-    results = {}
+    results = _Receipts()
+    status = None
     try:
         response = page.goto("https://www.nseindia.com/all-reports", wait_until="domcontentloaded", timeout=60000)
         status = response.status if response else None
         _check_reports(page, status)
         page.locator(".reportCardSegmentDaily").filter(has_text=re.compile(r"\.csv$")).first.wait_for(timeout=45000)
     except Exception as error:
-        return {kind: (None, error) for kind, _, _ in items}
+        for kind, _, _ in items:
+            results[kind] = (None, error)
+            results.observations[kind] = {"page_http_status": status, "state": "PAGE_FAILED"}
+        return results
 
     stopped = None
     for kind, name, url in items:
+        info = results.observations[kind] = {
+            "page_http_status": status, "page_host": urlparse(page.url).netloc,
+            "state": "NOT_ATTEMPTED", "file_http_statuses": [],
+        }
         if stopped is not None:
             results[kind] = (None, stopped)
             continue
         try:
-            results[kind] = (_select_download(page, kind, name, url, status), None)
+            info["state"] = "SELECTION_FAILED"
+            results[kind] = (_select_download(page, kind, name, url, status, info), None)
+            info["state"] = "RECEIVED"
         except Exception as error:
+            if info.get("clicked_at_utc"):
+                info["state"] = "DOWNLOAD_FAILED"
             results[kind] = (None, error)
             if not isinstance(error, ValueError):
                 stopped = PermissionError("Acquisition stopped after a denied or uncertain interaction")
@@ -358,6 +424,12 @@ def collect(
                         raise ValueError("Oversized report")
                 else:
                     assert pw_results is not None
+                    if info := getattr(pw_results, "observations", {}).get(kind):
+                        rec["observation"] = info
+                        rec["planned_source"] = url
+                        if info.get("download_url"):
+                            rec["source"] = info["download_url"]
+                        rec["retrieval_utc"] = info.get("received_at_utc")
                     body, err = pw_results[kind]
                     if err is not None:
                         raise err
