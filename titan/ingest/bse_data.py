@@ -612,7 +612,7 @@ def _defer_count_decision(result, n, backward, count, expected):
     """
     receipts = result.get("requests", [])
     if result.get("first_page_rows") != 50 or not receipts:
-        raise ValueError("Unverified announcement ROWCNT change")
+        raise ValueError("Announcement ROWCNT changed without verifiable page evidence")
     pages = (expected + 49) // 50
     if (pages < 3 or len(receipts) != (2*pages-n if backward else n)
             or not 1 <= n <= pages or (backward and n == pages)):
@@ -1004,7 +1004,9 @@ def _verify_deferred_pages(dest, target, result, batches):
             raise ValueError("Invalid announcement origin, order or time")
         prior = when
         dom = original(rec["after_dom"], name+"_after_dom.json")
-        if dom["url"] not in (ui, ui.removesuffix(".html")) or page_blocked(dom["text"]):
+        if (not isinstance(dom, dict) or dom.get("url") not in (ui, ui.removesuffix(".html"))
+                or not isinstance(dom.get("text"), str) or not dom["text"].strip()
+                or page_blocked(dom["text"])):
             raise ValueError("Unverified announcement page")
         document = original(rec, name+".json")
         counter, = document["Table1"]

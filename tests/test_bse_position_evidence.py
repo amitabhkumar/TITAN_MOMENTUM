@@ -114,6 +114,12 @@ class PositionEvidence(TestCase):
                         self.held(counts,change=lambda j,b: action(b) if i==j else None)
 
     def test_bad_byte_binding_permission_clock_or_location_never_passes(self):
+        for incomplete in ({}, {"url": UI}, {"text": "Announcements"}, {"url": UI, "text": " "}):
+            def missing_dom(folder, receipts):
+                ref = receipts[0]["after_dom"]
+                ref.update(bse.write_blob(folder, ref["file"], json.dumps(incomplete).encode()))
+            with self.subTest(incomplete=incomplete):
+                self.held(STABLE, corrupt=missing_dom)
         for action in (lambda f,r: (f/r[0]["file"]).write_bytes(b"changed"),
                        lambda f,r: (f/r[3]["after_dom"]["file"]).unlink(),
                        lambda f,r: r.pop(),
