@@ -41,6 +41,14 @@ class WeeklyPublication(unittest.TestCase):
         commit.assert_not_called()
         self.assertIsNone(sync._daily_snapshot)
 
+    def test_dated_replay_cannot_replace_a_newer_snapshot(self, commit, preserve):
+        sync = stage(fixture())
+        self.assertEqual(release(sync, "pipeline-weekly", DAY, START+timedelta(days=7), False, True), 0)
+        sync.sync_up.assert_called_once()
+        commit.assert_not_called()
+        preserve.assert_not_called()
+        self.assertIsNone(sync._daily_snapshot)
+
     def test_weekly_current_handoff_once(self, commit, preserve):
         sync = stage(fixture())
         release(sync, "run-weekly", DAY, START, True, True)

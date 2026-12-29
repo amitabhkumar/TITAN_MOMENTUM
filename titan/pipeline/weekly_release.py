@@ -58,6 +58,9 @@ def release(sync, job, day, started, scheduled, ok):
     if not ok:
         preserve(sync, staged, job, day, started, scheduled, "WEEKLY_UPSTREAM")
         return
+    if not scheduled and day != started.astimezone(IST).date().isoformat():
+        # Historical replays are archive-only, even when the paired stages pass.
+        return 0
     if staged is None:
         raise ValueError("Missing validated weekly snapshot")
     parent, raw = staged
