@@ -713,6 +713,19 @@ def _run_formal_pipeline_job(
             if blocked:
                 completeness = ReportCompleteness.PRELIMINARY
 
+    # Validate late evidence separately. It can never satisfy a publication or trade gate.
+    from titan.pipeline.late_research import load as load_late
+    late = load_late(drive_client, observed_cutoff)
+    if late:
+        if late["status"] == "HELD":
+            completeness = ReportCompleteness.PRELIMINARY
+            history_notes.append("Late research held. Retain the original open inventory for investigation.")
+        else:
+            for record in late["records"]:
+                history_notes.append(f"Separate historical review {record['parent']} {record['sha256']}. "
+                                     f"Open at review {len(record['open_items'])}. "
+                                     "No new issuance or forecast credit. Do not sum overlapping queues.")
+
     basename = build_artifact_basename(session_date=session_date, mode=mode, run_id=run_id)
     latest_watermarks = list(watermark_ledger.load_latest_by_source().values())
     completed_gate = mark_completed(gate)
@@ -797,6 +810,7 @@ def _run_formal_pipeline_job(
         review_state=review_state,
         observations_bse=observations_bse,
         continuity_ledger=continuity_ledger,
+        late_research=late,
         weekly_review=weekly_payload,
         observed_cutoff=observed_cutoff,
     )

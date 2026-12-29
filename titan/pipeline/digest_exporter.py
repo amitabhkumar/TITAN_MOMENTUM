@@ -458,6 +458,7 @@ def export_sop_v3_processed_artifacts(
     review_state: tuple | None = None,
     observations_bse: dict[str, Any] | None = None,
     continuity_ledger: dict[str, Any] | None = None,
+    late_research: dict[str, Any] | None = None,
     observed_cutoff: datetime | None = None,
     weekly_review: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
@@ -1026,6 +1027,8 @@ def export_sop_v3_processed_artifacts(
                     observations[code] = seen
         summary["announcement_exceptions"] = observations
         digest_payload["listing_scope"] = summary
+    if late_research is not None:
+        digest_payload["late_research"] = late_research
     carry = getattr(staged_data, "open_questions", None)
     if continuity_ledger is not None:
         carry = continuity_ledger

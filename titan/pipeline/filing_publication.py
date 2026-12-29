@@ -247,6 +247,10 @@ def release(sync, job, staging, day, started, scheduled, ok, trading):
         return
     stage = "FILING"
     try:
+        if job == "run-postmarket" and scheduled and trading is True and staging is not None:
+            from titan.ingest.postmarket_filings import scheduled as collect_new
+            with _phase(job, "postmarket_missing"):
+                collect_new(staging, day, started)
         if job in archive.JOBS and scheduled:
             directory = staging / archive.JOBS[job] / day / "bse_data" / "announcements"
             if trading or (directory / "manifest.json").is_file():
