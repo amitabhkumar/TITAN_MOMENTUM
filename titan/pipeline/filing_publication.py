@@ -120,6 +120,97 @@ def verify_status(status, day):
             and archive._transport_complete(status), "filing transport incomplete")
 
 
+def _denied_eod(run_dir, day, summary):
+    """Evidence only. Match a specific NSE access failure and a quarantined earlier edition."""
+    from io import BytesIO
+    from zipfile import ZipFile
+    from titan.ingest import bse_bhavcopy, bse_data
+    from titan.pipeline.morning_coverage import snapshot
+
+    steps = summary["steps"]
+    states = {"nse_market_data": "PARTIAL_OR_BLOCKED", "nse_reports": "FAILED",
+              "nse_deals": "PARTIAL_OR_BLOCKED", "reference_data": "PARTIAL",
+              "bse_bhavcopy": "VALIDATED_DOWNLOAD", "bse_data": "PARTIAL"}
+    manifests = {k: s["manifest"] for k, s in steps.items()}
+    require(summary["job"] == "ingest-eod" and set(steps) == set(states)
+            and all(s["ok"] is (k == "bse_bhavcopy") and s["status"] == manifests[k]["status"] == states[k]
+                    for k, s in steps.items()), "unsupported upstream failure")
+    market, reports, deals = (manifests[k] for k in ("nse_market_data", "nse_reports", "nse_deals"))
+    page = reports["reports_page"]
+    denial = f"NSE access denied: {page['url']} (HTTP 403, title='Access Denied')"
+    require(all(m["report_date"] == day for m in (market, reports, deals))
+            and page["url"] in ("https://www.nseindia.in/all-reports", "https://www.nseindia.com/all-reports")
+            and page["status"] == 403 and page["title"] == "Access Denied"
+            and reports["error"] == "NseAccessDenied: " + denial == "NseAccessDenied: " + deals["navigation_error"]
+            and reports["datasets"] == deals["datasets"] == []
+            and sorted(d["dataset"] for d in market["datasets"]) == ["equity_delivery", "indices"]
+            and all(d["status"] == "UNAVAILABLE_REQUIRED_DATE" and d["required_date"] == day
+                    and d["observation"] == {"state": "PAGE_FAILED", "page_http_status": 403}
+                    and d["error"] == reports["error"] for d in market["datasets"]),
+            "unverified NSE source failure")
+    refs = manifests["reference_data"]["fetches"]
+    sectors = refs["symbol_sector_map"]
+    require(set(refs) == {"equity_l", "symbol_sector_map", "etf_list", "ca_feed"}
+            and refs["equity_l"]["status"] == "failed"
+            and refs["equity_l"]["error"] == "HTTPError: 403 Client Error for url: "
+            "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+            and sectors["status"] == "partial" and sectors["indices_loaded"] > 0
+            and len(sectors["indices_failed"]) == sectors["indices_expected"]-sectors["indices_loaded"] > 0
+            and all(e.endswith(" (HTTP 403)") for e in sectors["indices_failed"])
+            and all(refs[k]["status"] == "failed" and refs[k]["method"] == "NSE_VISIBLE_PAGE"
+                    and refs[k]["error"] == "PermissionError: NSE reference page unavailable"
+                    for k in ("etf_list", "ca_feed")), "unknown reference failure")
+
+    def read(path, ref):
+        require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size == ref["bytes"]
+                <= bse_data.MAX_BYTES, "missing evidence file")
+        raw = path.read_bytes()
+        require(archive.checksum(raw) == ref["sha256"], "changed evidence file")
+        return raw
+
+    bhav = manifests["bse_bhavcopy"]
+    name = "BhavCopy_BSE_CM_0_0_0_" + day.replace("-", "") + "_F_0000.csv"
+    raw = read(run_dir / "bse_bhavcopy" / name, bhav)
+    _, validated = bse_bhavcopy.validate(raw, datetime.fromisoformat(day).date())
+    require(bhav["filename"] == name and all(bhav[k] == v for k, v in validated.items())
+            and bhav["source_url"] == "https://www.bseindia.com/download/BhavCopy/Equity/"
+            + name[:-3]+"CSV", "unverified BSE cash file")
+    bse = manifests["bse_data"]
+    states = {k: "VALIDATED_DATED_RECORDS" for k in
+              ("announcements", "delivery", "bulk_block", "asm", "gsm", "breadth", "corporate_actions")}
+    states.update(regulatory_files="PARTIAL", high_low="VALIDATED_SNAPSHOT", security_master="VALIDATED_SNAPSHOT")
+    require(sorted(d["dataset"] for d in bse["datasets"]) == sorted(states)
+            and bse["requested_report_date"] == day == bse["date_plan"]["eod_date"]
+            and all(d["status"] == states[d["dataset"]] and d["requested_report_date"] == day
+                    and d["access_errors"] == [] and not d.get("error") and d["page_http_status"] == 200
+                    and d["responses"] and all(r["http_status"] == 200 for r in d["responses"])
+                    and (d["dataset"] == "regulatory_files" or not d.get("download_errors"))
+                    for d in bse["datasets"]), "unverified BSE collection")
+    reg, = [d for d in bse["datasets"] if d["dataset"] == "regulatory_files"]
+    download, = reg["downloads"]
+    earlier = datetime.fromisoformat(reg["observed_edition"]).date()
+    require(reg["edition_state"] == "PENDING_PUBLICATION" and earlier.isoformat() == reg["observed_edition"] < day
+            and reg["record_dates_match"] is False and reg["trading_access"] == "Unknown"
+            and reg["exports"] == reg["archive_members"] == [] and download["file"] == "00_scrip.zip"
+            and download["source_url"] == bse_data.SCRIP_URL and download["method"] == "browser_download"
+            and reg["download_candidates"] == [bse_data.SCRIP_URL], "unknown regulatory gap")
+    raw = read(run_dir / "bse_data" / "regulatory_files" / "00_scrip.zip", download)
+    with ZipFile(BytesIO(raw)) as z:
+        require(sum(entry.file_size for entry in z.infolist()) <= 4*bse_data.MAX_BYTES
+                and download["validation"]["members"] == [dict(name=e.filename, bytes=e.file_size)
+                                                         for e in z.infolist()], "invalid regulatory receipt")
+    bse_data.regulatory_tables(raw, earlier.isoformat())
+    try:
+        bse_data.regulatory_tables(raw, day)
+    except ValueError as exc:
+        require(str(exc).startswith("Expected only BSE_EQ_SCRIP_")
+                and reg["download_errors"] == [dict(url=bse_data.SCRIP_URL, error=str(exc))],
+                "contradictory regulatory failure")
+    else:
+        raise ValueError("Current edition contradicts the recorded quarantine")
+    snapshot(run_dir, "ingest-eod", day)
+
+
 def withheld_capture(directory, day, started, checksum, items, issues):
     """Authenticate an independent BSE capture. Never authorize a review or a new scan."""
     from titan.pipeline.withheld_review import pack
@@ -141,14 +232,16 @@ def withheld_capture(directory, day, started, checksum, items, issues):
             and summary["status"] == "PARTIAL" and summary["started_at_ist"] == started.isoformat()
             and set(steps) == {"nse_market_data", "nse_reports", "nse_deals",
                                "bse_bhavcopy", "bse_data", "reference_data"}
-            and steps["nse_market_data"]["ok"] is False
-            and all(step["ok"] is True for k, step in steps.items() if k != "nse_market_data"),
-            "not an isolated NSE price failure")
+            and steps["nse_market_data"]["ok"] is False, "unexpected failure context")
     bse = steps["bse_data"]["manifest"]
     manifest = parse((directory / "manifest.json").read_bytes())
     observed, = [d for d in bse["datasets"] if d["dataset"] == "announcements"]
-    require(steps["bse_data"]["status"] == bse["status"] == "COMPLETE"
-            and bse["date_plan"]["historical_replay"] is False
+    if all(step["ok"] is True for k, step in steps.items() if k != "nse_market_data"):
+        require(steps["bse_data"]["status"] == bse["status"] == "COMPLETE", "partial BSE capture")
+    else:
+        require(job == "run-evening", "not an isolated NSE price failure")
+        _denied_eod(run_dir, day, summary)
+    require(bse["date_plan"]["historical_replay"] is False
             and bse["date_plan"]["announcement_window_truncated"] is False
             and not any(d.get("access_errors") for d in bse["datasets"])
             and manifest == {k:v for k,v in observed.items() if k not in ("execution_calendar_date", "date_policy")}

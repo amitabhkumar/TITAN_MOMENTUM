@@ -16,6 +16,7 @@ import zipfile
 
 PREFIX = 'sop_v3_bse_delivery_'
 MAX = 16_000_000
+_HISTORY = Path(__file__).resolve().parents[1] / 'calendars' / 'history'
 
 
 def require(ok):
@@ -132,6 +133,27 @@ def prepare(client, root, cutoff):
     return inputs
 
 
+def _packaged(day, cutoff):
+    """Read an immutable historical receipt only after its separate acceptance."""
+    folder = _HISTORY / day.isoformat() / 'bse_data' / 'delivery'
+    for path in (_HISTORY, folder.parent.parent, folder.parent, folder):
+        require(not path.is_symlink())
+    if not folder.exists():
+        return None
+    approval, manifest = folder / 'recovery.json', folder / 'manifest.json'
+    for path in (approval, manifest):
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX)
+    proof = json.loads(approval.read_bytes(), object_pairs_hook=unique)
+    require(proof['scope'] == 'BSE_DELIVERY_ONLY' and proof['day'] == str(day))
+    require(proof['manifest_sha256'] == digest(manifest.read_bytes()))
+    accepted = datetime.fromisoformat(proof['accepted_at'])
+    require(accepted.utcoffset() is not None and accepted <= cutoff)
+    item = validate(read_download(folder, day, accepted), str(day), accepted)
+    require(item['source'] == proof['archive_sha256'])
+    # Never move corrected evidence back to the original download time.
+    return validate(dict(item, available=accepted.isoformat()), str(day), cutoff)
+
+
 def attach(inputs, folder, day, cutoff, daily):
     """Volume must agree exactly on the same date, venue and scrip code."""
     key = str(day)
@@ -146,6 +168,15 @@ def attach(inputs, folder, day, cutoff, daily):
         if (location / 'manifest.json').is_file():
             record = validate(read_download(location, day, cutoff), key, cutoff)
             sources.append(record)
+        recovered = False
+        if (not sources and not inputs.get('errors')
+                and not location.exists() and not location.is_symlink()
+                and not location.parent.is_symlink() and not folder.is_symlink()):
+            record = _packaged(day, cutoff)
+            if record is not None:
+                sources.append(record)
+                recovered = True
+                info.update(recovery='packaged', accepted_at=record['available'])
         if not sources:
             return
         current = sources[-1]
@@ -161,7 +192,7 @@ def attach(inputs, folder, day, cutoff, daily):
         if len(sources) > 1:
             require(all(s['source'] == current['source'] for s in sources))
         daily.update(changes)
-        if key not in inputs['seed']:
+        if key not in inputs['seed'] and (not recovered or len(changes) == len(entries)):
             inputs['recent'][key] = current
         info.update(matched=len(changes), source=current['source'],
                     state='Matched' if len(changes) == len(entries) else 'Partial')

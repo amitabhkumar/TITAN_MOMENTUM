@@ -38,6 +38,77 @@ def _require(test, reason):
         raise ValueError(reason)
 
 
+def _verify_mixed_eod(folder, summary, record, daily, rows):
+    """Replay the collector's dated evidence. Never certify the morning cutoff."""
+    from titan.ingest.bse_data import MAX_BYTES, _verify_deferred_pages, observe_announcement_count
+    from titan.pipeline.review_contract import parse
+
+    day = daily["date"]
+    plan = summary["steps"]["bse_data"]["manifest"]["date_plan"]
+    standalone = folder / "manifest.json"
+    _require(summary["job"] == "ingest-eod" and summary["is_trading_day"] is True
+             and day == plan["event_date"] == record["execution_calendar_date"]
+             and plan["historical_replay"] is plan["announcement_window_truncated"] is False
+             and record["pagination_stable"] is daily["pagination_stable"] is False
+             and daily["mixed_count_verified"] is True and not daily.get("return_increase_at")
+             and record["status"] == "VALIDATED_DATED_RECORDS"
+             and record["unique_ids"] is record["record_dates_match"] is True
+             and record["duplicate_records"] == 0 and record["access_errors"] == []
+             and record["page_http_status"] == 200 and not record.get("error")
+             and record["source_url"] == "https://www.bseindia.com/corporates/ann.html"
+             and record["response_clock"] == "RESPONSE_AND_BODY_V1"
+             and not standalone.is_symlink()
+             and _digest(parse(standalone.read_bytes())) == _digest({
+                 k: v for k, v in record.items() if k not in ("execution_calendar_date", "date_policy")}),
+             "Unverified mixed announcement provenance")
+    previous, end = _stamp(record["started_at"]), _stamp(record["finished_at"])
+    _require(previous.date().isoformat() == day and _cutoff(day) <= previous <= end
+             and _stamp(summary["started_at_ist"]) <= previous
+             and end <= _stamp(summary["finished_at_ist"]) <= datetime.now(IST)
+             and record["daily_reconciliation"][-1] == daily
+             and record["requests"] == [q for d in record["daily_reconciliation"] for q in d["requests"]]
+             and all(s["http_status"] == 200 for s in record["responses"]),
+             "Incomplete or inconsistent mixed announcement run")
+    by_hash = {}
+    for response in record["responses"]:
+        by_hash.setdefault(response.get("sha256"), []).append(response)
+    for q in record["requests"]:
+        stamp = _stamp(q["retrieved_at"])
+        matches = [s for s in by_hash.get(q["sha256"], []) if
+                   s["method"] == "GET" and (s["url"], s["bytes"]) == (q["url"], q["bytes"])
+                   and previous < _stamp(s["response_observed_at"]) <= _stamp(s["retrieved_at"]) <= stamp]
+        _require(q["http_status"] == 200 and stamp <= end and len(matches) == 1,
+                 "No unique chronological announcement response")
+        previous = stamp
+    total, visits = daily["expected_rows"], daily["requests"]
+    _require(type(total) is int and 100 < total <= 50000 and len(visits) == 2*((total+49)//50)-1,
+             "Incomplete mixed announcement traversal")
+    state, batches = {"requests": []}, []
+    for i, request in enumerate(visits):
+        back = i >= (total+49)//50
+        page = len(visits)-i if back else i+1
+        path = folder / (day + ("_ann_recheck_" if back else "_ann_page_") + f"{page:03d}.json")
+        _require(path.name == request["file"] and not path.is_symlink() and path.is_file()
+                 and 0 < path.stat().st_size == request["bytes"] <= MAX_BYTES,
+                 "Unverified mixed announcement page")
+        batch = parse(path.read_bytes())["Table"]
+        batches.append(batch)
+        state["requests"].append(request)
+        count = request["official_rows"]
+        observe_announcement_count(state, page, back, count, state.setdefault("expected_rows", count))
+        state.setdefault("first_page_rows", len(batch))
+    _require("deferred_count_at" in state and "return_increase_at" not in state,
+             "Unsupported mixed announcement path")
+    recovered, stable, counts = _verify_deferred_pages(folder, day, state, batches)
+    outward = [row["NEWSID"] for page in batches[:(total+49)//50] for row in page]
+    state.update(complete_stable_return=stable, observed_counts=counts,
+                 prefix_count=total-counts[0], boundary_overlaps=len(outward)-len(set(outward)))
+    keys = set(state) | {"initial_rows", "row_count_changes", "lower_count", "additional_reversals",
+                         "return_growth_pages", "return_increase_at", "return_lag_evidence"}
+    _require(_digest(state) == _digest({key: daily[key] for key in keys if key in daily})
+             and _digest(recovered) == _digest(rows), "Mixed announcement replay disagrees")
+
+
 def snapshot(directory: Path, job: str, day: str) -> dict:
     """Use the dated page, its own clock and the loader's hash-checked exports."""
     summary = json.loads((directory / "ingest_summary.json").read_bytes())
@@ -55,7 +126,10 @@ def snapshot(directory: Path, job: str, day: str) -> dict:
         raise ValueError(shift.group() if shift else "Incomplete dated announcement receipt")
     if daily.get("return_increase_at") and not daily.get("pagination_stable"):
         raise ValueError("Late prefix recorded separately. The original cutoff cannot be certified.")
-    _require(daily["status"] == "VALIDATED_DATED_RECORDS" and daily["pagination_stable"] is True
+    mixed = job == "ingest-eod" and daily["pagination_stable"] is False and daily.get("mixed_count_verified") is True
+    stable = daily["pagination_stable"] is True and not any(
+        key in daily for key in ("mixed_count_verified", "deferred_count_at", "observed_counts"))
+    _require(daily["status"] == "VALIDATED_DATED_RECORDS" and (stable or mixed)
              and daily["unique_ids"] is True and daily["record_dates_match"] is True
              and daily["duplicate_records"] == 0 and daily["expected_rows"] == daily["captured_unique_rows"],
              "Unstable dated receipt")
@@ -71,11 +145,12 @@ def snapshot(directory: Path, job: str, day: str) -> dict:
     _require(evidence["status"] in ("VERIFIED_EXPORT", "VERIFIED_ZERO")
              and not evidence["excluded_after_cutoff"], "Unverified announcement export")
     cutoff = _cutoff(day)
-    records, ids = [], set()
+    records, ids, dated = [], set(), []
     for row in data.bse_announcements:
         public = _announcement_public_time(row).astimezone(IST)
         if public.date() != cutoff.date():
             continue
+        dated.append(row)
         key = str(row.get("NEWSID") or "").strip().lower()
         code = str(row.get("SCRIP_CD") or "").strip()
         _require(key and key not in ids and re.fullmatch(r"[0-9]{6}", code), "Ambiguous announcement")
@@ -85,6 +160,8 @@ def snapshot(directory: Path, job: str, day: str) -> dict:
                                 subject=str(row.get("NEWSSUB") or ""),
                                 attachment=str(row.get("ATTACHMENTNAME") or "")))
     _require(len(ids) == daily["expected_rows"], "Dated row count mismatch")
+    if mixed:
+        _verify_mixed_eod(directory / "bse_data" / "announcements", summary, record, daily, dated)
     return dict(schema=SCHEMA, source=job, session=day, cutoff_ist=cutoff.isoformat(),
                 received_ist=received.isoformat(), finished_ist=finished.isoformat(),
                 receipt_sha256=_digest(record), rows=sorted(records, key=lambda t: t["news_id"]),
