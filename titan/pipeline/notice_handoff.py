@@ -50,6 +50,23 @@ def bind(payload, result):
             or len(carried) != result["counts"].get("carried", 0)
             or (result["status"] == "HELD" and carried)):
         raise ValueError("Invalid corrected notice inventory")
+    # Add questions only to separately labelled, uncredited evidence. The
+    # authenticated material, rows, counts and publication gates stay intact.
+    from titan.pipeline.bse_triage import classify_bse_notice
+    review = []
+    for item in result["records"]:
+        if not (item.get("subject") or item.get("exchange_summary")):
+            continue
+        routine, question, why, priority = classify_bse_notice({
+            "NEWSSUB": item.get("subject"), "HEADLINE": item.get("exchange_summary"),
+            "CATEGORYNAME": item.get("category")})
+        if routine:
+            question = "Does the signed body contain a separate decision, correction or conflicting effective date?"
+            why = "A procedural label does not verify the contents of an unread filing."
+        review.append(dict(news_id=item["news_id"], question=question, why=why,
+                           priority="Priority" if priority else "Standard"))
+    if review:
+        announcements["corrected_review_questions"] = review
     announcements["corrected_observations"] = result
     payload["triage_summary"]["corrected_notice_review"] = dict(
         date=result["day"], status=result["status"], needs_review=needs_review(result),
