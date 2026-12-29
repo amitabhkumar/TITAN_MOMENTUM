@@ -575,6 +575,7 @@ def export_sop_v3_processed_artifacts(
     observations_bse: dict[str, Any] | None = None,
     continuity_ledger: dict[str, Any] | None = None,
     late_research: dict[str, Any] | None = None,
+    corrected_notices: dict[str, Any] | None = None,
     observed_cutoff: datetime | None = None,
     weekly_review: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
@@ -1121,6 +1122,9 @@ def export_sop_v3_processed_artifacts(
                     observations[code] = seen
         summary["announcement_exceptions"] = observations
         digest_payload["listing_scope"] = summary
+    if corrected_notices is not None:
+        from titan.pipeline.notice_handoff import bind
+        bind(digest_payload, corrected_notices)
     if late_research is not None:
         digest_payload["late_research"] = late_research
     carry = getattr(staged_data, "open_questions", None)

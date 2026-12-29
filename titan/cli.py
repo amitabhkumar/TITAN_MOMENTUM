@@ -726,6 +726,20 @@ def _run_formal_pipeline_job(
                                      f"Open at review {len(record['open_items'])}. "
                                      "No new issuance or forecast credit. Do not sum overlapping queues.")
 
+    # Reconcile corrections before the report is frozen. Do not promote them to live coverage.
+    from titan.pipeline.notice_handoff import prepare as prepare_notices, needs_review
+    notice_day = (previous_trading_day(session_date) if mode in (RunMode.MORNING_SCAN, RunMode.WEEKLY_REVIEW)
+                  else session_date)
+    corrected = prepare_notices(drive_client, observed_cutoff, notice_day, staged_data)
+    if corrected is not None:
+        history_notes.append(
+            f"Corrected BSE observations {notice_day} {corrected['status']}. "
+            f"Review {len(corrected['records'])} additional notices and {len(corrected['gaps'])} gaps. "
+            f"Evidence {corrected['sources'].get('pointer_sha256', 'held')}. No retrospective credit."
+        )
+        if needs_review(corrected):
+            completeness = ReportCompleteness.PRELIMINARY
+
     basename = build_artifact_basename(session_date=session_date, mode=mode, run_id=run_id)
     latest_watermarks = list(watermark_ledger.load_latest_by_source().values())
     completed_gate = mark_completed(gate)
@@ -811,6 +825,7 @@ def _run_formal_pipeline_job(
         observations_bse=observations_bse,
         continuity_ledger=continuity_ledger,
         late_research=late,
+        corrected_notices=corrected,
         weekly_review=weekly_payload,
         observed_cutoff=observed_cutoff,
     )
