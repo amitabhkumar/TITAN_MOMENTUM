@@ -111,3 +111,16 @@ class TestRecallEvidenceRetention(TestCase):
             self.stage.write_text(payload, encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Staged recall history held"):
                 _rolling_recall(self.root, {}, None, DAY, self.unavailable, True)
+
+    def test_calendar_reference_never_supplies_performance(self):
+        pointer = {"session_date": PRIOR}
+        self.path.write_text(json.dumps(dict(latest_postmarket_recall=pointer,
+                                             rolling_sessions_history=[pointer, {"session_date": DAY}])))
+        prior, digest = _prior_recall(self.path, closed=True)
+        rows, evidence = _rolling_recall(self.root, prior, digest, DAY, None, True)
+        self.assertEqual(rows, [pointer])
+        self.assertFalse(evidence["records"])
+        doc, ref = _prior_recall(self.path)
+        self.assertEqual(doc["calendar_dates_only"], sorted([PRIOR, DAY]))
+        self.assertIsNone(doc["latest_postmarket_recall"])
+        self.assertEqual(_rolling_recall(self.root, doc, ref, DAY, None, False)[0], [])

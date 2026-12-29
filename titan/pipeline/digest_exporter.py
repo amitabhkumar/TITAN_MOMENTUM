@@ -395,7 +395,7 @@ def _check_recall_row(row: dict) -> str:
     return _recall_day(row["session_date"])
 
 
-def _prior_recall(path: Path) -> tuple[dict, str | None]:
+def _prior_recall(path: Path, *, closed=False) -> tuple[dict, str | None]:
     """Refuse to replace unreadable or ambiguous history with an empty summary."""
     from titan.pipeline.review_contract import parse
 
@@ -405,10 +405,35 @@ def _prior_recall(path: Path) -> tuple[dict, str | None]:
     try:
         doc = parse(raw)
         rows = doc["rolling_sessions_history"]
+        # A legacy calendar pointer has no score. Preserve it only as a date.
+        latest = doc.get("latest_postmarket_recall")
+        calendar_only = isinstance(latest, dict) and set(latest) == {"session_date"}
+        if calendar_only:
+            _recall_day(latest["session_date"])
+        if calendar_only or doc.get("recall_status") == "NO_TRADING_SESSION":
+            dates = [_recall_day(row["session_date"]) for row in rows]
+            if len(dates) != len(set(dates)):
+                raise ValueError("Repeated recall session")
+            pointers = [r for r in rows if set(r) == {"session_date"}]
+            rows = [r for r in rows if set(r) != {"session_date"}]
+            if not closed:
+                existing = doc.get("calendar_dates_only", [])
+                if not isinstance(existing, list):
+                    raise ValueError("Invalid calendar dates")
+                doc["calendar_dates_only"] = sorted(set([_recall_day(s) for s in existing] +
+                    [r["session_date"] for r in pointers] + ([latest["session_date"]] if calendar_only else [])))
+                doc["rolling_sessions_history"] = rows
+                if calendar_only:
+                    doc["latest_postmarket_recall"] = None
+        if "calendar_dates_only" in doc:
+            if not isinstance(doc["calendar_dates_only"], list):
+                raise ValueError("Invalid calendar dates")
+            for d in doc["calendar_dates_only"]:
+                _recall_day(d)
         if not isinstance(rows, list) or len({_check_recall_row(r) for r in rows}) != len(rows):
             raise ValueError("Repeated or invalid historical recall session")
         latest = doc.get("latest_postmarket_recall")
-        if latest is not None:
+        if latest is not None and not calendar_only:
             _recall_day(latest["session_date"])
             MissedMoverRecallReport.model_validate(latest)
         audit = doc.get("withheld_recall_history")
@@ -479,10 +504,10 @@ def _rolling_recall(staging: Path, prior: dict, source_hash: str | None, day: st
     if unavailable:
         # The earlier view stays traceable even if the staged report was replaced before export.
         previous = rows.pop(day, None)
-        if previous is not None:
+        if previous is not None and set(previous) != {"session_date"}:
             retain(day, "prior_rolling_row", source_hash, "CURRENT_RECALL_UNAVAILABLE", previous)
         latest = prior.get("latest_postmarket_recall")
-        if latest and latest["session_date"] == day:
+        if latest and latest["session_date"] == day and set(latest) != {"session_date"}:
             row = _recall_row(MissedMoverRecallReport.model_validate(latest))
             if row != previous and latest.get("recall_available") is not False:
                 retain(day, "prior_latest_report", source_hash, "CURRENT_RECALL_UNAVAILABLE", row)
@@ -1036,7 +1061,7 @@ def export_sop_v3_processed_artifacts(
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
     recall_path = processed_dir / RECALL_SUMMARY_FILENAME
-    prior_recall_doc, prior_recall_hash = _prior_recall(recall_path)
+    prior_recall_doc, prior_recall_hash = _prior_recall(recall_path, closed=closed_daily)
 
     if closed_daily:
         recall_report = None
@@ -1078,6 +1103,8 @@ def export_sop_v3_processed_artifacts(
         "failure_category_counts": failure_counts,
         "rolling_sessions_history": rolling_history,
     }
+    if prior_recall_doc.get("calendar_dates_only"):
+        recall_payload["calendar_dates_only"] = [d for d in prior_recall_doc["calendar_dates_only"] if d <= session_date]
     if excluded_history["records"]:
         recall_payload["withheld_recall_history"] = excluded_history
     if recall_unavailable_reason:
