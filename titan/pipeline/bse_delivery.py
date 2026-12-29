@@ -16,7 +16,7 @@ import zipfile
 
 PREFIX = 'sop_v3_bse_delivery_'
 MAX = 16_000_000
-_HISTORY = Path(__file__).resolve().parents[1] / 'calendars' / 'history'
+_HISTORY = Path(__file__).resolve().parents[1] / 'calendars' / 'bse_history'
 
 
 def require(ok):
