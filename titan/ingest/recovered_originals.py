@@ -39,11 +39,13 @@ def _stamp(value):
 
 class Originals:
     """Index verified receipts once. Bound the memory used by ZIP readback."""
-    def __init__(self, drive):
+    def __init__(self, drive, *, folders=None):
         self.drive = drive
         self.by_key = {}
         self.cache = OrderedDict()
-        for directory in drive.list_folders(drive.root_folder_id):
+        if folders is None:
+            folders = drive.list_folders(drive.root_folder_id)
+        for directory in folders:
             match = re.fullmatch(r"TITAN_R122_([0-9]{8})_ISOLATED_EVIDENCE", directory["name"])
             if match:
                 self._load(directory["id"], match[1])

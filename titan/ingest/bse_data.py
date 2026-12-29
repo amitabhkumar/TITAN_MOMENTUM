@@ -781,7 +781,10 @@ def verify_mixed_counts(forward, returning, target, lower_page=None):
         if (not 2 < lower_page < len(forward) or peak != total
                 or any(count != total for count, _ in returning)):
             raise ValueError("Unconfirmed lower announcement total")
-    elif (peak == total or returning[1][0] != total
+    # A further change on return needs two independent interior slices
+    # at the final count as well as the first-page recheck.
+    elif (peak == total or len(returning) < 4 or returning[1][0] != total
+          or returning[2][0] != total
           or any(count not in (peak, total) for count, _ in returning)
           or any(a[0] < b[0] for a, b in zip(returning, returning[1:]))):
         raise ValueError("Unconfirmed late announcement total")

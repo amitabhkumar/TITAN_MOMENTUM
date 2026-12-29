@@ -63,6 +63,12 @@ class RecoveryTests(TestCase):
         with self.assertRaises(fa.RelistingConflict):
             index.read(dict(self.item,subject="Changed facts"))
 
+    def test_single_isolated_root_lookup(self):
+        store = Mock()
+        self.assertEqual(fa.read_isolated_sources(self.drive, recover_into=store), {})
+        self.drive.list_folders.assert_called_once_with("root")
+        self.assertEqual(store.recovered.read(self.item)[0], self.body)
+
     def test_corrupt_original_blocked(self):
         source = Originals(self.drive)
         self.store["Originals000.zip"] += b"edit"

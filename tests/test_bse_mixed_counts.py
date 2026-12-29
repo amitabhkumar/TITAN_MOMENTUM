@@ -49,6 +49,12 @@ class MixedCounts(TestCase):
                 self.assertTrue(self.state["mixed_count_verified"])
                 self.assertFalse(self.state["pagination_stable"])
 
+    def test_late_growth_needs_two_interior_pages(self):
+        with self.assertRaises(ValueError):
+            self.run_case([125, 126, 126, 127, 127])
+        with self.assertRaises(ValueError):
+            self.run_case([175, 176, 176, 176, 176, 177, 177])
+
     def test_every_returned_fact_must_match(self):
         for counts in (RISING, REVERSAL):
             for change in (lambda rows: rows[0].update(ATTACHMENTNAME="substitute.pdf"),
