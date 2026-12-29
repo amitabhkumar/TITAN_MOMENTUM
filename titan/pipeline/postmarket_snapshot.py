@@ -97,12 +97,28 @@ def _section(folder, summary, dataset, day, cutoff):
            "response evidence")
     # The collector exports its last matching response. Bind every row to that body.
     response = responses[-1]
-    retrieved = _stamp(response["retrieved_at"], day)
-    _check(start <= _stamp(part["started_at"], day) <= retrieved <= _stamp(part["finished_at"], day)
-           <= end, "response window")
+    _check("capture_error" not in response, "response capture")
+    recorded = _stamp(response["retrieved_at"], day)
+    finished = _stamp(part["finished_at"], day)
+    if "response_clock" in part:
+        _check(part["response_clock"] == "RESPONSE_AND_BODY_V1", "unknown response clock")
+        observed = _stamp(response["response_observed_at"], day)
+        retrieved = recorded.isoformat()
+        basis = "BODY_READ"
+    else:
+        # Earlier collectors called the observation retrieved_at before reading the body.
+        # Only a verified dataset finish bounds that read. Never backfill an exact time.
+        _check("response_observed_at" not in response, "missing clock version")
+        observed = recorded
+        retrieved = None
+        basis = "LEGACY_OBSERVATION_ONLY"
+    _check(start <= _stamp(part["started_at"], day) <= observed <= recorded <= finished <= end,
+           "response window")
     _check(re.fullmatch(r"response_[0-9]+[.]json", response["file"]), "filename")
     body = _read(folder / response["file"], response)
-    out = dict(source=source, retrieved_at_ist=retrieved.isoformat(), source_file=response["file"],
+    out = dict(source=source, retrieved_at_ist=retrieved, source_file=response["file"],
+               response_observed_at_ist=observed.isoformat(), retrieval_basis=basis,
+               retrieval_upper_bound_ist=retrieved or finished.isoformat(),
                source_sha256=response["sha256"], tables={})
     _check(len(part["exports"]) == len(targets), "export count")
     for (name, table), export in zip(targets, part["exports"]):
@@ -115,7 +131,7 @@ def _section(folder, summary, dataset, day, cutoff):
             rows.extend(_read(folder / f["file"], f))
             _check(f["last_row"] == len(rows), "part length")
         _check(rows == body[table], "export mismatch")
-        out["tables"][name] = dict(_extract(rows, name, day, retrieved),
+        out["tables"][name] = dict(_extract(rows, name, day, observed),
                                    export_sha256=[f["sha256"] for f in files])
     counts = [t["usable"] for t in out["tables"].values()]
     out["status"] = ("UNAVAILABLE" if not any(counts) else
@@ -164,7 +180,10 @@ def evidence_note(packet, continuity):
         if "tables" not in section:
             rows.append(f"{dataset} unavailable.")
         for name, table in section.get("tables", {}).items():
-            rows.append(f"{name} {table['usable']}/{table['source_rows']} at {section['retrieved_at_ist']}.")
+            stamp = section["retrieved_at_ist"]
+            when = (f"retrieved at {stamp}" if stamp else
+                    f"retrieved by {section['retrieval_upper_bound_ist']} (exact time unknown)")
+            rows.append(f"{name} {table['usable']}/{table['source_rows']} {when}.")
     if "frozen_only_pending" in continuity:
         count = len(continuity["frozen_only_pending"])
         rows.append(f"Separate morning inventory of {count} rows. Publication unverified. Overlap unknown.")

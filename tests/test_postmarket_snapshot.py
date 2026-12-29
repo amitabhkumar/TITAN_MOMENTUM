@@ -117,3 +117,43 @@ class SnapshotTests(TestCase):
         p = root / "ingest_summary.json"
         write(p, dict(json.loads(p.read_bytes()), is_trading_day=False))
         self.assertEqual(snapshot(self.folder, DAY, NOW)["status"], "UNAVAILABLE")
+
+    def test_legacy_observation_is_not_body_completion(self):
+        capture(self.folder)
+        packet = snapshot(self.folder, DAY, NOW)
+        from titan.pipeline.postmarket_snapshot import evidence_note
+        sec = packet["sections"]["market_quotes"]
+        self.assertIsNone(sec["retrieved_at_ist"])
+        self.assertEqual(sec["response_observed_at_ist"], DAY+"T16:03:00+05:30")
+        self.assertEqual(sec["retrieval_upper_bound_ist"], DAY+"T16:11:00+05:30")
+        self.assertIn("exact time unknown", evidence_note(packet, {}))
+
+    def test_clock_contract_and_failure_isolation(self):
+        p = capture(self.folder) / "ingest_summary.json"
+        doc = json.loads(p.read_bytes())
+        part = doc["steps"]["bse_postmarket_snapshots"]["manifest"]["datasets"][0]
+        part["response_clock"] = "RESPONSE_AND_BODY_V1"
+        response = part["responses"][0]
+        response["response_observed_at"] = DAY+"T16:02:58+05:30"
+        write(p, doc)
+        sec = snapshot(self.folder, DAY, NOW)["sections"]["market_quotes"]
+        self.assertEqual(sec["retrieval_basis"], "BODY_READ")
+        self.assertEqual(sec["retrieved_at_ist"], DAY+"T16:03:00+05:30")
+        self.assertEqual(sec["response_observed_at_ist"], response["response_observed_at"])
+        for key, value in (("retrieved_at", DAY+"T16:02:57+05:30"),
+                           ("retrieved_at", DAY+"T16:11:01+05:30"), ("retrieved_at", None),
+                           ("response_observed_at", None), ("capture_error", "timeout")):
+            part["responses"] = [dict(response, **{key: value})]
+            write(p, doc)
+            sections = snapshot(self.folder, DAY, NOW)["sections"]
+            self.assertEqual(sections["market_quotes"]["status"], "UNAVAILABLE")
+            self.assertEqual(sections["high_low"]["status"], "PROVISIONAL")
+        part["responses"] = [response]
+        for version in ("unknown", None):
+            if version:
+                part["response_clock"] = version
+            else:
+                part.pop("response_clock")
+            write(p, doc)
+            self.assertEqual(snapshot(self.folder, DAY, NOW)["sections"]["market_quotes"]["status"],
+                             "UNAVAILABLE")

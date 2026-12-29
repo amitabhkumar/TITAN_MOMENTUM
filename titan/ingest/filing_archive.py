@@ -612,7 +612,13 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
             counts["same_unreadable_url"] += 1
             continue
         try:
-            if item["url"] in visited:
+            recovered = (archive.recovered.read(item)
+                         if hasattr(archive, "recovered") and item["url"] not in visited else None)
+            if recovered is not None:
+                raw, trace = recovered
+                item = dict(item, original_recovery=trace)
+                counts["verified_recovery"] += 1
+            elif item["url"] in visited:
                 with ZipFile(BytesIO(archive.read(visited[item["url"]]))) as source:
                     raw = source.read("original.pdf")
                     proof = json.loads(source.read("receipt.json"))
@@ -701,6 +707,8 @@ def run(directory, day, start, budget, withheld=None):
     store = Archive(GoogleDriveClient(build_drive_service(config), config.root_folder_id))
     store.isolated = read_isolated_sources(store.drive)
     store.batch_keys = retained_batch_keys(store.drive)
+    from titan.ingest.recovered_originals import Originals
+    store.recovered = Originals(store.drive)
     try:
         watch = attention(directory, day)
     except (KeyError, IndexError, OSError, ValueError, AttributeError, TypeError):

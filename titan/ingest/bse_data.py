@@ -587,6 +587,7 @@ def announcement_ui_response(
         if not value.isascii() or not value.isdecimal() or int(value) > 50000:
             raise ValueError("Invalid official announcement ROWCNT")
         count = int(value)
+        meta.update(official_rows=count, page_number=n, backward=backward)
         expected = result.setdefault("expected_rows", count)
         observe_announcement_count(result, n, backward, count, expected)
         if not isinstance(obj["Table"], list) or (count == 0) != (obj["Table"] == []):
@@ -609,7 +610,9 @@ def observe_announcement_count(result, n, backward, count, expected):
     if (not backward and 1 < n < (expected + 49) // 50 and result.get("first_page_rows") == 50
             and count == expected - 1 and count > 100
             and (count - 1) // 50 == (expected - 1) // 50
-            and not result.get("row_count_changes") and "lower_count" not in result):
+            and "lower_count" not in result and "return_increase_at" not in result
+            and (not result.get("row_count_changes") or
+                 result["row_count_changes"][-1]["before"] == count)):
         result["lower_count"] = dict(page=n, before=expected, observed=count)
         return
     if "lower_count" in result:
@@ -618,7 +621,7 @@ def observe_announcement_count(result, n, backward, count, expected):
     # scheduled page-one check. No extra page requests or retries.
     width = result.get("first_page_rows")
     if (not width or width != 50 or n == 1 or count < expected
-            or (backward and result.get("row_count_changes"))
+            or (backward and "return_increase_at" in result)
             or count - result.get("initial_rows", expected) >= width
             or (count - 1) // width != (expected - 1) // width):
         raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
@@ -660,12 +663,12 @@ def verify_lower_count(forward, returning, target, page=2):
             final.append(item)
     for j, (count, batch) in enumerate(forward):
         # The announced target was never lowered. Every forward row, including
-        # those around the boundary, must be present byte-for-field on return.
+        # those around the boundary, must have identical source facts on return.
         if count != total:
             raise ValueError("Different announcement target")
-        if batch != returning[j][1]:
+        if not _same_announcement_page(batch, returning[j][1]):
             start = j * 50 + 1
-            if (j != page - 1 or batch != final[start:start+50] or
+            if (j != page - 1 or not _same_announcement_page(batch, final[start:start+50]) or
                     datetime.fromisoformat(final[0]["DissemDT"]) <= datetime.fromisoformat(final[1]["DissemDT"])):
                 raise ValueError("Announcement changed or disappeared")
     return final
@@ -705,7 +708,7 @@ def verify_announcement_growth(forward, returning, target):
         offset = total - count
         start = 50 * j + offset
         if (not previous <= count <= total or len(items) != min(50, count - 50 * j)
-                or items != final[start:start + len(items)]):
+                or not _same_announcement_page(items, final[start:start + len(items)])):
             raise ValueError("Forward announcements do not match the final list")
         if offset and stamps[offset - 1] <= stamps[offset]:
             raise ValueError("Ambiguous announcement insertion time")
@@ -718,7 +721,7 @@ def reconcile_late_prefix(forward, returning, target):
 
     The return list is ordered from page one to the turning page. Its new
     page one is mandatory. No missing row is inferred. Every observed
-    earlier and later slice must match byte-for-field, including the edges.
+    earlier and later slice must match on source facts, including the edges.
     """
     if len(forward) < 3 or len(returning) != len(forward):
         raise ValueError("Incomplete return traversal")
@@ -755,31 +758,93 @@ def reconcile_late_prefix(forward, returning, target):
     for j, (total, batch) in enumerate(returning):
         source = final if total == new else original
         if (total not in (old, new) or total > previous
-                or source[j * 50:(j + 1) * 50] != batch):
+                or not _same_announcement_page(source[j * 50:(j + 1) * 50], batch)):
             raise ValueError("Return announcement slice disagrees")
         previous = total
     return final
 
 
+def verify_mixed_counts(forward, returning, target, lower_page=None):
+    """Prove a single ordered list from overlapping slices with a moving head.
+
+    Require forward growth and either a single interior reversal to a known
+    count or one late increase corroborated on return. Every slot must have
+    been observed. A disappearance, edit, gap or ambiguous time stops coverage.
+    """
+    if len(forward) < 3 or len(forward) != len(returning) or forward[-1] != returning[-1]:
+        raise ValueError("Incomplete mixed announcement traversal")
+    initial, peak, total = forward[0][0], forward[-1][0], returning[0][0]
+    if not (0 < initial < peak <= total <= 50000 and total - initial < 50
+            and (initial + 49) // 50 == (total + 49) // 50 == len(forward)):
+        raise ValueError("Unbounded mixed announcement traversal")
+    if lower_page is not None:
+        if (not 2 < lower_page < len(forward) or peak != total
+                or any(count != total for count, _ in returning)):
+            raise ValueError("Unconfirmed lower announcement total")
+    elif (peak == total or returning[1][0] != total
+          or any(count not in (peak, total) for count, _ in returning)
+          or any(a[0] < b[0] for a, b in zip(returning, returning[1:]))):
+        raise ValueError("Unconfirmed late announcement total")
+
+    slots = [None] * total
+    boundaries = set()
+    previous = initial
+    for outward, observations in ((True, forward), (False, returning)):
+        for page, (count, batch) in enumerate(observations, start=1):
+            if outward:
+                if page == lower_page:
+                    if (count != previous - 1 or count not in {v for v, _ in forward[:page-1]}
+                            or previous != peak):
+                        raise ValueError("Unrecognized announcement reversal")
+                elif not previous <= count <= peak:
+                    raise ValueError("Unstable forward announcement total")
+                else:
+                    previous = count
+            start = (page - 1) * 50
+            if not isinstance(batch, list) or len(batch) != min(50, count - start):
+                raise ValueError("Missing mixed announcement records")
+            offset = total - count
+            if offset:
+                boundaries.add(offset)
+            for index, item in enumerate(batch, start + offset):
+                if (not isinstance(item, dict) or (slots[index] is not None
+                        and not _same_announcement_page([slots[index]], [item]))):
+                    raise ValueError("Observed announcement slices disagree")
+                slots[index] = item
+
+    seen = set()
+    prior = None
+    for index, item in enumerate(slots):
+        if item is None:
+            raise ValueError("Unobserved announcement position")
+        key = str(item.get("NEWSID") or "").strip().casefold()
+        stamp = str(item.get("DissemDT") or "")
+        if (not key or key in seen or not re.fullmatch(r"[0-9]{6}", str(item.get("SCRIP_CD") or ""))
+                or str(item.get("NEWS_DT") or "")[:10] != target or not stamp.startswith(target + "T")):
+            raise ValueError("Invalid mixed announcement identity or date")
+        current = datetime.fromisoformat(stamp)
+        if (current.tzinfo is not None or (prior is not None and current > prior)
+                or (index in boundaries and current == prior)):
+            raise ValueError("Ambiguous announcement order or insertion")
+        prior = current
+        seen.add(key)
+    return slots
+
+
 def _same_announcement_page(original, observed):
-    """Compare ordered disclosures on an unchanged-count traversal.
+    """Compare ordered disclosure facts, including on displaced slices.
 
     Page/display counters and calculated display lag can vary. Keep all fields
     in the raw files and compare the source facts, including attachment metadata.
     """
-    fields = (
-        "NEWSID", "BSENEWSID", "RECORDID", "XML_NAME", "SCRIP_CD", "SLONGNAME",
-        "NEWS_DT", "DT_TM", "DissemDT", "News_submission_dt", "CRITICALNEWS",
-        "NEWSSUB", "HEADLINE", "MORE", "CATEGORYNAME", "SUBCATNAME",
-        "ANNOUNCEMENT_TYPE", "AGENDA_ID", "QUARTER_ID", "ATTACHMENTNAME",
-        "Fld_Attachsize", "FILESTATUS", "PDFFLAG", "INVESTOR_PRESENTATION",
-        "AUDIO_VIDEO_FILE",
-    )
+    display = {"RN", "TotalPageCnt", "OLD", "TimeDiff"}
+
     def facts(row):
-        return {key: row[key] for key in fields if key in row}
+        return json.dumps({key: value for key, value in row.items() if key not in display},
+                          sort_keys=True, ensure_ascii=False, allow_nan=False)
 
     return len(original) == len(observed) and all(
-        isinstance(right, dict) and facts(left) == facts(right)
+        isinstance(left, dict) and isinstance(right, dict) and facts(left) == facts(right)
         for left, right in zip(original, observed)
     )
 
@@ -828,7 +893,7 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
             if not ident.strip():
                 raise ValueError("Empty NEWSID")
             if ident in unique:
-                if unique[ident] != row:
+                if not _same_announcement_page([unique[ident]], [row]):
                     raise ValueError("Conflicting records for NEWSID " + ident)
                 duplicate_count += 1
             else:
@@ -849,6 +914,24 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
     for n in range(pages - 1, 0, -1):
         check = fetch(n, "ann_recheck_%03d" % n)
         returning.append((result["expected_rows"], check["Table"]))
+    lower = result.get("lower_count")
+    late = result.get("return_increase_at")
+    if forward[-1][0] > expected and (lower or late):
+        if lower:
+            # The completeness target never shrank. Use the original reported
+            # count only to locate this one slice in the final ordering.
+            at = lower["page"] - 1
+            forward[at] = (lower["observed"], forward[at][1])
+        final = verify_mixed_counts(forward, returning[::-1], target, lower["page"] if lower else None)
+        if len(final) != result["expected_rows"]:
+            raise ValueError("Reconciled announcement target mismatch")
+        result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
+                      pagination_stable=False, unique_ids=True, record_dates_match=True,
+                      reconciliation="Forward growth and one bounded change verified at every observed position",
+                      mixed_count_verified=True, prefix_count=len(final) - expected,
+                      boundary_overlaps=duplicate_count, duplicate_records=0)
+        write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(final, ensure_ascii=False).encode())
+        return final
     if "lower_count" in result:
         final = verify_lower_count(forward, returning[::-1], target, result["lower_count"]["page"])
         result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
@@ -940,7 +1023,9 @@ def announcement_pages(
         expected_rows=sum(d["expected_rows"] for d in days),
         captured_unique_rows=len(seen), duplicate_records=sum(d["duplicate_records"] for d in days),
         pagination_stable=all(d["pagination_stable"] for d in days), record_dates_match=True, unique_ids=True,
-        coverage=("One lower count checked against the full original total and all observed rows"
+        coverage=("Changing totals reconciled by verified positions. Attachment review is separate."
+                  if any(d.get("mixed_count_verified") for d in days)
+                  else "One lower count checked against the full original total and all observed rows"
                   if any(d.get("lower_count") for d in days)
                   else "Late prefix reconciled. Count changed on return. Attachment review is separate."
                   if any(d.get("return_increase_at") for d in days)
@@ -1809,6 +1894,7 @@ def collect_one(context: Any, key: str, target: str, out: Path, from_date: str |
         "requested_report_date": target,
         "started_at": now(),
         "source_url": ROOT + path,
+        "response_clock": "RESPONSE_AND_BODY_V1",
         "status": "STARTED",
         "coverage": "UNVERIFIED",
     }
@@ -1831,10 +1917,13 @@ def collect_one(context: Any, key: str, target: str, out: Path, from_date: str |
                 "method": r.request.method,
                 "http_status": r.status,
                 "content_type": ct,
-                "retrieved_at": now(),
+                "response_observed_at": now(),
             }
             try:
                 body = r.body()
+                # The response callback can fire before the payload is available.
+                # A failed read has an observation only, never a retrieval time.
+                rec["retrieved_at"] = now()
                 if r.request.method == "POST" and not body and r.status in (200, 202):
                     return
                 ext = "json" if "json" in ct else "xml" if "xml" in ct else "csv"

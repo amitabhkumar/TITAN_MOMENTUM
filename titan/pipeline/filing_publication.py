@@ -1,5 +1,8 @@
 """Release a daily research input only after its exact filing inventory is durable."""
+from contextlib import contextmanager
 from datetime import datetime
+import logging
+from time import monotonic
 from hashlib import sha256
 import re
 
@@ -211,19 +214,36 @@ def result(client, stored, ref, doc, expected, digest, started, now):
     return proof
 
 
+@contextmanager
+def _phase(job, label):
+    """Independent timings. Successful return from a step is not issuance."""
+    t = monotonic()
+    returned = False
+    try:
+        yield
+        returned = True
+    finally:
+        logging.getLogger(__name__).info(
+            "TITAN_HANDOFF job=%s phase=%s returned=%s duration_s=%.3f",
+            job, label, returned, monotonic() - t)
+
+
 def release(sync, job, staging, day, started, scheduled, ok, trading):
     """The CLI stages once, runs at most one worker, then explicitly releases the review."""
-    sync.sync_up()
+    with _phase(job, "sync"):
+        sync.sync_up()
     from titan.pipeline.withheld_review import preserve
     staged = getattr(sync, "_daily_snapshot", None)
     if not ok:
-        held = preserve(sync, staged, job, day, started, scheduled, "UPSTREAM")
+        with _phase(job, "preserve_upstream"):
+            held = preserve(sync, staged, job, day, started, scheduled, "UPSTREAM")
         if (held and trading is True and scheduled is True and staging is not None
                 and job in archive.JOBS and (staging / archive.JOBS[job] / day / "ingest_summary.json").is_file()
                 and not marker(staging.parent / "processed", started.isoformat()).exists()):
             # A verified hold is still a failed scan. The child checks the exact inputs
             # before opening a browser and cannot issue a publication or research receipt.
-            archive.after_sync(job, staging, day, started, withheld=held)
+            with _phase(job, "isolated_capture"):
+                archive.after_sync(job, staging, day, started, withheld=held)
         return
     stage = "FILING"
     try:
@@ -232,12 +252,15 @@ def release(sync, job, staging, day, started, scheduled, ok, trading):
             if trading or (directory / "manifest.json").is_file():
                 require(not marker(staging.parent / "processed", started.isoformat()).exists(),
                         "worker already observed")
-                if archive.after_sync(job, staging, day, started) is not True:
-                    raise RuntimeError("Filing stage incomplete. Preserve this run and resume only missing work.")
+                with _phase(job, "filing_worker"):
+                    if archive.after_sync(job, staging, day, started) is not True:
+                        raise RuntimeError("Filing stage incomplete. Preserve this run and resume only missing work.")
         stage = "PUBLICATION_UNCONFIRMED"
-        sync.publish_daily((started, scheduled, ok))
+        with _phase(job, "publication"):
+            sync.publish_daily((started, scheduled, ok))
     except Exception:
-        preserve(sync, staged, job, day, started, scheduled, stage)
+        with _phase(job, "preserve_failure"):
+            preserve(sync, staged, job, day, started, scheduled, stage)
         raise
 
 
@@ -280,7 +303,8 @@ def authorize(client, raw, job, staging, context):
         if collect:
             ref = parse(marker(folder, started.isoformat()).read_bytes())
             gate["worker"] = result(client, stored, ref, doc, expected, digest, started, datetime.now(IST))
-        gate.update(inventory(client, stored, expected))
+        with _phase(job, "inventory"):
+            gate.update(inventory(client, stored, expected))
     require(all((folder / name).read_bytes() == data for name, data in raw.items()),
             "local snapshot changed during filing verification")
     receipt["filing_evidence"] = gate
