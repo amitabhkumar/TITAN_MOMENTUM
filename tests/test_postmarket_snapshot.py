@@ -61,6 +61,12 @@ class SnapshotTests(TestCase):
         capture(self.folder)
         packet = snapshot(self.folder, DAY, NOW)
         self.assertEqual(packet["status"], "PROVISIONAL")
+        from titan.pipeline.postmarket_snapshot import evidence_note
+        from titan.pipeline.review_contract import digest
+        note = evidence_note(packet, {"frozen_only_pending": [{}, {}]})
+        self.assertIn("inventory of 2 rows", note)
+        self.assertIn(digest(packet), note)
+        self.assertIn("market_quotes 1/1", note)
         self.assertFalse(any(packet[k] for k in ("eligible_for_recall", "official_close", "forecast_credit",
                                                 "trade_clearance")))
         table = packet["sections"]["market_quotes"]["tables"]["market_quotes"]

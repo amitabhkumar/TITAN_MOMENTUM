@@ -249,7 +249,9 @@ def test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall(t
         expanded_recall_pct=35.0,
         expanded_recall_display="7/20 (35.0%)",
     )
+    # A prior independently verified report remains in history.
     sample_recall = MissedMoverRecallReport(
+        recall_available=True,
         session_date="2026-12-04",
         eligible_unique_issuers=2500,
         top20_gainers_recall=zero_metric,
@@ -358,6 +360,17 @@ def test_evening_pipeline_runs_sop17_recall_and_populates_market_movers(tmp_path
     assert digest["market_movers"]["top_gainers"][0]["return_pct"] == 5.0
 
     recall = json.loads((tmp_path / "processed" / RECALL_SUMMARY_FILENAME).read_text(encoding="utf-8"))
-    assert recall["recall_status"] == "AVAILABLE"
+    # This fixture contains prices but no issued forecast list. Section 4
+    # keeps the independent universe while withholding performance.
+    assert recall["recall_status"] == "AWAITING_VERIFIED_ISSUANCE"
+    current = recall["latest_postmarket_recall"]
+    assert current["recall_available"] is False
+    assert current["eligible_unique_issuers"] > 0
+    assert current["top20_gainers_recall"]["denominator"] > 0
+    assert current["top20_gainers_recall"]["headline_hits"] is None
+    assert current["top20_gainers_recall"]["expanded_recall_pct"] is None
+    assert current["missed_top20_gainers"] == []
+    assert json.loads(recall_json.read_bytes()) == current
     assert recall["latest_postmarket_recall"]["session_date"] == "2026-12-04"
-    assert recall["rolling_sessions_history"][0]["session_date"] == "2026-12-04"
+    assert recall["rolling_sessions_history"] == []
+    assert "issuance" in recall["current_session_recall_unavailable_reason"]

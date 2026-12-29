@@ -456,6 +456,7 @@ def export_sop_v3_processed_artifacts(
     outstanding_pdfs: list[FreezeRecord] | None = None,
     parent_research: dict[str, Any] | None = None,
     review_state: tuple | None = None,
+    observations_bse: dict[str, Any] | None = None,
     continuity_ledger: dict[str, Any] | None = None,
     observed_cutoff: datetime | None = None,
     weekly_review: dict[str, Any] | None = None,
@@ -913,7 +914,13 @@ def export_sop_v3_processed_artifacts(
         digest_payload["weekly_review"] = weekly_review
     if report.mode == RunMode.POST_MARKET_REVIEW and not closed_daily:
         from titan.pipeline.postmarket_snapshot import snapshot
-        digest_payload["postmarket_bse_observations"] = snapshot(staging_dir, session_date, observed_cutoff)
+        from titan.pipeline.review_contract import digest
+        if observations_bse is None:
+            observations_bse = snapshot(staging_dir, session_date, observed_cutoff)
+        elif (observations_bse["session"] != session_date
+                or "Observation SHA256 " + digest(observations_bse) not in report.calendar_gate.notes):
+            raise ValueError("Post-market observation differs from its frozen record")
+        digest_payload["postmarket_bse_observations"] = observations_bse
     if review_state is not None:
         from titan.pipeline.postmarket_continuity import attach
         attach(digest_payload, review_state, getattr(staged_data, "bse_announcement_evidence", None))

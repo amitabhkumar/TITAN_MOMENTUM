@@ -154,3 +154,20 @@ def snapshot(staging, day, cutoff):
         result["status"] = "PARTIAL"
     LOG.info("TITAN_BSE_REVIEW session=%s sections=%s official_close=False", day, dict(counts))
     return result
+
+
+def evidence_note(packet, continuity):
+    """Keep a dated inventory visible in the frozen record if the publication is held."""
+    from titan.pipeline.review_contract import digest
+    rows = [f"BSE observations for {packet['session']} ({packet['status']})."]
+    for dataset, section in packet["sections"].items():
+        if "tables" not in section:
+            rows.append(f"{dataset} unavailable.")
+        for name, table in section.get("tables", {}).items():
+            rows.append(f"{name} {table['usable']}/{table['source_rows']} at {section['retrieved_at_ist']}.")
+    if "frozen_only_pending" in continuity:
+        count = len(continuity["frozen_only_pending"])
+        rows.append(f"Separate morning inventory of {count} rows. Publication unverified. Overlap unknown.")
+    rows.append("Provisional, mixed instruments. No official close, accuracy or access inference.")
+    rows.append("Observation SHA256 " + digest(packet))
+    return " ".join(rows)
