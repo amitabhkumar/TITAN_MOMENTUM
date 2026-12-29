@@ -552,7 +552,12 @@ def _run_formal_pipeline_job(
                 session_date=session_date,
                 market_entries=market_entries,
                 assessed_decisions=assessed_today,
+                require_verified_issuance=True,
             )
+            if not recall_rep.recall_available:
+                recall_unavailable_reason = (
+                    "No verified pre-open list issuance for scoring. Independent market observations only.")
+                history_notes.append(recall_unavailable_reason)
             out_dir = staging_dir / "pipeline-postmarket" / session_date
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "recall_report.json").write_text(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from math import isfinite
 from typing import Literal
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
@@ -52,9 +53,12 @@ class RankedMover(BaseModel):
     rvol20_ge_3: bool
     post_cutoff_information: bool = False
     post_cutoff_event_note: str = ""
-    captured_headline: bool = False
-    captured_expanded: bool = False
+    captured_headline: bool | None = False
+    captured_expanded: bool | None = False
     matched_decision_ids: list[str] = Field(default_factory=list)
+    wrong_direction_ids: list[str] = Field(default_factory=list)
+    uncertain_direction_ids: list[str] = Field(default_factory=list)
+    other_record_ids: list[str] = Field(default_factory=list)
 
 
 class RecallMetricSummary(BaseModel):
@@ -62,10 +66,10 @@ class RecallMetricSummary(BaseModel):
 
     label: str
     denominator: int = Field(ge=0)
-    headline_hits: int = Field(ge=0)
+    headline_hits: int | None = Field(ge=0)
     headline_recall_pct: float | None = None
     headline_recall_display: str
-    expanded_hits: int = Field(ge=0)
+    expanded_hits: int | None = Field(ge=0)
     expanded_recall_pct: float | None = None
     expanded_recall_display: str
 
@@ -103,6 +107,9 @@ class MissedMoverRecallReport(BaseModel):
     missed_top20_gainers: list[MissedMoverCandidate] = Field(default_factory=list)
     missed_top20_losers: list[MissedMoverCandidate] = Field(default_factory=list)
     late_issued_excluded_count: int = 0
+    recall_available: bool = False
+    unverified_issuance_count: int = 0
+    frozen_unissued_count: int = 0
     notes: list[str] = Field(default_factory=list)
 
 
@@ -125,7 +132,7 @@ def _is_pre_open_eligible(
     SOP-17: Only pre-open issued decisions qualify for pre-open recall credit.
     Early cutoff alone does NOT qualify a late-issued list (CohortType.LATE or issued >= open).
     """
-    if decision.cohort == CohortType.LATE:
+    if decision.cohort != CohortType.PRE_OPEN_ISSUED:
         return False
 
     if list_issued_at_ist:
@@ -154,7 +161,7 @@ def _build_deduplicated_movers(entries: list[MarketMoverEntry]) -> list[dict[str
             isin=clean_isin,
         ):
             continue
-        if item.prev_close <= 0:
+        if not isfinite(item.prev_close) or item.prev_close <= 0:
             continue
         if not validate_ohlcv_bar(item.signal_bar).is_valid:
             continue
@@ -189,14 +196,13 @@ def _build_deduplicated_movers(entries: list[MarketMoverEntry]) -> list[dict[str
                 item.exchange == existing["exchange"]
                 and traded_val > float(existing["traded_value"])
             )
-            if prefer_new:
-                # Preserve post_cutoff flag if either exchange record carried it
-                candidate["post_cutoff_information"] = bool(
-                    candidate["post_cutoff_information"] or existing["post_cutoff_information"]
-                )
-                if not candidate["post_cutoff_event_note"] and existing["post_cutoff_event_note"]:
-                    candidate["post_cutoff_event_note"] = existing["post_cutoff_event_note"]
-                by_isin[clean_isin] = candidate
+            chosen, other = (candidate, existing) if prefer_new else (existing, candidate)
+            chosen["post_cutoff_information"] = bool(
+                chosen["post_cutoff_information"] or other["post_cutoff_information"]
+            )
+            if not chosen["post_cutoff_event_note"]:
+                chosen["post_cutoff_event_note"] = other["post_cutoff_event_note"]
+            by_isin[clean_isin] = chosen
 
     return list(by_isin.values())
 
@@ -209,56 +215,50 @@ def evaluate_missed_mover_recall(
     pending_items: list[PendingItem] | None = None,
     list_issued_at_ist: str | None = None,
     market_open_hhmm: str = NSE_BSE_REGULAR_OPEN_HHMM,
+    require_verified_issuance: bool = False,
 ) -> MissedMoverRecallReport:
     """
     SOP-17: Compute independent Top-20 gainers & Top-20 losers recall (Headline vs Expanded)
     and secondary diagnostics (|move| >= 5%, RVOL20 >= 3).
     """
-    eligible = _build_deduplicated_movers(market_entries)
+    # Scheduled calls require an independently verified publication time. A
+    # frozen queue, calendar cutoff or decision default cannot substitute for it.
+    # The legacy direct interface accepts a caller-attested pre-open cohort.
+    issued = datetime.fromisoformat(list_issued_at_ist) if list_issued_at_ist else None
+    opening = datetime.fromisoformat(f"{session_date}T{market_open_hhmm}+05:30")
+    list_is_late = bool(issued and (issued if issued.tzinfo else issued.replace(tzinfo=IST)) >= opening)
+    verified = issued is not None and issued.utcoffset() is not None and not list_is_late
+    available = verified or not require_verified_issuance
+    current = [m for m in market_entries if m.signal_bar.session_date == session_date]
+    eligible = _build_deduplicated_movers(current)
 
-    # Index pre-open eligible decisions by ISIN
-    headline_bullish_isins: dict[str, list[str]] = {}
-    headline_bearish_isins: dict[str, list[str]] = {}
-    expanded_isins: dict[str, list[str]] = {}
-    late_excluded = 0
-
+    headline = {}
+    expanded = {}
+    other = {}
+    late_excluded = unverified = frozen = 0
     for dec in assessed_decisions:
-        if not _is_pre_open_eligible(
-            dec,
-            session_date=session_date,
-            list_issued_at_ist=list_issued_at_ist,
-            market_open_hhmm=market_open_hhmm,
-        ):
+        isin = dec.security.isin.strip().upper()
+        if dec.cohort == CohortType.FROZEN_UNISSUED:
+            frozen += 1
+            continue
+        if not _is_pre_open_eligible(dec, session_date=session_date, list_issued_at_ist=list_issued_at_ist,
+                                     market_open_hhmm=market_open_hhmm):
             late_excluded += 1
             continue
-
-        isin_key = dec.security.isin.strip().upper()
-        if dec.bucket in (
-            DecisionBucket.HEADLINE,
-            DecisionBucket.FLAGGED,
-            DecisionBucket.DEVELOPING_RESTRICTION,
-        ):
-            expanded_isins.setdefault(isin_key, []).append(dec.decision_id)
-
+        if not available:
+            unverified += 1
+            continue
+        key = (isin, dec.direction)
         if dec.bucket == DecisionBucket.HEADLINE:
-            if dec.direction == Direction.BULLISH:
-                headline_bullish_isins.setdefault(isin_key, []).append(dec.decision_id)
-            elif dec.direction == Direction.BEARISH:
-                headline_bearish_isins.setdefault(isin_key, []).append(dec.decision_id)
+            headline.setdefault(key, []).append(dec.decision_id)
+        if dec.bucket in (DecisionBucket.HEADLINE, DecisionBucket.FLAGGED):
+            expanded.setdefault(key, []).append(dec.decision_id)
+        else:
+            other.setdefault(isin, []).append(dec.decision_id)
 
-    # Include pre-open consequential Pending items in Expanded Recall
-    list_is_late = False
-    if list_issued_at_ist:
-        issued_dt = datetime.fromisoformat(list_issued_at_ist)
-        if issued_dt.tzinfo is None:
-            issued_dt = issued_dt.replace(tzinfo=IST)
-        open_dt = datetime.fromisoformat(f"{session_date}T{market_open_hhmm}+05:30")
-        list_is_late = issued_dt >= open_dt
-
-    if not list_is_late:
-        for pend in (pending_items or []):
-            isin_key = pend.security.isin.strip().upper()
-            expanded_isins.setdefault(isin_key, []).append(pend.decision_id)
+    # A record hit is not a published, correct-direction forecast.
+    for pend in pending_items or ():
+        other.setdefault(pend.security.isin.strip().upper(), []).append(pend.decision_id)
 
     # Sort positive gainers (> 0) and negative losers (< 0) independently
     positives = sorted(
@@ -275,13 +275,14 @@ def evaluate_missed_mover_recall(
         side: Literal["Gainer", "Loser"],
     ) -> list[RankedMover]:
         ranked: list[RankedMover] = []
-        head_map = headline_bullish_isins if side == "Gainer" else headline_bearish_isins
+        up, down = Direction.BULLISH, Direction.BEARISH
+        correct, opposite = (up, down) if side == "Gainer" else (down, up)
         for idx, m in enumerate(subset, start=1):
             isin_k = str(m["isin"])
             ret_val = float(m["return_pct"])
             rvol_val = float(m["rvol20"]) if m["rvol20"] is not None else None
-            h_ids = head_map.get(isin_k, [])
-            e_ids = expanded_isins.get(isin_k, [])
+            h_ids = headline.get((isin_k, correct), [])
+            e_ids = expanded.get((isin_k, correct), [])
             all_ids = list(dict.fromkeys(h_ids + e_ids))
             ranked.append(
                 RankedMover(
@@ -300,9 +301,12 @@ def evaluate_missed_mover_recall(
                     rvol20_ge_3=(rvol_val is not None and rvol_val >= 3.0),
                     post_cutoff_information=bool(m["post_cutoff_information"]),
                     post_cutoff_event_note=str(m["post_cutoff_event_note"]),
-                    captured_headline=(len(h_ids) > 0),
-                    captured_expanded=(len(e_ids) > 0),
+                    captured_headline=bool(h_ids) if available else None,
+                    captured_expanded=bool(e_ids) if available else None,
                     matched_decision_ids=all_ids,
+                    wrong_direction_ids=expanded.get((isin_k, opposite), []),
+                    uncertain_direction_ids=expanded.get((isin_k, Direction.UNCERTAIN), []),
+                    other_record_ids=other.get(isin_k, []),
                 )
             )
         return ranked
@@ -319,13 +323,16 @@ def evaluate_missed_mover_recall(
         e_hits = sum(1 for x in items if x.captured_expanded)
         h_pct, h_disp = _format_recall(h_hits, denom)
         e_pct, e_disp = _format_recall(e_hits, denom)
+        if not available:
+            h_pct = e_pct = None
+            h_disp = e_disp = "N/A (pre-open publication unverified)"
         return RecallMetricSummary(
             label=label,
             denominator=denom,
-            headline_hits=h_hits,
+            headline_hits=h_hits if available else None,
             headline_recall_pct=h_pct,
             headline_recall_display=h_disp,
-            expanded_hits=e_hits,
+            expanded_hits=e_hits if available else None,
             expanded_recall_pct=e_pct,
             expanded_recall_display=e_disp,
         )
@@ -366,7 +373,7 @@ def evaluate_missed_mover_recall(
             post_cutoff_event_note=x.post_cutoff_event_note,
         )
         for x in top20_gainers
-        if not x.captured_expanded
+        if available and not x.captured_expanded and not x.wrong_direction_ids and not x.uncertain_direction_ids
     ]
     missed_losers = [
         MissedMoverCandidate(
@@ -384,12 +391,20 @@ def evaluate_missed_mover_recall(
             post_cutoff_event_note=x.post_cutoff_event_note,
         )
         for x in top20_losers
-        if not x.captured_expanded
+        if available and not x.captured_expanded and not x.wrong_direction_ids and not x.uncertain_direction_ids
     ]
 
     notes: list[str] = [
         "SOP-17: Post-cutoff intraday movers remain inside the Top-20 denominator and are flagged for SOP-18 attribution."
     ]
+    if not available:
+        notes.append("Independent mover analysis only. Unverified pre-open issuance prevents recall and omission claims.")
+    elif not verified:
+        notes.append("Diagnostic only. The supplied cohort has no verified pre-open publication time.")
+    if frozen:
+        notes.append(f"{frozen} frozen but unissued records excluded.")
+    if len(current) < len(market_entries):
+        notes.append(f"{len(market_entries) - len(current)} entries excluded for a different signal session.")
     if late_excluded > 0 or list_is_late:
         notes.append(
             f"SOP-17: {late_excluded} late-issued decision(s) excluded from pre-open recall credit (early cutoff alone never qualifies a late-issued list)."
@@ -409,5 +424,8 @@ def evaluate_missed_mover_recall(
         missed_top20_gainers=missed_gainers,
         missed_top20_losers=missed_losers,
         late_issued_excluded_count=late_excluded,
+        recall_available=verified,
+        unverified_issuance_count=unverified,
+        frozen_unissued_count=frozen,
         notes=notes,
     )

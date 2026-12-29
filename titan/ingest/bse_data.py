@@ -761,6 +761,29 @@ def reconcile_late_prefix(forward, returning, target):
     return final
 
 
+def _same_announcement_page(original, observed):
+    """Compare ordered disclosures on an unchanged-count traversal.
+
+    Page/display counters and calculated display lag can vary. Keep all fields
+    in the raw files and compare the source facts, including attachment metadata.
+    """
+    fields = (
+        "NEWSID", "BSENEWSID", "RECORDID", "XML_NAME", "SCRIP_CD", "SLONGNAME",
+        "NEWS_DT", "DT_TM", "DissemDT", "News_submission_dt", "CRITICALNEWS",
+        "NEWSSUB", "HEADLINE", "MORE", "CATEGORYNAME", "SUBCATNAME",
+        "ANNOUNCEMENT_TYPE", "AGENDA_ID", "QUARTER_ID", "ATTACHMENTNAME",
+        "Fld_Attachsize", "FILESTATUS", "PDFFLAG", "INVESTOR_PRESENTATION",
+        "AUDIO_VIDEO_FILE",
+    )
+    def facts(row):
+        return {key: row[key] for key in fields if key in row}
+
+    return len(original) == len(observed) and all(
+        isinstance(right, dict) and facts(left) == facts(right)
+        for left, right in zip(original, observed)
+    )
+
+
 def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any]) -> list[dict[str, Any]]:
     result["requests"] = []
 
@@ -852,8 +875,17 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
         return final
     if pages == 1:
         check = fetch(1, "ann_page_001_recheck")
-    stable = [x["NEWSID"] for x in check["Table"]] == [x["NEWSID"] for x in rows]
+        returning = [(expected, check["Table"])]
+    # The pivot is visited only once. Compare every already-observed return
+    # page, even when ROWCNT and page-one identifiers have stayed constant.
+    stable = len(returning) == len(forward) and all(
+        _same_announcement_page(original, observed)
+        for (_, original), (_, observed) in zip(forward, reversed(returning))
+    )
     allrows = list(unique.values())
+    if len({str(row["NEWSID"]).strip().casefold() for row in allrows}) != len(allrows):
+        result.update(pagination_stable=False, unique_ids=False)
+        raise ValueError("Duplicate normalized announcement identity")
     dates_ok = all(str(x["NEWS_DT"])[:10] == target for x in allrows)
     result.update(pagination_stable=stable, unique_ids=True, record_dates_match=dates_ok)
     if len(allrows) != expected:
@@ -886,7 +918,7 @@ def announcement_pages(
             field.press("Tab")
         rows = announcement_day(page, day.isoformat(), dest, daily)
         for row in rows:
-            news_id = str(row["NEWSID"])
+            news_id = str(row["NEWSID"]).strip().casefold()
             if news_id in seen:
                 raise ValueError(f"NEWSID repeated across BSE dates: {news_id}")
             seen.add(news_id)

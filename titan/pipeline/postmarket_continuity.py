@@ -27,7 +27,7 @@ def parse(raw):
     return json.loads(raw, object_pairs_hook=object_pairs)
 
 
-def morning(folder, storage, history, session, cutoff):
+def morning(folder, storage, history, session, cutoff, *, worker_pin=None):
     """Require the actual indexed morning freeze AND the matching synced publication."""
     from titan.pipeline.reviewer_input import validate
     proof = parse((folder / "sop_v3_publication_receipt.json").read_bytes())
@@ -55,6 +55,12 @@ def morning(folder, storage, history, session, cutoff):
     recall = parse((folder / "sop_v3_recall_summary.json").read_bytes())
     require(canonical_hash(doc) == proof["revision_sha256"] and
             canonical_hash(recall) == proof["handoff"]["recall_sha256"])
+    require(canonical_hash(parse((folder / "sop_v3_publication_receipt.json").read_bytes()))
+            == canonical_hash(proof))
+    # A missing worker proof is a separate hold. Do not invalidate or replace
+    # the verified parent, or infer a worker from a date and folder listing.
+    if worker_pin is not None and isinstance(proof.get("filing_evidence"), dict):
+        worker_pin.update(proof["filing_evidence"])
     return doc, recall, sha256(data).hexdigest()
 
 
@@ -88,23 +94,60 @@ def worker_record(raw, digest_hash, doc, cutoff):
                 prepared=row["prepared"], counts=row["counts"], by_decision=values)
 
 
-def latest_worker(client, doc, digest_hash, cutoff):
+def latest_worker(client, doc, digest_hash, cutoff, *, pin=None):
+    """Replay the named morning worker once, including its capture and status.
+
+    A different same-day receipt is neither evidence of this worker nor a
+    reason to discard a uniquely pinned one. No fallback to loose receipts.
+    """
+    if not pin or not pin.get("worker", {}).get("research_file"):
+        return dict(status="UNVERIFIED", reason="NO_WORKER_RECEIPT")
+    from titan.ingest import filing_archive as archive
+    from titan.pipeline.filing_publication import result, scope
+
+    run = doc["run_metadata"]
+    day = cutoff.astimezone(IST).date().isoformat()
+    require(run["mode"] == "MORNING_SCAN" and run["session_date"] == day
+            and run["is_trading_day"] is True and pin["status"] == "VERIFIED_FILING_INPUTS"
+            and pin["source_digest_sha256"] == digest_hash and pin["run_id"] == run["run_id"]
+            and pin["trade_clearance"] is pin["forecast_credit"] is pin["assessment_complete"] is False)
+    expected = scope(doc)
+    listed = sum(bool(v) for v in expected.values())
+    require(pin["scope_sha256"] == archive.checksum(archive.pack(expected))
+            and re.fullmatch(r"[a-f0-9]{64}", pin["inventory_sha256"])
+            and (pin["notices"], pin["listed"], pin["inline_only"])
+            == (len(expected), listed, len(expected) - listed))
+    worker = pin["worker"]
+    ref = dict(status=worker["status_file"], status_hash=worker["status_sha256"],
+               research=worker["research_file"], research_hash=worker["research"]["sha256"],
+               digest=digest_hash)
+    stamp = day.replace("-", "")
+    require(re.fullmatch("status-" + stamp + r"[0-9]{12}[.]json", ref["status"])
+            and re.fullmatch("research-" + stamp + r"T[0-9]{12}-[a-f0-9]{64}[.]json", ref["research"]))
     folder = client.root_folder_id
     for part in ("filing_evidence", "bse_v1"):
         matches = [v["id"] for v in client.list_folders(folder) if v["name"] == part]
         require(len(matches) == 1)
         folder = matches[0]
-    pattern = "research-" + cutoff.astimezone(IST).strftime("%Y%m%d") + r"T[0-9]{12}-([0-9a-f]{64})[.]json"
-    matches = [i for i in client.list_files(folder) if re.fullmatch(pattern, i["name"])]
-    if not matches:
-        return dict(status="UNVERIFIED", reason="NO_WORKER_RECEIPT")
-    if len(matches) != 1:
-        return dict(status="UNVERIFIED", reason="AMBIGUOUS_WORKER_RECEIPTS", matches=len(matches))
-    item = matches[0]
-    require(datetime.fromisoformat(item["modifiedTime"]) <= cutoff)
-    raw = client.download_bytes(item["id"])
-    require(sha256(raw).hexdigest() == item["sha256Checksum"] == re.fullmatch(pattern, item["name"])[1])
-    return worker_record(raw, digest_hash, doc, cutoff)
+    generated = datetime.fromisoformat(doc["generated_at_ist"])
+    stored = {}
+    for name in (ref["status"], ref["status"].replace("status-", "plan-", 1), ref["research"]):
+        item = client.find_file(folder, name, require_unique=True)
+        require(item and generated <= datetime.fromisoformat(item["modifiedTime"]) <= cutoff)
+        stored[name] = item
+    require(len({v["id"] for v in stored.values()}) == len(stored))
+    # Reuse the publisher's identity, checksum, timing, capture, transport
+    # and exact queue checks. Compare the entire result with the saved pin.
+    status_id = stored[ref["status"]]["id"]
+    status_raw = client.download_bytes(status_id)
+
+    def read(ident):
+        return status_raw if ident == status_id else client.download_bytes(ident)
+
+    checked = result(SimpleNamespace(download_bytes=read), stored, ref, doc, expected,
+                     digest_hash, generated, cutoff)
+    require(canonical_hash(checked) == canonical_hash(worker))
+    return dict(checked["research"], filing_status=parse(status_raw))
 
 
 def identify(row):
@@ -242,13 +285,14 @@ def prepare(folder, storage, history, staged, session, cutoff, run_id):
     doc = recall = worker = None
     if history is not None:
         try:
-            doc, recall, digest_hash = morning(folder, storage, history, session, cutoff)
+            pin = {}
+            doc, recall, digest_hash = morning(folder, storage, history, session, cutoff, worker_pin=pin)
         except Exception as exc:
             LOG.warning("Morning publication held: %s", type(exc).__name__)
         else:
             # A missing worker must not invalidate a separately verified morning parent.
             try:
-                worker = latest_worker(storage.client, doc, digest_hash, cutoff)
+                worker = latest_worker(storage.client, doc, digest_hash, cutoff, pin=pin)
             except Exception as exc:
                 LOG.warning("Worker receipt held: %s", type(exc).__name__)
                 worker = dict(status="UNVERIFIED", reason="WORKER_VERIFICATION_FAILED",
