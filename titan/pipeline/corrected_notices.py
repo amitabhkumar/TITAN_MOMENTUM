@@ -22,6 +22,7 @@ from titan.pipeline.review_contract import parse
 PREFIX = "sop_v3_corrected_notices_"
 VERSION = "TITAN_CORRECTED_NOTICES_1"
 EXTENSION = "TITAN_CORRECTED_NOTICES_2"
+COMPLEMENT = "TITAN_CORRECTED_NOTICES_3"
 UI = "https://www.bseindia.com/corporates/ann.html"
 API = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
 GOOD = "VALIDATED_DATED_RECORDS"
@@ -94,7 +95,7 @@ def revision(client, folder, day, cutoff):
         if p["day"] != day:
             continue
         require(set(p) == set(FLAGS) | set(ORIGINAL) | {"version", "day", "recorded", "supersedes"}
-                and p["version"] in (VERSION, EXTENSION) and p["scope"] == FLAGS["scope"]
+                and p["version"] in (VERSION, EXTENSION, COMPLEMENT) and p["scope"] == FLAGS["scope"]
                 and p["forecast_credit"] is p["trade_clearance"] is p["publishable"] is False
                 and all(re.fullmatch(HASH, p[k]) for k in ("collector_sha256", "receipt_sha256"))
                 and (p["supersedes"] is None or re.fullmatch(HASH, p["supersedes"]))
@@ -114,14 +115,16 @@ def revision(client, folder, day, cutoff):
         head = entries[head]["supersedes"]
     sources = []
     for pin in reversed(ordered):
-        if pin["version"] == EXTENSION:
+        if pin["version"] in (EXTENSION, COMPLEMENT):
             require(0 < len(sources) < 4 and all(
                 pin[k] != earlier[k] for earlier in sources
                 for k in ("execution", "folder_id", "receipt_id", "receipt_sha256")
             ), "UNLINKED_OR_DUPLICATE_SOURCE")
         elif sources:
             require(all(pin[k] == sources[-1][k] for k in ORIGINAL), "CHANGED_ORIGINAL")
-            sources[-1] = dict(pin, first_recorded=sources[-1]["first_recorded"])
+            # A same-source annotation cannot change that source's merge policy.
+            sources[-1] = dict(pin, first_recorded=sources[-1]["first_recorded"],
+                               version=sources[-1]["version"])
             continue
         sources.append(dict(pin, first_recorded=stamp(pin["recorded"])))
     return dict(sources[-1], preceding=sources[:-1])
@@ -163,6 +166,9 @@ def original(client, folders, pin):
             and plan["start"] == receipt["start"] and all(plan[k] is False and receipt[k] is False
                                                            for k in INACTIVE),
             "PLAN_SCOPE")
+    if pin.get("version") == COMPLEMENT:
+        require("reader_sha256" in plan and re.fullmatch(HASH, plan["reader_sha256"]),
+                "READER_ID")
     times["saved"] = stamp(files["Capture.zip"]["createdTime"])
     return receipt, binaries["Capture.zip"], times
 
@@ -365,35 +371,81 @@ def compare(seen, live, gaps):
     return sorted(carry, key=lambda v: (v["news_dt"], v["news_id"])), matched
 
 
+def check_partial_receipt(receipt, rows, totals, end, skipped, complement):
+    """Recompute every observation. A later partial also needs its pinned reader attestation."""
+    proof = receipt["verification"]
+    require(receipt["status"] == "INCOMPLETE" and proof["collector_status"] == "FAILED"
+            and proof["browser_timeout"] is False and type(proof["child_exit"]) is int
+            and proof["child_exit"] == 0 and rows and not skipped, "UNSUPPORTED_PARTIAL")
+    if complement:
+        expected = dict(status="PARTIAL_OBSERVATIONS", observations=len(rows),
+                        pages=len(totals), capture_end=end.isoformat(), unresolved_links=0,
+                        coverage_complete=False, publishable=False)
+        require(identity(receipt.get("reader_verification")) == identity(expected),
+                "READER_MISMATCH")
+
+
 def reconcile_sources(client, folders, pin):
-    """Reopen the chain and require an exact, additive successor, never a smaller replacement."""
+    """Reopen all originals. Only explicit v3 complements allow a partial non-superset."""
     history = []
     prior = {}
     prior_time = None
-    for part in [*pin["preceding"], pin]:
+    chain_parts = [*pin["preceding"], pin]
+    mixed = any(part["version"] == COMPLEMENT for part in chain_parts)
+    combined_totals, captures = [], set()
+    for part in chain_parts:
         receipt, raw, times = original(client, folders, part)
         require(prior_time is None or prior_time <= stamp(receipt["start"]), "REPLAYED_ORIGINAL")
         rows, totals, end, skipped = observations(receipt, unpack(raw, receipt), times)
+        observed = len(rows)
+        overlap = prior.keys() & rows.keys()
+        complement = part["version"] == COMPLEMENT
+        if mixed:
+            # The first source may predate reader attestations. Every capture is still
+            # independently checked against its own immutable receipt, archive and events.
+            capture = receipt["verified"]["Capture.zip"]["sha256"]
+            require(capture not in captures, "DUPLICATE_CAPTURE")
+            captures.add(capture)
+            if complement or receipt["status"] != GOOD:
+                check_partial_receipt(receipt, rows, totals, end, skipped, complement)
+            if complement:
+                require(history and history[-1]["status"] == "INCOMPLETE", "PARTIAL_AFTER_COMPLETE")
+                require(rows.keys() - prior.keys(), "NO_PROGRESS")
+            combined_totals.extend(totals)
+            for key, row in rows.items():
+                row["capture_pointers"] = [*prior.get(key, {}).get("capture_pointers", ()), part["sha256"]]
         if history:
-            require(not skipped and prior.keys() <= rows.keys(), "LOST_ORIGINAL")
-            for key, earlier in prior.items():
-                latest = rows[key]
+            if not complement:
+                require(not skipped and prior.keys() <= rows.keys(), "LOST_ORIGINAL")
+            for key in overlap:
+                earlier, latest = prior[key], rows[key]
                 require(all(earlier.get(k) == latest.get(k) for k in (
                     "news_id", "news_dt", "scrip_code", "subject", "category",
                     "company_name", "exchange_summary", "attachment", "material_sha256"
                 )), "CORRECTION_CONFLICT")
+                if mixed:
+                    require(earlier.get("attachment_url") == latest.get("attachment_url"),
+                            "CORRECTION_CONFLICT")
                 latest["first_observed_in_chain"] = earlier.get(
                     "first_observed_in_chain", earlier["observed_at"])
                 latest["first_page_sha256"] = earlier.get("first_page_sha256", earlier["page_sha256"])
+            if complement:
+                rows = {**prior, **rows}
             require(receipt["status"] == GOOD or
                     (history[-1]["status"] != GOOD and len(rows) > len(prior)), "NO_PROGRESS")
         history.append(dict(sha256=part["sha256"], pointer_id=part["file_id"],
                             receipt_id=part["receipt_id"], receipt_sha256=part["receipt_sha256"],
                             available=part["observed"].isoformat(), execution=part["execution"],
-                            observed=len(rows), status=receipt["status"], retained=len(prior),
+                            observed=observed, status=receipt["status"], retained=len(prior),
                             added=len(rows)-len(prior), captured_through=end.isoformat()))
+        if mixed:
+            history[-1].update(version=part["version"], folder_id=part["folder_id"],
+                               collector_sha256=part["collector_sha256"],
+                               reader_sha256=receipt.get("reader_sha256"),
+                               original_files=receipt["verified"], reported_totals=totals,
+                               overlap=len(overlap), combined=len(rows))
         prior, prior_time = rows, part["observed"]
-    return receipt, rows, totals, end, skipped, history
+    return receipt, rows, combined_totals if mixed else totals, end, skipped, history
 
 
 def load(client, cutoff, day, live_rows):

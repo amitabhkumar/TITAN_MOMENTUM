@@ -603,10 +603,42 @@ def announcement_ui_response(
             meta["after_dom"] = snapshot
 
 
+def _defer_count_decision(result, n, backward, count, expected):
+    """Preserve bounded in-flight pages for independent evidence review.
+
+    A counter alone cannot reopen a stopped traversal. Require the normal UI
+    receipt chain through this exact observation. Never extend the turn, add a
+    request, lower the target, or bypass the final byte/position checks.
+    """
+    receipts = result.get("requests", [])
+    if result.get("first_page_rows") != 50 or not receipts:
+        raise ValueError("Unverified announcement ROWCNT change")
+    pages = (expected + 49) // 50
+    if (pages < 3 or len(receipts) != (2*pages-n if backward else n)
+            or not 1 <= n <= pages or (backward and n == pages)):
+        raise ValueError("Invalid announcement ROWCNT traversal")
+    counts = []
+    for i, rec in enumerate(receipts):
+        number = i+1 if i < pages else 2*pages-i-1
+        total = rec.get("official_rows")
+        if (rec.get("page_number") != number or rec.get("backward") is not (i >= pages)
+                or rec.get("http_status") != 200 or not rec.get("retrieved_at")
+                or not rec.get("file") or not re.fullmatch(r"[a-f0-9]{64}", str(rec.get("sha256")))
+                or type(total) is not int or not 0 < total <= 50000 or (total + 49)//50 != pages):
+            raise ValueError("Unbounded or unverified announcement ROWCNT")
+        counts.append(total)
+    if counts[-1] != count or max(counts[:-1]) != expected or max(counts)-min(counts) >= 50:
+        raise ValueError("Inconsistent announcement ROWCNT evidence")
+    result.setdefault("deferred_count_at", len(receipts))
+    result["expected_rows"] = max(counts)
+
+
 def observe_announcement_count(result, n, backward, count, expected):
     """Keep the highest official total until all displaced pages can be checked."""
     if count == expected:
         return
+    if "deferred_count_at" in result:
+        return _defer_count_decision(result, n, backward, count, expected)
     if (not backward and 1 < n < (expected + 49) // 50 and result.get("first_page_rows") == 50
             and count == expected - 1 and count > 100
             and (count - 1) // 50 == (expected - 1) // 50
@@ -638,7 +670,7 @@ def observe_announcement_count(result, n, backward, count, expected):
                     dict(page=n, backward=False, before=expected, observed=count)
                 )
                 return
-            raise ValueError("Initial announcement lag did not recover")
+            return _defer_count_decision(result, n, backward, count, expected)
         separated = (backward and not previous.get("backward")) or (
             n < previous["page"] - 1 if backward else n > previous["page"] + 1
         )
@@ -656,7 +688,7 @@ def observe_announcement_count(result, n, backward, count, expected):
             )
             return
         if not earlier or count < expected:
-            raise ValueError("Announcement ROWCNT changed again during verification")
+            return _defer_count_decision(result, n, backward, count, expected)
     # Retain rolling growth on the existing return traversal. A new count
     # never extends navigation or certifies its own prefix.
     width = result.get("first_page_rows")
@@ -664,7 +696,7 @@ def observe_announcement_count(result, n, backward, count, expected):
             or (backward and "return_increase_at" in result and "lower_count" in result)
             or count - result.get("initial_rows", expected) >= width
             or (count - 1) // width != (expected - 1) // width):
-        raise ValueError(f"Announcement ROWCNT changed from {expected} to {count} on page {n}")
+        return _defer_count_decision(result, n, backward, count, expected)
     if backward:
         result.setdefault("return_increase_at", n)
         result.setdefault("return_growth_pages", []).append(n)
@@ -929,6 +961,83 @@ def _verify_changing_prefix(forward, returning, target, receipts, total, *, init
     return _announcement_positions(observed[:pages], observed[pages-1:][::-1], target, total)
 
 
+def _verify_deferred_pages(dest, target, result, batches):
+    """Reopen the retained UI evidence independently of the counter state.
+
+    Use the recorded totals at each exact visit. A complete stable return
+    must reproduce every prior fact at its displaced position. If the return
+    itself moved, require corroborated totals and a fully observed order.
+    The turning page still has only one observation.
+    """
+    from titan.pipeline.review_contract import parse
+
+    def original(ref, expected):
+        path = dest / expected
+        if (ref.get("file") != expected or path.is_symlink() or not path.is_file()
+                or not 0 < path.stat().st_size == ref.get("bytes") <= MAX_BYTES):
+            raise ValueError("Missing or invalid announcement evidence")
+        raw = path.read_bytes()
+        if fingerprint(raw) != {"bytes": ref["bytes"], "sha256": ref.get("sha256")}:
+            raise ValueError("Changed announcement evidence")
+        return parse(raw)
+
+    total, receipts = result["expected_rows"], result["requests"]
+    pages = (total + 49)//50
+    if pages < 3 or len(receipts) != 2*pages-1 or len(batches) != len(receipts):
+        raise ValueError("Incomplete announcement page evidence")
+    date_arg = target.replace("-", "")
+    ui = ROOT + SOURCES["announcements"][0]
+    observed, prior = [], None
+    for i, (rec, batch) in enumerate(zip(receipts, batches)):
+        backward = i >= pages
+        n = 2*pages-i-1 if backward else i+1
+        name = target + ("_ann_recheck_" if backward else "_ann_page_") + f"{n:03d}"
+        base, _, query = rec["url"].partition("?")
+        when = datetime.fromisoformat(rec["retrieved_at"])
+        if (base != "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+                or "#" in rec["url"] or rec["page_number"] != n or rec["backward"] is not backward
+                or rec["http_status"] != 200 or when.utcoffset() is None or when > datetime.now(IST)
+                or (prior is not None and when <= prior)
+                or parse_qs(query, keep_blank_values=True, strict_parsing=True) != dict(
+                    pageno=[str(n)], strCat=["-1"], strPrevDate=[date_arg], strScrip=[""],
+                    strSearch=["P"], strToDate=[date_arg], strType=["C"], subcategory=["-1"])):
+            raise ValueError("Invalid announcement origin, order or time")
+        prior = when
+        dom = original(rec["after_dom"], name+"_after_dom.json")
+        if dom["url"] not in (ui, ui.removesuffix(".html")) or page_blocked(dom["text"]):
+            raise ValueError("Unverified announcement page")
+        document = original(rec, name+".json")
+        counter, = document["Table1"]
+        count = rec["official_rows"]
+        if (type(count) is not int or not 0 < count <= total <= 50000 or (count+49)//50 != pages
+                or str(counter["ROWCNT"]) != str(count) or document["Table"] != batch
+                or len(batch) != min(50, count-50*(n-1))):
+            raise ValueError("Inconsistent announcement page or count")
+        for row in batch:
+            stamp = datetime.fromisoformat(str(row.get("DissemDT") or ""))
+            if (not re.fullmatch(r"[a-z0-9_-]{1,100}", str(row.get("NEWSID") or "").strip().lower())
+                    or stamp.tzinfo is not None or stamp.replace(tzinfo=IST) > when):
+                raise ValueError("Invalid announcement identity or observation time")
+        observed.append((count, batch))
+    counts = [c for c, _ in observed]
+    forward, returning = observed[:pages], observed[pages-1:][::-1]
+    if (counts[-3:] != [total]*3 or total-min(counts) >= 50
+            or counts[pages-1] != max(counts[:pages])):
+        raise ValueError("Unconfirmed announcement pivot or final total")
+    stable = all(c == total for c, _ in returning)
+    # A new total during a shifting return must have appeared on at least
+    # two different pages. A lone observation cannot define a new prefix.
+    if not stable:
+        prior_counts = set(counts[:pages])
+        for c in set(counts[pages:]) - prior_counts:
+            if counts[pages:].count(c) < 2:
+                raise ValueError("Uncorroborated announcement return")
+    final = _announcement_positions(forward, returning, target, total)
+    if stable and not _same_announcement_page(final, [r for _, page in returning for r in page]):
+        raise ValueError("Independent announcement return disagrees")
+    return final, stable, counts
+
+
 def _announcement_positions(forward, returning, target, total):
     """Require an original observation at every position and match all overlaps."""
     slots = [None] * total
@@ -1051,6 +1160,16 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
         returning.append((result["expected_rows"], check["Table"]))
     lower = result.get("lower_count")
     late = result.get("return_increase_at")
+    if "deferred_count_at" in result:
+        batches = [batch for _, batch in forward + returning[1:]]
+        final, stable, counts = _verify_deferred_pages(dest, target, result, batches)
+        write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(final, ensure_ascii=False).encode())
+        result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
+                      pagination_stable=False, unique_ids=True, record_dates_match=True,
+                      reconciliation="Original page bytes and all displaced source positions verified",
+                      complete_stable_return=stable, observed_counts=counts, mixed_count_verified=True,
+                      prefix_count=len(final)-expected, boundary_overlaps=duplicate_count, duplicate_records=0)
+        return final
     initial_lag = bool(lower and result.get("additional_reversals") and "initial_rows" not in result)
     rolling = len(result.get("return_growth_pages", [])) > 1
     if initial_lag or rolling or (forward[-1][0] > expected and (lower or late)):
