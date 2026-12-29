@@ -961,6 +961,68 @@ def _verify_changing_prefix(forward, returning, target, receipts, total, *, init
     return _announcement_positions(observed[:pages], observed[pages-1:][::-1], target, total)
 
 
+def _verify_single_lag(final, counts, receipts, forward):
+    """Prove a single new publication over a stale block on the return.
+
+    Called only after reopening each page and checking every displaced
+    position and all repeated facts. A count that merely appeared three
+    times is insufficient. Anchor the late row to both acquisition clocks,
+    then independently reproduce the entire affected interior from the
+    outward leg, including the slots skipped at the change boundaries.
+    """
+    total = len(final)
+    if total not in counts or counts[-2:] != [total, total]:
+        raise ValueError("Unconfirmed final announcement total")
+    first = counts.index(total)
+    # The three preceding return observations must establish exactly one
+    # fewer row. Then require one or more independent high pages, exactly
+    # one trailing lag block, and fresh confirmations on pages two and one.
+    before = total - 1
+    if (first < len(forward) + 3 or counts[first-3:first] != [before]*3
+            or first >= len(counts)-3 or counts[-3] != before):
+        raise ValueError("Missing independent announcement count anchors")
+    lag = counts.index(before, first)
+    if (any(c != total for c in counts[first:lag])
+            or any(c != before for c in counts[lag:-2])):
+        raise ValueError("Ambiguous announcement count recurrence")
+
+    def observed(i):
+        return datetime.fromisoformat(receipts[i]["retrieved_at"])
+
+    def published(row):
+        return datetime.fromisoformat(row["DissemDT"]).replace(tzinfo=IST)
+
+    newest = published(final[0])
+    # Both exchange clocks must place the same item inside the same interval.
+    secondary = datetime.fromisoformat(final[0]["NEWS_DT"])
+    if (secondary.tzinfo is not None or not observed(first-1) < newest <= observed(first)
+            or not observed(first-1) < secondary.replace(tzinfo=IST) <= observed(first)):
+        raise ValueError("Unconfirmed announcement publication interval")
+    for i, count in enumerate(counts):
+        if published(final[total-count]) > observed(i):
+            raise ValueError("Announcement prefix unavailable at reported count")
+
+    # Boundaries can skip a position even when no repeated identifier
+    # conflicts. Demand an outward witness for the whole affected range,
+    # including every older row carried onto the final page one.
+    independent = set()
+    for i, (count, rows) in enumerate(forward):
+        start = 50*i + total-count
+        independent.update(range(start, start+len(rows)))
+    left = total - counts[0]
+    right = receipts[first-1]["page_number"]*50 + 1
+    if not 0 < left < 50 or not all(i in independent for i in range(left, right)):
+        raise ValueError("Missing independent announcement boundary evidence")
+
+    return dict(method="One added disclosure with an independently verified return lag",
+                high_pages=[r["page_number"] for c, r in zip(counts, receipts) if c == total],
+                lag_pages=[r["page_number"] for r in receipts[lag:-2]],
+                previous_count=before, final_count=total, announcement=final[0]["NEWSID"],
+                published_at=newest.isoformat(), previous_observation=observed(first-1).isoformat(),
+                first_high_observation=observed(first).isoformat(),
+                outward_positions_checked=right-left)
+
+
 def _verify_deferred_pages(dest, target, result, batches):
     """Reopen the retained UI evidence independently of the counter state.
 
@@ -1023,8 +1085,7 @@ def _verify_deferred_pages(dest, target, result, batches):
         observed.append((count, batch))
     counts = [c for c, _ in observed]
     forward, returning = observed[:pages], observed[pages-1:][::-1]
-    if (counts[-3:] != [total]*3 or total-min(counts) >= 50
-            or counts[pages-1] != max(counts[:pages])):
+    if total-min(counts) >= 50 or counts[pages-1] != max(counts[:pages]):
         raise ValueError("Unconfirmed announcement pivot or final total")
     stable = all(c == total for c, _ in returning)
     # A new total during a shifting return must have appeared on at least
@@ -1037,6 +1098,8 @@ def _verify_deferred_pages(dest, target, result, batches):
     final = _announcement_positions(forward, returning, target, total)
     if stable and not _same_announcement_page(final, [r for _, page in returning for r in page]):
         raise ValueError("Independent announcement return disagrees")
+    if counts[-3:] != [total]*3:
+        result["return_lag_evidence"] = _verify_single_lag(final, counts, receipts, forward)
     return final, stable, counts
 
 
@@ -1329,16 +1392,62 @@ def select_deals(page, target, result):
         select = page.locator("#SelectDeal")
         select.select_option(value)
         market = page.locator("#checkId")
-        if market.count():
-            market.check()
+        if not market.count():
+            raise ValueError("Missing whole-market deal control")
+        market.check()
         fields = fill_dates(page, target)
         expected = date.fromisoformat(target).strftime("%d/%m/%Y")
-        if (select.input_value() != value or (market.count() and not market.is_checked())
-                or len(fields) != 2 or any(page.locator("#"+key).input_value() != expected for key in fields)):
+        if (select.input_value() != value or not market.is_checked()
+                or len(set(fields)) != 2 or len(fields) != 2
+                or any(page.locator("#"+key).input_value() != expected for key in fields)):
             raise ValueError("Unverified deal controls")
+        if result.get("access_errors"):
+            raise PermissionError("Deal access denied")
         result["date_controls_filled"] = fields
-        result["requested_controls"][value] = dict(day=target, fields=fields)
+        receipt = dict(day=target, fields=fields, all_market=True, submitted_at=now())
+        result["requested_controls"][value] = receipt
         submit(page)
+        receipt["settled_at"] = now()
+        if result.get("access_errors"):
+            raise PermissionError("Deal access denied")
+
+
+def _dated_deals(responses, dest, target, value, receipt):
+    """Bind one whole-market response to this submission, not a helper or a prior result."""
+    from titan.pipeline.review_contract import parse
+
+    day = date.fromisoformat(target).strftime("%d/%m/%Y")
+    start, end = (datetime.fromisoformat(receipt[k]) for k in ("submitted_at", "settled_at"))
+    if (receipt["day"] != target or receipt["all_market"] is not True
+            or start.utcoffset() is None or end.utcoffset() is None or not start <= end <= datetime.now(IST)):
+        raise ValueError("Missing deal submission evidence")
+    candidates = []
+    for item in responses:
+        base, _, query = item["url"].partition("?")
+        if base != "https://api.bseindia.com/BseIndiaAPI/api/BulkDealData_ng/w" or item["method"] == "OPTIONS":
+            continue
+        params = parse_qs(query, keep_blank_values=True, strict_parsing=True)
+        observed = datetime.fromisoformat(item["response_observed_at"])
+        if start <= observed <= end or value in params.get("DealType", []):
+            candidates.append((item, params, observed))
+    if len(candidates) != 1:
+        raise ValueError("Missing or ambiguous dated deal response")
+    item, params, observed = candidates[0]
+    if (item["http_status"] != 200 or item["method"] != "GET" or "#" in item["url"]
+            or params != dict(DealType=[value], sc_code=[""], FDate=[day], TDate=[day])
+            or not start <= observed <= datetime.fromisoformat(item["retrieved_at"]) <= end
+            or item.get("capture_error") or not re.fullmatch(r"response_[0-9]+[.]json", item["file"])):
+        raise ValueError("Unverified deal scope or clock")
+    path = dest / item["file"]
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_BYTES:
+        raise ValueError("Missing original deal response")
+    raw = path.read_bytes()
+    if fingerprint(raw) != {"bytes": item["bytes"], "sha256": item["sha256"]}:
+        raise ValueError("Changed deal response")
+    doc = parse(raw)
+    if not isinstance(doc, dict) or set(doc) != {"Table"} or not isinstance(doc["Table"], list):
+        raise ValueError("Invalid deal table")
+    return item, doc["Table"]
 
 
 def submit(page: Any) -> None:
@@ -1930,23 +2039,8 @@ def adapt(
         result["deal_types"] = []
         for value, label in [("1", "bulk"), ("2", "block")]:
             try:
-                candidates = [
-                    r
-                    for r in responses
-                    if "BulkDealData_ng/w" in r["url"]
-                    and parse_qs(urlparse(r["url"]).query).get("DealType") == [value]
-                    and r.get("http_status") == 200
-                ]
-                if not candidates:
-                    raise ValueError("Missing dated " + label + " response")
-                r = candidates[-1]
-                obj = safe_json_bytes((dest / r["file"]).read_bytes())
-                rows = obj.get("Table")
-                params = parse_qs(urlparse(r["url"]).query)
-                d = date.fromisoformat(target).strftime("%d/%m/%Y")
-                if params.get("FDate") != [d] or params.get("TDate") != [d]:
-                    raise ValueError("Deal date filter mismatch")
-                if rows in [None, []] and "Table" in obj:
+                r, rows = _dated_deals(responses, dest, target, value, result["requested_controls"][value])
+                if not rows:
                     result["deal_types"].append(
                         {
                             "type": label,

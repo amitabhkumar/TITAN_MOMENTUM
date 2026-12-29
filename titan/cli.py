@@ -715,15 +715,23 @@ def _run_formal_pipeline_job(
 
     # Validate late evidence separately. It can never satisfy a publication or trade gate.
     from titan.pipeline.late_research import load as load_late
-    late = load_late(drive_client, observed_cutoff, prior_folder=staging_dir.parent / "processed")
+    late = load_late(drive_client, observed_cutoff, prior_folder=staging_dir.parent / "processed",
+                     current=triage.pending_items if triage is not None else ())
     if late:
         if late["status"] == "HELD":
             completeness = ReportCompleteness.PRELIMINARY
             history_notes.append("Late research held. Retain the original open inventory for investigation.")
         else:
             for record in late["records"]:
+                follow = record["follow_up"]
+                if follow["conflicts"] or follow["unverified"] or follow["linked_questions"]:
+                    completeness = ReportCompleteness.PRELIMINARY
                 history_notes.append(f"Separate historical review {record['parent']} {record['sha256']}. "
                                      f"Open at review {len(record['open_items'])}. "
+                                     f"Separate unresolved legacy notes {len(follow['legacy_open'])}. "
+                                     f"Questions linked for review {follow['linked_questions']}. "
+                                     f"Source conflicts {follow['conflicts']}. "
+                                     f"Unverified matches {follow['unverified']}. "
                                      "No new issuance or forecast credit. Do not sum overlapping queues.")
 
     # Reconcile corrections before the report is frozen. Do not promote them to live coverage.

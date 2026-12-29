@@ -72,6 +72,72 @@ _RESEARCH = (
 )
 
 
+# A question guides document review. It cannot establish a fact or a prediction.
+_FOLLOW_UP = (
+    (r"\b(?:financial outlook|business (?:and financial )?outlook|revis\w* (?:the )?outlook|"
+     r"profit warning|guidance (?:revision|cut|update)|margin guidance|revised guidance|"
+     r"withdraw\w* .{0,10}guidance)\b",
+     "What changed versus the previous dated guidance? Check the period, scope, sales, margins, cash, one-offs and prior response.",
+     "A changed outlook can alter expected earnings even before price or volume responds."),
+    (r"\b(?:proposed acquisition|acquisition of|investment in|investment restructuring|"
+     r"preferential allotment|scheme of arrangement|disinvestment|demerger|equity infusion)\b",
+     "What transaction or financing is proposed or binding? Verify the target, earlier terms, consideration, approvals, dilution, control and funding.",
+     "Consideration, attribution, control and funding determine exposure."),
+    (r"\b(?:resignation|resigned|director appointment|auditor change)\b",
+     "Which officer, director or auditor changed? Check the role, acceptance, effective date, reason, replacement and conflicting notices.",
+     "Leadership, governance and reporting continuity may be affected."),
+    (r"(?:clarification|clarify).{0,100}(?:movement|spurt|price|volume|media)|"
+     r"(?:volume|price).{0,35}clarification",
+     "Which dated enquiry does the signed response address? What does the issuer confirm or deny and did it issue an amendment?",
+     "The response may change the interpretation of unusual activity."),
+    (r"\b(?:contracts? awarded|orders? (?:worth|for (?:the )?supply)|export orders?|"
+     r"letters? of (?:acceptance|award|intent)|work orders?|purchase orders?|bagging)\b",
+     "Is this a bid, acceptance or binding incremental award? Compare attributable value, taxes, duration and annual sales with prior disclosures.",
+     "Execution, timing and attribution determine the scale of the commitment."),
+)
+_WINDOW_CHECK = (
+    "Does the filing only restrict insider trading? Verify the reporting period, start year, reopening condition and any conflicting dates. Check for a separate result or binding decision.",
+    "A reference to results can describe the reopening condition. The underlying document may contain additional business.",
+)
+
+
+def _specific_review(metadata, broad, parts, default):
+    """Retain mixed disclosures and existing priority without inferring a result from a date."""
+    window = bool(re.search(r"\btrading window\b|\bwindow for (?:dealing|trading)", metadata))
+    topics = [(q, why) for pattern, q, why in _FOLLOW_UP if re.search(pattern, metadata)]
+    if not (window or topics):
+        return default
+    actions = [entry for entry in _RESEARCH if re.search(entry[0], metadata)]
+    # An independently signalled authority action, reported result or financing
+    # remains visible even when a more specific question takes precedence.
+    for pattern, question, reason in actions:
+        if question == _RESEARCH[0][1]:
+            if not re.search(r"\b(?:penalt\w*|tax|court|tribunal|sebi order|regulatory action|"
+                             r"rating|rbi|insolvency|show[- ]cause|demand|licen[sc]e|default\w*)\b", metadata):
+                continue
+        elif question == _RESEARCH[1][1]:
+            if (window and broad not in {"result", "financial results"}
+                    and not any(p in {"result", "financial results", "quarterly results"} for p in parts)
+                    and not re.search(r"\b(?:revenue|profit|ebitda|guidance|dividends?|"
+                                      r"approved|adopted|announced results)\b", metadata)):
+                continue
+        elif question == _RESEARCH[2][1]:
+            if any(q == _FOLLOW_UP[4][1] for q, _ in topics):
+                continue
+        elif question == _RESEARCH[3][1]:
+            if any(q == _FOLLOW_UP[1][1] for q, _ in topics):
+                continue
+        elif not re.search(r"\b(?:board meeting outcome|outcome of (?:the )?board meeting|"
+                           r"investor presentation|earnings call transcript)\b", metadata):
+            continue
+        topics.append((question, reason))
+    priority = default[3] or bool(topics)
+    if window:
+        topics.append(_WINDOW_CHECK)
+    return None, " ".join(q for q, _ in topics), " ".join(why for _, why in topics), priority
+
+
+
 def classify_bse_notice(ann: dict) -> tuple[str | None, str, str, bool]:
     """Return routine reason, unanswered question, relevance, and research priority."""
     parts = []
@@ -101,10 +167,11 @@ def classify_bse_notice(ann: dict) -> tuple[str | None, str, str, bool]:
     metadata = " ".join(parts)
     for pattern, question, relevance in _RESEARCH:
         if re.search(pattern, metadata):
-            return None, question, relevance, True
-    return (
+            return _specific_review(metadata, broad, parts, (None, question, relevance, True))
+    default = (
         None,
         "What event and effective date does the primary filing establish, and could it change the issuer's outlook?",
         "The available description does not establish the event's effect on the issuer.",
         critical or broad in {"corp. action", "corp action", "board meeting", "new listing"},
     )
+    return _specific_review(metadata, broad, parts, default)
