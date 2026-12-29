@@ -58,4 +58,3 @@ def bind(payload, result):
         instruction="Check issuer, original evidence, conflicts and materiality before assessment. "
                     "These observations do not establish live coverage, trade eligibility or a forecast.",
         **corrected_notices.GUARDS)
-

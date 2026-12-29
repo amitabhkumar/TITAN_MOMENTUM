@@ -55,4 +55,3 @@ class TestNoticeHandoff(TestCase):
             self.assertEqual(out["comparison_scope"], "ADMITTED_ROWS")
             self.assertEqual(handoff.prepare(object(), None, None, None)["comparison_scope"],
                              "NO_LIVE_ROWS_TO_COMPARE")
-
