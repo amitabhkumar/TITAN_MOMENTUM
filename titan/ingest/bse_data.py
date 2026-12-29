@@ -1447,6 +1447,19 @@ def _dated_deals(responses, dest, target, value, receipt):
     doc = parse(raw)
     if not isinstance(doc, dict) or set(doc) != {"Table"} or not isinstance(doc["Table"], list):
         raise ValueError("Invalid deal table")
+    for row in doc["Table"]:
+        if (not isinstance(row, dict)
+                or not re.fullmatch(r"[1-9][0-9]{5}", str(row.get("SCRIP_CODE")))
+                or row.get("TRANSACTION_TYPE") not in ("P", "S")
+                or any(not isinstance(row.get(k), str) or not row[k].strip()
+                       for k in ("CLIENT_NAME", "scripname"))):
+            raise ValueError("Missing or invalid deal identity or side")
+        for field in ("QUANTITY", "PRICE"):
+            value = str(row.get(field))
+            if not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", value) or Decimal(value) <= 0:
+                raise ValueError("Invalid deal " + field)
+            if field == "QUANTITY" and Decimal(value) != Decimal(value).to_integral_value():
+                raise ValueError("Fractional share quantity")
     return item, doc["Table"]
 
 

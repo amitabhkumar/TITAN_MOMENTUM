@@ -1,4 +1,5 @@
 """Synthetic response bytes from a fake page, no network access."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -11,7 +12,7 @@ DAY = "2025-01-14"
 DATE = "14/01/2025"
 API = "https://api.bseindia.com/BseIndiaAPI/api/BulkDealData_ng/w"
 EMPTY = b'{"Table":[]}'
-DATA = b'{"Table":[{"DEAL_DATE":"2025-01-14T00:00:00","SCRIP_CODE":123456,"PRICE":11,"QUANTITY":30}]}'
+DATA = b'{"Table":[{"DEAL_DATE":"2025-01-14T00:00:00","SCRIP_CODE":123456,"PRICE":11,"QUANTITY":30.0,"CLIENT_NAME":"Example","scripname":"ABC","TRANSACTION_TYPE":"P"}]}'
 
 
 class BoundDeals(TestCase):
@@ -59,6 +60,17 @@ class BoundDeals(TestCase):
         self.assertEqual(self.state["status"],"VALIDATED_DATED_RECORDS")
         self.assertEqual(self.collect(DATA), "VALIDATED_DATED_RECORDS")
         self.assertEqual(len(self.state["exports"]),2)
+
+    def test_each_row_requires_a_valid_party_side_quantity_and_price(self):
+        valid = json.loads(DATA)["Table"][0]
+        for key, bad in (("QUANTITY", -1), ("QUANTITY", 0.4), ("PRICE", None),
+                         ("PRICE", True), ("PRICE", "NaN"), ("PRICE", 0),
+                         ("CLIENT_NAME", " "), ("scripname", None),
+                         ("SCRIP_CODE", None), ("SCRIP_CODE", 12345), ("TRANSACTION_TYPE", "?")):
+            with self.subTest(key=key, bad=bad):
+                raw = json.dumps({"Table": [valid, {**valid, key: bad}]}).encode()
+                self.assertEqual(self.collect(raw), "FAILED")
+                self.assertEqual(self.state["status"], "PARTIAL")
 
     def test_unscoped_or_ambiguous_response_cannot_establish_zero(self):
         for change in (lambda u:u.replace("api.bseindia.com","example.org"),
