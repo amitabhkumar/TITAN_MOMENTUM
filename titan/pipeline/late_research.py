@@ -105,21 +105,72 @@ def chain(entries):
     return head
 
 
-def load(client, cutoff):
+CHECKPOINT = "TITAN_RESEARCH_CHECKPOINT_"
+LINK = ("parent", "parent_sha256", "queue_sha256", "sha256", "file_id", "available")
+
+
+def _previous(folder, cutoff):
+    """An earlier digest can require evidence to remain present, never supply it."""
+    if folder is None:
+        return []
+    current = folder / "sop_v3_latest_session_digest.json"
+    if not current.exists():
+        return []
+    doc = read(current.read_bytes())
+    late = doc.get("late_research")
+    if not late or late.get("status") != "VERIFIED_HISTORY_ONLY":
+        return []
+    proof = read((folder / "sop_v3_publication_receipt.json").read_bytes())
+    check(proof["revision_sha256"] == binding(doc) and proof["run"] == doc["run_metadata"])
+    check(stamp(doc["generated_at_ist"]) <= cutoff and late["scope"] == SCOPE
+          and late["forecast_credit"] is late["trade_clearance"] is False)
+    check(isinstance(late["records"], list) and late["records"])
+    return [(item, stamp(doc["generated_at_ist"])) for item in late["records"]]
+
+
+def _checkpoint(client, item, cutoff):
+    """Optional, separately saved evidence reference. It grants no authority."""
+    at = stamp(item["createdTime"])
+    check(at == stamp(item["modifiedTime"]) and at <= cutoff)
+    raw = client.download_bytes(item["id"])
+    check(0 < len(raw) <= 8192 and digest(raw) == item["sha256Checksum"]
+          and item["name"] == CHECKPOINT + digest(raw) + ".json")
+    pin = read(raw)
+    check(set(pin) == set(LINK) | {"version", "scope", "forecast_credit", "trade_clearance"}
+          and pin["version"] == "TITAN_RESEARCH_CHECKPOINT_1" and pin["scope"] == SCOPE
+          and pin["forecast_credit"] is pin["trade_clearance"] is False)
+    return pin, at
+
+
+def _require_revision(groups, pin, at):
+    # chain() has established that every present revision is on the single lineage.
+    linked = groups[pin["parent"]][pin["sha256"]]
+    check(linked["file_id"] == pin["file_id"] and linked["observed"] == stamp(pin["available"]) <= at
+          and all(linked["data"][key] == pin[key] for key in LINK[:3]))
+
+
+def load(client, cutoff, *, prior_folder=None):
     if client is None:
         return None
     try:
+        required = _previous(prior_folder, cutoff)
         dirs = client.list_folders(client.root_folder_id)
         ids = [v["id"] for v in dirs if v["name"] == "ledger"]
         if not ids:
+            check(not required)
             return None
         ledger, = ids
-        files = [x for x in client.list_files(ledger) if x["name"].startswith(PREFIX)]
+        inventory = client.list_files(ledger)
+        files = [x for x in inventory if x["name"].startswith(PREFIX)]
+        pins = [x for x in inventory if x["name"].startswith(CHECKPOINT)]
+        combined = files + pins
+        check(len(combined) == len({x["name"] for x in combined}) == len({x["id"] for x in combined}))
+        required.extend(_checkpoint(client, x, cutoff) for x in pins)
         if not files:
+            check(not required)
             return None
         frozen, = [v["id"] for v in dirs if v["name"] == "frozen"]
         groups = defaultdict(dict)
-        check(len(files) == len({x["name"] for x in files}) == len({x["id"] for x in files}))
         for obj in files:
             when = stamp(obj["modifiedTime"])
             check(when == stamp(obj["createdTime"]) and when <= cutoff)
@@ -144,6 +195,8 @@ def load(client, cutoff):
                 if entry is versions[head]:
                     overlays.append(dict(verified, file_id=entry["file_id"], sha256=head,
                                          available=entry["observed"].isoformat()))
+        for pin, at in required:
+            _require_revision(groups, pin, at)
         return dict(status="VERIFIED_HISTORY_ONLY", records=overlays, forecast_credit=False,
                     trade_clearance=False, scope=SCOPE)
     except Exception as exc:

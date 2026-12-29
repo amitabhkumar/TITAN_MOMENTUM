@@ -604,7 +604,7 @@ def announcement_ui_response(
 
 
 def observe_announcement_count(result, n, backward, count, expected):
-    """Only defer judgment on one interior page. Never shrink the expected total."""
+    """Keep the highest official total until all displaced pages can be checked."""
     if count == expected:
         return
     if (not backward and 1 < n < (expected + 49) // 50 and result.get("first_page_rows") == 50
@@ -616,7 +616,24 @@ def observe_announcement_count(result, n, backward, count, expected):
         result["lower_count"] = dict(page=n, before=expected, observed=count)
         return
     if "lower_count" in result:
-        raise ValueError("Announcement ROWCNT changed again during verification")
+        # After a corroborated increase and recovery, a later interior snapshot
+        # may lag the peak. Record its *actual* count for positional verification.
+        # Do not revisit the page, lower the target or move the turning point.
+        earlier = result.get("additional_reversals", [])
+        previous = earlier[-1] if earlier else result["lower_count"]
+        separated = (backward and not previous.get("backward")) or (
+            n < previous["page"] - 1 if backward else n > previous["page"] + 1
+        )
+        if ("initial_rows" in result and result.get("first_page_rows") == 50
+                and separated and 0 < expected - count <= 2
+                and (3 if backward else 1) < n < (expected + 49) // 50
+                and (count - 1) // 50 == (expected - 1) // 50):
+            result.setdefault("additional_reversals", []).append(
+                dict(page=n, backward=backward, before=expected, observed=count)
+            )
+            return
+        if not earlier or count < expected:
+            raise ValueError("Announcement ROWCNT changed again during verification")
     # A single late increase on the way back still permits the
     # scheduled page-one check. No extra page requests or retries.
     width = result.get("first_page_rows")
@@ -764,11 +781,40 @@ def reconcile_late_prefix(forward, returning, target):
     return final
 
 
-def verify_mixed_counts(forward, returning, target, lower_page=None):
+def _verify_repeated_reversals(forward, returning):
+    """Accept only isolated, bounded drops with subsequent corroboration.
+
+    Walk the genuine observations in acquisition order, counting the pivot once.
+    The final three observations must independently report the highest total.
+    The caller still has to prove every row in every displaced slice.
+    """
+    pages = len(forward)
+    counts = [count for count, _ in forward + returning[-2::-1]]
+    highest = max(counts)
+    if (counts[-3:] != [highest] * 3 or highest - min(counts) >= 50
+            or (min(counts) + 49) // 50 != pages):
+        raise ValueError("Unconfirmed announcement high-water count")
+    peak = counts[0]
+    reversals = 0
+    for index, count in enumerate(counts):
+        if count < peak:
+            if (index == pages - 1 or count < peak - 2 or counts[index - 1] != peak
+                    or counts[index + 1] < peak or (not reversals and (
+                        index >= pages or peak == counts[0] or count != peak - 1
+                        or count not in counts[:index]))):
+                raise ValueError("Unconfirmed announcement reversal")
+            reversals += 1
+        else:
+            peak = count
+    if reversals < 2:
+        raise ValueError("Missing repeated announcement reversal")
+
+
+def verify_mixed_counts(forward, returning, target, lower_page=None, *, repeated=False):
     """Prove a single ordered list from overlapping slices with a moving head.
 
-    Require forward growth and either a single interior reversal to a known
-    count or one late increase corroborated on return. Every slot must have
+    Require forward growth and bounded reversals or a late increase
+    corroborated on return. Every slot must have
     been observed. A disappearance, edit, gap or ambiguous time stops coverage.
     """
     if len(forward) < 3 or len(forward) != len(returning) or forward[-1] != returning[-1]:
@@ -777,7 +823,9 @@ def verify_mixed_counts(forward, returning, target, lower_page=None):
     if not (0 < initial < peak <= total <= 50000 and total - initial < 50
             and (initial + 49) // 50 == (total + 49) // 50 == len(forward)):
         raise ValueError("Unbounded mixed announcement traversal")
-    if lower_page is not None:
+    if repeated:
+        _verify_repeated_reversals(forward, returning)
+    elif lower_page is not None:
         if (not 2 < lower_page < len(forward) or peak != total
                 or any(count != total for count, _ in returning)):
             raise ValueError("Unconfirmed lower announcement total")
@@ -794,7 +842,7 @@ def verify_mixed_counts(forward, returning, target, lower_page=None):
     previous = initial
     for outward, observations in ((True, forward), (False, returning)):
         for page, (count, batch) in enumerate(observations, start=1):
-            if outward:
+            if outward and not repeated:
                 if page == lower_page:
                     if (count != previous - 1 or count not in {v for v, _ in forward[:page-1]}
                             or previous != peak):
@@ -920,17 +968,21 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
     lower = result.get("lower_count")
     late = result.get("return_increase_at")
     if forward[-1][0] > expected and (lower or late):
-        if lower:
-            # The completeness target never shrank. Use the original reported
-            # count only to locate this one slice in the final ordering.
-            at = lower["page"] - 1
-            forward[at] = (lower["observed"], forward[at][1])
-        final = verify_mixed_counts(forward, returning[::-1], target, lower["page"] if lower else None)
+        returning.reverse()
+        additional = result.get("additional_reversals", [])
+        for change in ([lower] if lower else []) + additional:
+            # The completeness target never shrank. Restore each actual count
+            # only to locate that observation in the final ordering.
+            observations = returning if change.get("backward") else forward
+            at = change["page"] - 1
+            observations[at] = (change["observed"], observations[at][1])
+        final = verify_mixed_counts(forward, returning, target, lower["page"] if lower else None,
+                                    repeated=bool(additional))
         if len(final) != result["expected_rows"]:
             raise ValueError("Reconciled announcement target mismatch")
         result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
                       pagination_stable=False, unique_ids=True, record_dates_match=True,
-                      reconciliation="Forward growth and one bounded change verified at every observed position",
+                      reconciliation="Forward growth and bounded changes verified at every observed position",
                       mixed_count_verified=True, prefix_count=len(final) - expected,
                       boundary_overlaps=duplicate_count, duplicate_records=0)
         write_blob(dest, f"{target}_partial_checkpoint.json", json.dumps(final, ensure_ascii=False).encode())

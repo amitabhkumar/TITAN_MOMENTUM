@@ -4,7 +4,7 @@ This separate worker cannot publish, certify a parent or consume a late decision
 A missing or changed prior listing remains for the ordinary discovery worker.
 """
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from time import monotonic
 import logging
@@ -34,20 +34,100 @@ def seconds(start, now):
     return max(0, int((stop - now).total_seconds()) - archive.EXIT_RESERVE)
 
 
-def capture(folder, day, start, now):
+def _partial_scope(folder, day, start, summary):
+    """Require the complete announcement window. Only the other two feeds may fail."""
+    step = summary["steps"][ROOT]
+    m = step["manifest"]
+    plan = m["date_plan"]
+    check(summary["job"] == "ingest-postmarket" and summary["date_tag"] == day
+          and summary["started_at_ist"] == start.isoformat() and summary["is_trading_day"] is True
+          and summary["status"] == "PARTIAL_OR_BLOCKED" and set(summary["steps"]) == {ROOT}
+          and step["ok"] is False and step["status"] == m["status"] == "PARTIAL"
+          and m["schema_version"] == 2 and m["requested_report_date"] == plan["event_date"] == day
+          and plan["historical_replay"] is plan["announcement_window_truncated"] is False
+          and parse((folder.parent / "manifest.json").read_bytes()) == m)
+    sources = {
+        "announcements": "https://www.bseindia.com/corporates/ann.html",
+        "market_quotes": "https://www.bseindia.com/markets/Equity/EQReports/MarketWatch.aspx",
+        "high_low": "https://www.bseindia.com/markets/equity/EQReports/HighLow?Flag=H",
+    }
+    parts = {x["dataset"]: x for x in m["datasets"]}
+    check(len(m["datasets"]) == len(parts) and set(parts) == set(sources))
+    begin, end = datetime.fromisoformat(m["started_at"]), datetime.fromisoformat(m["finished_at"])
+    check(start <= begin <= end <= datetime.fromisoformat(summary["finished_at_ist"]))
+    failures = 0
+    for name, part in parts.items():
+        local = parse((folder.parent / name / "manifest.json").read_bytes())
+        check(local == {k:v for k,v in part.items() if k not in ("execution_calendar_date", "date_policy")}
+              and part["execution_calendar_date"] == part["requested_report_date"] == day
+              and part["date_policy"] == plan["policy"] and part["source_url"] == sources[name]
+              and begin <= datetime.fromisoformat(part["started_at"])
+              <= datetime.fromisoformat(part["finished_at"]) <= end
+              and part["access_errors"] == [] and part["page_http_status"] == 200
+              and all(type(r["http_status"]) is int and r["http_status"] not in (401, 403, 429)
+                      for r in part["responses"]))
+        if name == "announcements":
+            check(part["status"] == "VALIDATED_DATED_RECORDS" and not part.get("error")
+                  and part["unique_ids"] is part["record_dates_match"] is True
+                  and part["requested_from_date"] == plan["announcement_from_date"])
+        elif part["status"] in ("FAILED", "PARTIAL"):
+            failures += 1
+            # Only known schema/observation errors. Never infer permission from an unknown error.
+            source = "GetMktData/w" if name == "market_quotes" else "MktHighLowDataNew/w"
+            fields = ([["scrip_cd", "FileDTTM", "trd_vol"]] if name == "market_quotes" else
+                      [["SCRIP_CD", "Cur52wkHigh", "dt_tm"], ["SCRIP_CD", "Cur52wkLow", "dt_tm"]])
+            reason = part.get("error", "")
+            check(reason in ("ValueError: Required data response not observed: " + source,
+                             "ValueError: No records; empty response is not proof of no data")
+                  or reason in ["ValueError: Required record fields missing: " + str(f) for f in fields])
+        else:
+            check(part["status"] == "VALIDATED_SNAPSHOT" and not part.get("error"))
+    ann = parts["announcements"]
+    days = ann["daily_reconciliation"]
+    first = date.fromisoformat(ann["requested_from_date"])
+    check(failures and days and days[-1]["date"] == day
+          and all(d["date"] == (first + timedelta(days=i)).isoformat()
+                  and d["status"] == "VALIDATED_DATED_RECORDS"
+                  and d["unique_ids"] is d["record_dates_match"] is True
+                  and type(d["expected_rows"]) is int and d["expected_rows"] >= 0
+                  and d["expected_rows"] == d["captured_unique_rows"] and d["requests"]
+                  and all(r["http_status"] == 200 and r.get("after_dom") for r in d["requests"])
+                  for i,d in enumerate(days))
+          and sum(d["expected_rows"] for d in days) == ann["captured_unique_rows"] == ann["expected_rows"]
+          and ann["requests"] == [r for d in days for r in d["requests"]])
+
+
+def partial_receipt(root, day, start):
+    """Local eligibility only. The child independently checks every page and digest row."""
+    run = root / "ingest-postmarket" / day
+    try:
+        raw = (run / "ingest_summary.json").read_bytes()
+        _partial_scope(run / ROOT / "announcements", day, start, parse(raw))
+        return archive.checksum(raw)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        LOG.info("TITAN_PM_PARTIAL_INELIGIBLE reason=%s", type(exc).__name__)
+        return None
+
+
+def capture(folder, day, start, now, *, recovery=None):
     from titan.pipeline.filing_publication import DIGEST, scope
     run = folder.parents[1]
     check(folder.name == "announcements" and folder.parent.name == ROOT and run.name == day
           and run.parent.name == "ingest-postmarket" and start.astimezone(IST).date().isoformat() == day)
-    summary = parse((run / "ingest_summary.json").read_bytes())
+    summary_raw = (run / "ingest_summary.json").read_bytes()
+    summary = parse(summary_raw)
     step = summary["steps"][ROOT]
     m = step["manifest"]
     entry, = [x for x in m["datasets"] if x["dataset"] == "announcements"]
     stored = parse((folder / "manifest.json").read_bytes())
+    if recovery is not None:
+        check(recovery["summary"] == archive.checksum(summary_raw))
+        _partial_scope(folder, day, start, summary)
+    else:
+        check(summary["status"] in ("PRELIMINARY", "COMPLETE")
+              and step["ok"] is True and step["status"] == m["status"] == "COMPLETE")
     check(summary["job"] == "ingest-postmarket" and summary["date_tag"] == day
           and summary["started_at_ist"] == start.isoformat() and summary["is_trading_day"] is True
-          and summary["status"] in ("PRELIMINARY", "COMPLETE")
-          and step["ok"] is True and step["status"] == m["status"] == "COMPLETE"
           and m["date_plan"]["historical_replay"] is m["date_plan"]["announcement_window_truncated"] is False
           and all(not x.get("access_errors") for x in m["datasets"])
           and stored == {k:v for k,v in entry.items() if k not in ("date_policy","execution_calendar_date")}
@@ -61,6 +141,12 @@ def capture(folder, day, start, now):
             and r["http_status"] == 200 and datetime.fromisoformat(r["retrieved_at"]) <= end
             for r in d["requests"]))
     raw = (folder.parents[4] / "processed" / DIGEST).read_bytes()
+    if recovery is not None:
+        from titan.pipeline.publication_sync import NAMES
+        check(set(recovery["publication"]) == set(NAMES)
+              and archive.checksum(raw) == recovery["publication"][DIGEST]
+              and all(archive.checksum((folder.parents[4] / "processed" / k).read_bytes()) == v
+                      for k,v in recovery["publication"].items()))
     doc = parse(raw)
     meta = doc["run_metadata"]
     check(meta["mode"] == "POST_MARKET_REVIEW" and meta["session_date"] == day
@@ -70,6 +156,11 @@ def capture(folder, day, start, now):
           <= datetime.fromisoformat(meta["completion_time_ist"])
           <= datetime.fromisoformat(doc["generated_at_ist"]) <= now)
     items, issues = archive.read_capture(folder, day, start, require_dom_receipts=True)
+    if recovery is not None:
+        check(parse((folder / "manifest.json").read_bytes()) == stored
+              and (run / "ingest_summary.json").read_bytes() == summary_raw
+              and all(sum(x["public"][:10] == d["date"] for x in items) == d["expected_rows"]
+                      for d in stored["daily_reconciliation"]))
     keys = scope(doc)
     check(not issues and len(items) == len(keys) == stored["captured_unique_rows"] == stored["expected_rows"]
           and {x["news"] for x in items} == set(keys))
@@ -267,11 +358,11 @@ def reuse(records, store, deadline, clock=monotonic):
     return dict(saved=saved, pending=list(pending), conflicts=conflicts, stopped=stopped)
 
 
-def run(folder, day, start, budget):
+def run(folder, day, start, budget, *, recovery=None):
     from titan.ingest.filing_browser import Browser
     from titan.storage.gdrive import GDriveConfig, GoogleDriveClient, build_drive_service
     deadline = monotonic() + budget
-    items, digest = capture(folder, day, start, datetime.now(IST))
+    items, digest = capture(folder, day, start, datetime.now(IST), recovery=recovery)
     cfg = GDriveConfig.from_env()
     store = archive.Archive(GoogleDriveClient(build_drive_service(cfg), cfg.root_folder_id))
     store.isolated = archive.read_isolated_sources(store.drive, recover_into=store)
@@ -283,6 +374,8 @@ def run(folder, day, start, budget):
                  skipped=skips, eligible=len(tasks), publishable=False, forecast_credit=False,
                  trade_clearance=False, assessment_complete=False)
     trace["stored_candidates"] = len(reuse_rows)
+    if recovery is not None:
+        trace.update(upstream="PARTIAL_OR_BLOCKED", recovery_only=True, binding=recovery)
     if not tasks and not reuse_rows:
         LOG.info("TITAN_PM_NO_NEW_LINKS %s", trace)
         return True
@@ -315,7 +408,7 @@ def run(folder, day, start, budget):
                 or (restored and (restored["pending"] or restored["awaiting_text"])))
 
 
-def scheduled(root, day, start):
+def scheduled(root, day, start, *, recovery=None):
     folder = root / "ingest-postmarket" / day / ROOT / "announcements"
     if not (folder / "manifest.json").is_file():
         return
@@ -327,10 +420,14 @@ def scheduled(root, day, start):
     with token.open("xb") as f:
         f.write(day.encode())
     args = [sys.executable, "-m", __name__, str(folder), day, start.isoformat(), str(budget - 10)]
+    if recovery is not None:
+        args.append(archive.pack(recovery).decode())
     if subprocess.run(args, timeout=budget, check=False).returncode:
         raise RuntimeError("Post-market attachment work held")
 
 
 if __name__ == "__main__":
-    directory, date, began, window = sys.argv[1:]
-    sys.exit(0 if run(Path(directory), date, datetime.fromisoformat(began), int(window)) else 1)
+    directory, session, began, window, *extra = sys.argv[1:]
+    check(len(extra) <= 1)
+    sys.exit(0 if run(Path(directory), session, datetime.fromisoformat(began), int(window),
+                       recovery=parse(extra[0]) if extra else None) else 1)

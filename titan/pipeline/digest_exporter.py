@@ -5,6 +5,7 @@ import io
 import json
 import re
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -376,31 +377,121 @@ def _build_cohort_performance(outcome_ledger: OutcomeLedger) -> dict[str, Any]:
     return formatted
 
 
-def _collect_rolling_recall_history(staging_dir: Path, limit: int = 20) -> list[dict[str, Any]]:
-    pm_dir = staging_dir / "pipeline-postmarket"
-    if not pm_dir.exists():
-        return []
-    history: list[dict[str, Any]] = []
-    for rf in sorted(pm_dir.glob("*/recall_report.json"), reverse=True)[:limit]:
+def _recall_day(value: str) -> str:
+    if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+        raise ValueError("Invalid recall session")
+    return value
+
+
+def _check_recall_row(row: dict) -> str:
+    for key in ("eligible_unique_issuers", "missed_movers_count"):
+        if type(row[key]) is not int or row[key] < 0:
+            raise ValueError("Invalid recall history count")
+    for side in ("gainers", "losers"):
+        for scope in ("headline", "expanded"):
+            value = row[f"top20_{side}_{scope}"]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Invalid recall history display")
+    return _recall_day(row["session_date"])
+
+
+def _prior_recall(path: Path) -> tuple[dict, str | None]:
+    """Refuse to replace unreadable or ambiguous history with an empty summary."""
+    from titan.pipeline.review_contract import parse
+
+    if not path.exists():
+        return {}, None
+    raw = path.read_bytes()
+    try:
+        doc = parse(raw)
+        rows = doc["rolling_sessions_history"]
+        if not isinstance(rows, list) or len({_check_recall_row(r) for r in rows}) != len(rows):
+            raise ValueError("Repeated or invalid historical recall session")
+        latest = doc.get("latest_postmarket_recall")
+        if latest is not None:
+            _recall_day(latest["session_date"])
+            MissedMoverRecallReport.model_validate(latest)
+        audit = doc.get("withheld_recall_history")
+        if audit is not None:
+            if (audit["scope"] != "HISTORICAL_EVIDENCE_ONLY" or audit["forecast_credit"] is not False
+                    or audit["trade_clearance"] is not False or not isinstance(audit["records"], list)):
+                raise ValueError("Invalid recall evidence")
+            for record in audit["records"]:
+                if (record["session_date"] != _check_recall_row(record["observation"])
+                        or not re.fullmatch("[0-9a-f]{64}", record["source_sha256"])):
+                    raise ValueError("Invalid recall evidence reference")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Prior recall summary held. Preserve and verify the original.") from exc
+    return doc, sha256(raw).hexdigest()
+
+
+def _recall_row(report: MissedMoverRecallReport) -> dict:
+    return dict(session_date=report.session_date, eligible_unique_issuers=report.eligible_unique_issuers,
+                top20_gainers_headline=report.top20_gainers_recall.headline_recall_display,
+                top20_gainers_expanded=report.top20_gainers_recall.expanded_recall_display,
+                top20_losers_headline=report.top20_losers_recall.headline_recall_display,
+                top20_losers_expanded=report.top20_losers_recall.expanded_recall_display,
+                missed_movers_count=len(report.missed_top20_gainers) + len(report.missed_top20_losers))
+
+
+def _rolling_recall(staging: Path, prior: dict, source_hash: str | None, day: str,
+                    current: MissedMoverRecallReport | None, unavailable: bool) -> tuple[list, dict]:
+    """Separate excluded observations from the scored window. Never infer issuance from a file."""
+    from titan.pipeline.review_contract import parse
+
+    rows = {r["session_date"]: r for r in prior.get("rolling_sessions_history", [])}
+    held = list(prior.get("withheld_recall_history", {}).get("records", []))
+    unavailable = unavailable or (current is not None and not current.recall_available)
+
+    def retain(session, source, digest, reason, row):
+        item = dict(session_date=session, source=source, source_sha256=digest, reason=reason, observation=row)
+        if item not in held:
+            held.append(item)
+
+    # Read the same bounded window. A standalone disk file is never an issuance receipt.
+    for path in sorted((staging / "pipeline-postmarket").glob("*/recall_report.json"), reverse=True)[:20]:
+        raw = path.read_bytes()
+        checksum = sha256(raw).hexdigest()
         try:
-            doc = json.loads(rf.read_text(encoding="utf-8"))
-        except Exception:
+            session = _recall_day(path.parent.name)
+            doc = parse(raw)
+            if doc["session_date"] != session:
+                raise ValueError("Mismatched recall date")
+            report = MissedMoverRecallReport.model_validate(doc)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError("Staged recall history held. Preserve and verify the original.") from exc
+        if session > day or doc.get("recall_available") is False:
             continue
-        if doc.get("recall_available") is False:
+        row = _recall_row(report)
+        if doc.get("recall_available") is not True:
+            reason = "AVAILABILITY_UNVERIFIED"
+        elif session == day and unavailable:
+            reason = "CURRENT_RECALL_UNAVAILABLE"
+        elif session in rows and rows[session] != row:
+            reason = "HISTORY_CONFLICT"
+        elif session not in rows and not (current and current.recall_available
+                                          and current.session_date == session and _recall_row(current) == row):
+            reason = "UNBOUND_STAGED_REPORT"
+        else:
             continue
-        history.append(
-            {
-                "session_date": doc.get("session_date"),
-                "eligible_unique_issuers": doc.get("eligible_unique_issuers"),
-                "top20_gainers_headline": (doc.get("top20_gainers_recall") or {}).get("headline_recall_display"),
-                "top20_gainers_expanded": (doc.get("top20_gainers_recall") or {}).get("expanded_recall_display"),
-                "top20_losers_headline": (doc.get("top20_losers_recall") or {}).get("headline_recall_display"),
-                "top20_losers_expanded": (doc.get("top20_losers_recall") or {}).get("expanded_recall_display"),
-                "missed_movers_count": len(doc.get("missed_top20_gainers") or [])
-                + len(doc.get("missed_top20_losers") or []),
-            }
-        )
-    return history
+        retain(session, "staged_report", checksum, reason, row)
+
+    if unavailable:
+        # The earlier view stays traceable even if the staged report was replaced before export.
+        previous = rows.pop(day, None)
+        if previous is not None:
+            retain(day, "prior_rolling_row", source_hash, "CURRENT_RECALL_UNAVAILABLE", previous)
+        latest = prior.get("latest_postmarket_recall")
+        if latest and latest["session_date"] == day:
+            row = _recall_row(MissedMoverRecallReport.model_validate(latest))
+            if row != previous and latest.get("recall_available") is not False:
+                retain(day, "prior_latest_report", source_hash, "CURRENT_RECALL_UNAVAILABLE", row)
+    elif current is not None:
+        rows[current.session_date] = _recall_row(current)
+
+    eligible = sorted((d for d in rows if d <= day), reverse=True)[:20]
+    evidence = dict(scope="HISTORICAL_EVIDENCE_ONLY", forecast_credit=False, trade_clearance=False, records=held)
+    return [rows[d] for d in eligible], evidence
 
 
 def _matching_eod_restore(staging_dir: Path, report: TitanRunReport) -> dict | None:
@@ -945,12 +1036,7 @@ def export_sop_v3_processed_artifacts(
 
     # --- 6. Assemble & write sop_v3_recall_summary.json (preserving prior post-market recall) ---
     recall_path = processed_dir / RECALL_SUMMARY_FILENAME
-    prior_recall_doc: dict[str, Any] = {}
-    if recall_path.exists():
-        try:
-            prior_recall_doc = json.loads(recall_path.read_text(encoding="utf-8"))
-        except Exception:
-            prior_recall_doc = {}
+    prior_recall_doc, prior_recall_hash = _prior_recall(recall_path)
 
     if closed_daily:
         recall_report = None
@@ -963,7 +1049,7 @@ def export_sop_v3_processed_artifacts(
     elif closed_daily or pending_postmarket or recall_unavailable_reason:
         previous = prior_recall_doc.get("latest_postmarket_recall")
         prior_date = str(previous.get("session_date") or "") if isinstance(previous, dict) else ""
-        valid_date = prior_date < session_date if closed_daily or pending_postmarket else prior_date <= session_date
+        valid_date = prior_date < session_date
         latest_recall_block = previous if prior_date and valid_date else None
         recall_status = "NO_TRADING_SESSION" if closed_daily else "WITHHELD_INCOMPLETE_FROZEN_COHORT"
         if pending_postmarket and (recall_prices_pending or not recall_unavailable_reason):
@@ -975,31 +1061,10 @@ def export_sop_v3_processed_artifacts(
         latest_recall_block = None
         recall_status = "AWAITING_POSTMARKET_EOD_BHAVCOPY"
 
-    history_from_disk = _collect_rolling_recall_history(staging_dir, limit=20)
-    merged_history_by_date: dict[str, dict[str, Any]] = {}
-    for entry in prior_recall_doc.get("rolling_sessions_history") or []:
-        sd = str(entry.get("session_date") or "")
-        if sd:
-            merged_history_by_date[sd] = entry
-    for entry in history_from_disk:
-        sd = str(entry.get("session_date") or "")
-        if sd:
-            merged_history_by_date[sd] = entry
-    if recall_report is not None and not recall_report.recall_available:
-        merged_history_by_date.pop(session_date, None)
-    elif recall_report is not None:
-        merged_history_by_date[recall_report.session_date] = {
-            "session_date": recall_report.session_date,
-            "eligible_unique_issuers": recall_report.eligible_unique_issuers,
-            "top20_gainers_headline": recall_report.top20_gainers_recall.headline_recall_display,
-            "top20_gainers_expanded": recall_report.top20_gainers_recall.expanded_recall_display,
-            "top20_losers_headline": recall_report.top20_losers_recall.headline_recall_display,
-            "top20_losers_expanded": recall_report.top20_losers_recall.expanded_recall_display,
-            "missed_movers_count": len(recall_report.missed_top20_gainers)
-            + len(recall_report.missed_top20_losers),
-        }
-    eligible_dates = [d for d in merged_history_by_date if d < session_date or (d == session_date and not (closed_daily or pending_postmarket))]
-    rolling_history = [merged_history_by_date[d] for d in sorted(eligible_dates, reverse=True)[:20]]
+    rolling_history, excluded_history = _rolling_recall(
+        staging_dir, prior_recall_doc, prior_recall_hash, session_date, recall_report,
+        closed_daily or pending_postmarket or (recall_report is None and bool(recall_unavailable_reason)),
+    )
 
     recall_payload: dict[str, Any] = {
         "schema_version": RECALL_SCHEMA_VERSION,
@@ -1013,6 +1078,8 @@ def export_sop_v3_processed_artifacts(
         "failure_category_counts": failure_counts,
         "rolling_sessions_history": rolling_history,
     }
+    if excluded_history["records"]:
+        recall_payload["withheld_recall_history"] = excluded_history
     if recall_unavailable_reason:
         recall_payload["current_session_recall_unavailable_reason"] = recall_unavailable_reason
     context = getattr(staged_data, "listing_context", None)
