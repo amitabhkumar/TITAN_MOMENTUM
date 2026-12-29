@@ -501,6 +501,14 @@ def generate_weekly_strategy_review(
     def _in_week(dt_str: str) -> bool:
         return week_start_date <= dt_str <= week_end_date
 
+    # Missing publication is not a zero-hit forecast. Do not pool a
+    # diagnostic mover inventory, or a repeated daily report, as performance.
+    if all_recall_reports is not None and (
+        any(not r.recall_available or any(m.headline_hits is None or m.expanded_hits is None
+            for m in (r.top20_gainers_recall, r.top20_losers_recall)) for r in all_recall_reports)
+        or len({r.session_date for r in all_recall_reports}) != len(all_recall_reports)
+    ):
+        all_recall_reports = None
     week_dates = [d for d in all_session_dates if _in_week(d)]
     week_obs = [o for o in all_observations if _in_week(o.outcome.signal_date)]
     week_base = [b for b in all_baselines if _in_week(b.session_date)] if all_baselines is not None else None

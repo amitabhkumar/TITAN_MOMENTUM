@@ -506,11 +506,17 @@ def _run_formal_pipeline_job(
             )
 
     review_state = None
+    observations_bse = None
     if mode == RunMode.POST_MARKET_REVIEW and gate.is_trading_day:
         from titan.pipeline.postmarket_continuity import prepare
         triage, review_state = prepare(staging_dir.parent / "processed", frozen_storage, history,
                                        staged_data, session_date, observed_cutoff, run_id)
         continuity = review_state[0]
+        from titan.pipeline.postmarket_snapshot import snapshot, evidence_note
+        observations_bse = snapshot(staging_dir, session_date, observed_cutoff)
+        history_notes.append(evidence_note(observations_bse, continuity))
+        if observations_bse["status"] != "PROVISIONAL":
+            completeness = ReportCompleteness.PRELIMINARY
         if (triage.pending_items or continuity["status"] != "PARENT_VERIFIED"
                 or continuity["conflicts"] or continuity["worker"]["status"] == "UNVERIFIED"):
             completeness = ReportCompleteness.PRELIMINARY
@@ -542,7 +548,8 @@ def _run_formal_pipeline_job(
                 "reports lack decision evidence at cutoff."
             )
             history_notes.append(recall_unavailable_reason)
-        elif market_entries:
+        # Missing decision evidence must not suppress the independent market screen.
+        if market_entries:
             assessed_today = history.target_decisions if history is not None else [
                 d for r in _load_prior_frozen_reports(frozen_storage.base_dir)
                 if r.calendar_gate.session_date == session_date
@@ -552,7 +559,12 @@ def _run_formal_pipeline_job(
                 session_date=session_date,
                 market_entries=market_entries,
                 assessed_decisions=assessed_today,
+                require_verified_issuance=True,
             )
+            if not recall_rep.recall_available and not recall_unavailable_reason:
+                recall_unavailable_reason = (
+                    "No verified pre-open list issuance for scoring. Independent market observations only.")
+                history_notes.append(recall_unavailable_reason)
             out_dir = staging_dir / "pipeline-postmarket" / session_date
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "recall_report.json").write_text(
@@ -783,6 +795,7 @@ def _run_formal_pipeline_job(
         outstanding_pdfs=outstanding,
         parent_research=parent_research,
         review_state=review_state,
+        observations_bse=observations_bse,
         continuity_ledger=continuity_ledger,
         weekly_review=weekly_payload,
         observed_cutoff=observed_cutoff,

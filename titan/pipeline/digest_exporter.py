@@ -386,6 +386,8 @@ def _collect_rolling_recall_history(staging_dir: Path, limit: int = 20) -> list[
             doc = json.loads(rf.read_text(encoding="utf-8"))
         except Exception:
             continue
+        if doc.get("recall_available") is False:
+            continue
         history.append(
             {
                 "session_date": doc.get("session_date"),
@@ -454,6 +456,7 @@ def export_sop_v3_processed_artifacts(
     outstanding_pdfs: list[FreezeRecord] | None = None,
     parent_research: dict[str, Any] | None = None,
     review_state: tuple | None = None,
+    observations_bse: dict[str, Any] | None = None,
     continuity_ledger: dict[str, Any] | None = None,
     observed_cutoff: datetime | None = None,
     weekly_review: dict[str, Any] | None = None,
@@ -909,6 +912,15 @@ def export_sop_v3_processed_artifacts(
                 or weekly_review["review_date_saturday"] != session_date):
             raise ValueError("Unrelated weekly report")
         digest_payload["weekly_review"] = weekly_review
+    if report.mode == RunMode.POST_MARKET_REVIEW and not closed_daily:
+        from titan.pipeline.postmarket_snapshot import snapshot
+        from titan.pipeline.review_contract import digest
+        if observations_bse is None:
+            observations_bse = snapshot(staging_dir, session_date, observed_cutoff)
+        elif (observations_bse["session"] != session_date
+                or "Observation SHA256 " + digest(observations_bse) not in report.calendar_gate.notes):
+            raise ValueError("Post-market observation differs from its frozen record")
+        digest_payload["postmarket_bse_observations"] = observations_bse
     if review_state is not None:
         from titan.pipeline.postmarket_continuity import attach
         attach(digest_payload, review_state, getattr(staged_data, "bse_announcement_evidence", None))
@@ -944,7 +956,9 @@ def export_sop_v3_processed_artifacts(
     pending_postmarket = report.mode == RunMode.POST_MARKET_REVIEW and not closed_daily and recall_report is None
     if recall_report is not None:
         latest_recall_block: dict[str, Any] | None = recall_report.model_dump()
-        recall_status = "AVAILABLE"
+        recall_status = "AVAILABLE" if recall_report.recall_available else "AWAITING_VERIFIED_ISSUANCE"
+        if not recall_report.recall_available and not recall_unavailable_reason:
+            recall_unavailable_reason = "No verified pre-open issuance. Market observations only."
     elif closed_daily or pending_postmarket or recall_unavailable_reason:
         previous = prior_recall_doc.get("latest_postmarket_recall")
         prior_date = str(previous.get("session_date") or "") if isinstance(previous, dict) else ""
@@ -970,7 +984,9 @@ def export_sop_v3_processed_artifacts(
         sd = str(entry.get("session_date") or "")
         if sd:
             merged_history_by_date[sd] = entry
-    if recall_report is not None:
+    if recall_report is not None and not recall_report.recall_available:
+        merged_history_by_date.pop(session_date, None)
+    elif recall_report is not None:
         merged_history_by_date[recall_report.session_date] = {
             "session_date": recall_report.session_date,
             "eligible_unique_issuers": recall_report.eligible_unique_issuers,
