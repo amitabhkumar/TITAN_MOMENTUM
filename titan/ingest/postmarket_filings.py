@@ -194,6 +194,79 @@ def acquire(rows, download, store, deadline, clock=monotonic):
     return dict(attempts=attempts, saved=saved, pending=pending, invalid=invalid, stopped=reason)
 
 
+def recovery_scope(items, store, day):
+    """Use only whole verified links that also occur in this exact capture."""
+    from titan.ingest.held_filings import held
+    pending = {}
+    for item in items:
+        key = archive.request_key(item)
+        if (item["state"] != "Listed" or key not in store.recovered.by_key
+                or key in store.batch_keys or key in store.isolated
+                or held(store.files, key) or key + ".zip" in store.files
+                or (key + ".source.zip" in store.files and key + ".text.json" in store.files)):
+            continue
+        check(key not in pending)
+        pending[key] = item
+
+    def order(k):
+        row = pending[k]
+        link = store.recovered.by_key[k]
+        batch = link[1]["id"] if link is not None else ""
+        return (row["public"][:10] != day, batch, k)
+
+    return {k: pending[k] for k in sorted(pending, key=order)}
+
+
+def reuse(records, store, deadline, clock=monotonic):
+    """No browser fallback. Match the original and apply ordinary PDF/text validation."""
+    from titan.ingest.held_filings import held
+    from io import BytesIO
+    from zipfile import ZipFile
+    pending, saved, conflicts = dict.fromkeys(records), {}, {}
+    stopped = None
+    for key, item in records.items():
+        if clock() + 60 >= deadline:
+            stopped = "Budget"
+            break
+        check(key == archive.request_key(item) and item["state"] == "Listed"
+              and not held(store.files, key) and key + ".zip" not in store.files)
+        name = key + ".source.zip"
+        try:
+            found = store.recovered.read(item)
+        except archive.RelistingConflict:
+            conflicts[key] = "RelistingConflict"
+            continue
+        check(found is not None)
+        raw, trace = found
+        check(archive.checksum(raw) == trace["sha256"])
+        if name in store.files:
+            # A prior time-bounded pass may have saved the deferred original only.
+            data = store.read(name)
+            with ZipFile(BytesIO(data)) as bundle:
+                proof = parse(bundle.read("receipt.json"))
+                check(bundle.read("original.pdf") == raw and proof["sha256"] == trace["sha256"]
+                      and proof["schema"] == archive.VERSION and proof["text_deferred"] is True
+                      and proof["row"]["original_recovery"] == trace
+                      and archive._same_capture_or_relisted(proof["row"], item))
+            check(key + ".text.json" not in store.files)
+        else:
+            check(key + ".text.json" not in store.files)
+            deferred = len(raw) >= archive.DEFER_TEXT_BYTES
+            try:
+                data = archive.evidence(dict(item, original_recovery=trace), raw, deferred=deferred)
+            except ValueError as exc:
+                conflicts[key] = type(exc).__name__
+                continue
+            name = key + (".source.zip" if deferred else ".zip")
+            if clock() + 40 >= deadline:
+                stopped = "Budget"
+                break
+            store.put(name, data)
+        saved[key] = dict(name=name, sha256=archive.checksum(data))
+        pending.pop(key)
+    return dict(saved=saved, pending=list(pending), conflicts=conflicts, stopped=stopped)
+
+
 def run(folder, day, start, budget):
     from titan.ingest.filing_browser import Browser
     from titan.storage.gdrive import GDriveConfig, GoogleDriveClient, build_drive_service
@@ -204,26 +277,42 @@ def run(folder, day, start, budget):
     store.isolated = archive.read_isolated_sources(store.drive, recover_into=store)
     store.batch_keys = archive.retained_batch_keys(store.drive)
     tasks, skips = select(items, day, store)
+    reuse_rows = recovery_scope(items, store, day)
     key = start.astimezone(IST).strftime("%Y%m%d%H%M%S%f")
     trace = dict(day=day, started=start.isoformat(), digest=digest, captured=len(items),
                  skipped=skips, eligible=len(tasks), publishable=False, forecast_credit=False,
                  trade_clearance=False, assessment_complete=False)
-    if not tasks:
+    trace["stored_candidates"] = len(reuse_rows)
+    if not tasks and not reuse_rows:
         LOG.info("TITAN_PM_NO_NEW_LINKS %s", trace)
         return True
     check(monotonic() + 55 < deadline)
     # Separate plan names cannot supersede the discovery archive's pending plan.
-    plan = archive.pack(dict(**trace, rows=tasks))
+    plan = archive.pack(dict(**trace, rows=tasks, stored_keys=list(reuse_rows)))
     store.put("pm-plan-" + key + ".json", plan)
-    with Browser() as reader:
-        outcome = acquire(tasks, VisibleDownload(reader), store, deadline)
+    if tasks:
+        with Browser() as reader:
+            outcome = acquire(tasks, VisibleDownload(reader), store, deadline)
+    else:
+        outcome = acquire([], None, store, deadline)
     text = archive.finish_text(store, deadline, outcome["stopped"], only=set(outcome["saved"]))
+    restored = None
+    if reuse_rows and not outcome["stopped"] and not outcome["pending"]:
+        restored = reuse(reuse_rows, store, deadline)
+        keys = set(restored["saved"])
+        restored["text"] = archive.finish_text(store, deadline, None, only=keys)
+        restored["awaiting_text"] = sorted(k for k in keys if k + ".source.zip" in store.files
+                                           and k + ".text.json" not in store.files)
+        trace.update(stored_matched=len(keys), stored_pending=len(restored["pending"]),
+                     stored_deferred=len(restored["awaiting_text"]))
+    trace["stored_stop"] = restored["stopped"] if restored else None
     trace.update(plan_sha256=archive.checksum(plan), completed=archive.stamp(),
                  pending=len(outcome["pending"]), saved=len(outcome["saved"]),
                  requests=len(outcome["attempts"]), stopped=outcome["stopped"])
-    store.put("pm-result-" + key + ".json", archive.pack(dict(**trace, outcome=outcome, text=text)))
+    store.put("pm-result-" + key + ".json", archive.pack(dict(**trace, outcome=outcome, text=text, stored=restored)))
     LOG.info("TITAN_PM_ATTACHMENTS %s", trace)
-    return not (outcome["pending"] or outcome["stopped"] or getattr(store, "invalid_reviews", False))
+    return not (outcome["pending"] or outcome["stopped"] or getattr(store, "invalid_reviews", False)
+                or (restored and (restored["pending"] or restored["awaiting_text"])))
 
 
 def scheduled(root, day, start):
