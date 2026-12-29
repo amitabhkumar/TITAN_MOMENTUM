@@ -204,8 +204,8 @@ class V3OutcomeObservation(BaseModel):
 
     sop_version: Literal["V3.0_Rev1"] = SOP_VERSION_LOCK
     is_reconstructed: Literal[False] = False
-    setup_type: SetupType
-    confidence: Literal["High", "Medium", "Low"]
+    setup_type: SetupType | None
+    confidence: Literal["High", "Medium", "Low"] | None
     outcome: OutcomeRecord
 
 
@@ -538,9 +538,14 @@ def generate_weekly_strategy_review(
 
     # Setup & confidence breakdown for Q2
     setup_counts: dict[str, int] = {s.value: 0 for s in SetupType}
+    unknown_setup = unknown_confidence = 0
     for o in all_observations:
         if o.outcome.cohort == CohortType.PRE_OPEN_ISSUED:
-            setup_counts[o.setup_type.value] += 1
+            if o.setup_type is None:
+                unknown_setup += 1
+            else:
+                setup_counts[o.setup_type.value] += 1
+            unknown_confidence += int(o.confidence is None)
 
     top_fail_cat = max(
         cum_sum.failure_counts_by_category.items(),
@@ -549,6 +554,9 @@ def generate_weekly_strategy_review(
     )
 
     unavailable_inputs = []
+    if unknown_setup or unknown_confidence:
+        unavailable_inputs.append(f"Original setup unavailable for {unknown_setup} issued records, "
+                                  f"confidence unavailable for {unknown_confidence}. No imputation.")
     if all_baselines is None:
         unavailable_inputs.append("Verified same-cutoff baseline history is unavailable.")
     if all_recall_reports is None:
@@ -573,7 +581,8 @@ def generate_weekly_strategy_review(
             question_title="Setup Type & Confidence Label Calibration",
             answer_summary=(
                 f"Cumulative PreOpenIssued mix: Event={setup_counts['Event']}, Momentum={setup_counts['Momentum']}, "
-                f"Hybrid={setup_counts['Hybrid']}. Cohorts kept isolated: PreOpen={cum_sum.pre_open_scored_count}, "
+                f"Hybrid={setup_counts['Hybrid']}, unknown setup={unknown_setup}, "
+                f"unknown confidence={unknown_confidence}. Cohorts kept isolated: PreOpen={cum_sum.pre_open_scored_count}, "
                 f"FrozenUnissued={cum_sum.frozen_unissued_count}, Late={cum_sum.late_cohort_count}."
             ),
         ),

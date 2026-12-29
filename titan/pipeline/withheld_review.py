@@ -56,6 +56,7 @@ def preserve(sync, staged, job, day, started, scheduled, reason):
         name, body = pack(staged[1], NAMES, mode, day, started, reason)
         checksum = retain(sync.client, name, body)
         logger.warning("TITAN_WITHHELD_VERIFIED name=%s stage=%s sha256=%s", name, reason, checksum)
+        return checksum
     except Exception as exc:
         # The original stage failure is authoritative. Never retry or release.
         logger.error("TITAN_WITHHELD_UNVERIFIED job=%s stage=%s error=%s", job, reason, type(exc).__name__)

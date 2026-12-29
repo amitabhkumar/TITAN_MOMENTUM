@@ -26,6 +26,7 @@ from titan.pipeline.staged_loader import StagedSessionData
 from titan.pipeline.scan_validation import SourceBook
 from titan.schemas.sop_v3_models import SecurityIdentifier
 from titan.storage.eod_history import session_window
+from titan.storage import nse_dated_history
 from titan.storage.nse_historical_identity import identity_master, udiff_name
 
 
@@ -161,7 +162,7 @@ def _normal_day(day: date, holidays: dict, specials: set) -> bool:
 
 
 def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
-           result: _Evidence, nse_isins: set[str], sme=None):
+           result: _Evidence, nse_isins: set[str], sme=None, *, prior_recovery=False):
     """Return unambiguous, validated bars keyed by listing; preserve ISIN and series across history."""
     rows = {}
     ambiguous = set()
@@ -170,24 +171,31 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
     bse_unknown = 0
     if exchange == "NSE":
         path = folder / "nse_market_data" / f"sec_bhavdata_full_{day:%d%m%Y}.csv"
-        prices = _source(path, cutoff, root, result, "nse")
-        proof = path.parent / udiff_name(day)
-        if proof.is_file() and not (folder / "reference_data" / "EQUITY_L.csv").is_file():
-            manifest = _json(path.parent / "manifest.json")
-            receipt = manifest["historical_identity"]
-            master = identity_master(day, proof.read_bytes(), prices, receipt, datetime.fromisoformat(manifest["finished_at"]))
-            result.hashes["historical_identity"] = receipt["sha256"]
-            result.sources.append(f"{proof.name} sha256={receipt['sha256']}")
+        if prior_recovery:
+            data, registry, at, hashes = nse_dated_history.recover(day, cutoff, folder)
+            result.received = at
+            result.hashes.update(hashes)
+            result.sources.extend(f"NSE prior-only recovery {day} prepared={at.isoformat()} {k} sha256={v}"
+                                  for k, v in hashes.items())
         else:
-            master = _source(folder / "reference_data" / "EQUITY_L.csv", cutoff, root, result, "equity_l")
-        registry = populate_universe_from_equity_l(master)
+            prices = _source(path, cutoff, root, result, "nse")
+            proof = path.parent / udiff_name(day)
+            if proof.is_file() and not (folder / "reference_data" / "EQUITY_L.csv").is_file():
+                manifest = _json(path.parent / "manifest.json")
+                receipt = manifest["historical_identity"]
+                master = identity_master(day, proof.read_bytes(), prices, receipt, datetime.fromisoformat(manifest["finished_at"]))
+                result.hashes["historical_identity"] = receipt["sha256"]
+                result.sources.append(f"{proof.name} sha256={receipt['sha256']}")
+            else:
+                master = _source(folder / "reference_data" / "EQUITY_L.csv", cutoff, root, result, "equity_l")
+            registry = populate_universe_from_equity_l(master)
+            data = parse_equity_delivery_csv(prices)
         symbols = defaultdict(list)
         for isin, listings in registry._by_isin.items():
             nse_isins.add(isin)
             for rec in listings:
                 symbols[rec.security.ticker, rec.security.series].append(rec.security)
-        data = parse_equity_delivery_csv(prices)
-        if sme:
+        if sme and not prior_recovery:
             from titan.pipeline.sme_identity import extend
             extend(symbols, data, sme, result, day)
             nse_isins.update(sec.isin for group in symbols.values() for sec in group)
@@ -528,11 +536,16 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
             if exchange not in open_exchanges:
                 continue
             try:
+                local, shadow = eod / str(day), archive / exchange / str(day)
+                conflict = conflicts.get((str(day), exchange))
+                recovery = not closed_context and nse_dated_history.eligible(
+                    day, signal_day, exchange, local, shadow, conflict)
                 rows, nse_isins = _verified_copy(
-                    (archive / exchange / str(day)) if closed_context else eod / str(day),
-                    None if closed_context else archive / exchange / str(day), result,
-                    lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence, nse_isins, sme),
-                    conflict_at=conflicts.get((str(day), exchange)),
+                    shadow if closed_context else local,
+                    None if closed_context or recovery else shadow, result,
+                    lambda folder, evidence: _daily(folder, day, exchange, cutoff, root, evidence,
+                                                     nse_isins, sme, prior_recovery=recovery),
+                    conflict_at=conflict,
                 )
                 delivery = getattr(staged, "bse_delivery_history", None)
                 if delivery and exchange == "BSE" and offset <= 20:

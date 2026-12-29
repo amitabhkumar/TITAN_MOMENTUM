@@ -2,6 +2,7 @@
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import re
 
 IST = timezone(timedelta(hours=5, minutes=30))
 MODES = ("EVENING_DISCOVERY", "MORNING_SCAN", "POST_MARKET_REVIEW", "WEEKLY_REVIEW")
@@ -64,6 +65,96 @@ def restore_context(parent_bytes, *, expected_sha256, source_id, carry):
                 trade_clearance=False, forecast_credit=False)
 
 
+def question_inventory(ledger, cutoff):
+    """Expose one warning per unresolved verified ledger row outside the current queue.
+
+    The source is the private ledger read by load_questions, never another digest,
+    a supplement, a new notice or an estimate of unresolved work.
+    """
+    if ledger.get("status") != "LOADED":
+        return dict(status=ledger["status"], reason=ledger.get("reason"),
+                    pending=None, blocks_completion=True)
+    primary = ledger["primary"]
+    resolved = primary["resolved"]
+    rows = [dict(q) for q in ledger["questions"] if q["id"] not in resolved]
+    result = dict(status="LOADED", ledger_sha256=ledger["sha256"],
+                  parent_sha256=ledger["parent_sha256"], recorded_at=ledger["recorded_at"],
+                  published=ledger["published"], input_count=len(ledger["questions"]),
+                  primary_status=primary["status"],
+                  resolved_sources={k: v["source_sha256"] for k, v in resolved.items()},
+                  pending=len(rows), pending_sha256=digest(rows), inherited_open_warnings=rows,
+                  trade_clearance=False, forecast_credit=False)
+    require(all(k == v["id"] for k, v in resolved.items()))
+    require(not set(resolved).intersection(primary["issues"]))
+    require(set(resolved) <= {q["id"] for q in ledger["questions"]})
+    _check_questions(result, cutoff)
+    return result
+
+
+def _check_questions(state, cutoff):
+    if state["status"] != "LOADED":
+        require(state["pending"] is None and state["blocks_completion"] is True
+                and "inherited_open_warnings" not in state)
+        return
+    rows = state["inherited_open_warnings"]
+    resolved = state["resolved_sources"]
+    require(isinstance(rows, list) and type(state["pending"]) is int and
+            state["pending"] == len(rows) and digest(rows) == state["pending_sha256"])
+    require(type(state["input_count"]) is int and len(rows) + len(resolved) == state["input_count"])
+    require(state["trade_clearance"] is state["forecast_credit"] is False)
+    require(not resolved or state["primary_status"] == "CHECKED")
+    require(all(re.fullmatch("[0-9a-f]{64}", h) for h in
+                (state["ledger_sha256"], state["parent_sha256"], *resolved.values())))
+    recorded, published = (datetime.fromisoformat(state[k]) for k in ("recorded_at", "published"))
+    require(recorded.utcoffset() is not None and published.utcoffset() is not None
+            and cutoff.utcoffset() is not None and recorded <= published <= cutoff)
+    seen = set(resolved)
+    for row in rows:
+        require(set(row) == {"id", "isin", "ticker", "kind", "source", "question", "required"})
+        require(all(type(v) is str and v.strip() and len(v) <= 4096 for v in row.values()))
+        require(row["id"] not in seen and re.fullmatch(r"IN[A-Z0-9]{9}[0-9]", row["isin"])
+                and row["kind"] in ("Issuer", "Ownership", "Settlement"))
+        seen.add(row["id"])
+
+
+def validate_continuity(doc):
+    """Recheck warning counts and identities at publication and on readback."""
+    state = doc.get("question_continuity")
+    post = doc.get("postmarket_continuity", {})
+    if "inherited_warning_sha256" in post:
+        rows = post["inherited_open_warnings"]
+        require(isinstance(rows, list) and len(rows) == post["inherited_warning_count"]
+                and digest(rows) == post["inherited_warning_sha256"])
+        require(not (post.get("question_ledger_status") == "LOADED" and state is not None))
+    # Pre-existing frozen publications use the original binding with no inventory.
+    if state is None:
+        return
+    _check_questions(state, datetime.fromisoformat(doc["handoff"]["observed"]))
+    history = doc.get("research_follow_up", {}).get("review", {}).get("history", {})
+    if history.get("status") == "LOADED":
+        require(state["status"] == "LOADED" and state["ledger_sha256"] == history["sha256"]
+                and state["input_count"] == history["input_count"] and state["pending"] == history["pending"]
+                and state["inherited_open_warnings"] == history["items"])
+        require(state["resolved_sources"] == {k: v["source_sha256"]
+                                             for k, v in history["primary"]["resolved"].items()})
+    scope = doc.get("carried_question_scope", {})
+    if scope.get("status") == "CHECKED":
+        require(scope["ledger_sha256"] == state["ledger_sha256"] and scope["pending"] == state["pending"]
+                and scope["evidence_resolved"] == sorted(state["resolved_sources"])
+                and [x["id"] for x in scope["decisions"]] == [x["id"] for x in state["inherited_open_warnings"]])
+    prior = doc["triage_summary"].get("parent_research", {})
+    diagnostic = prior.get("review_diagnostic", {})
+    if "parent_pending_count" in diagnostic:
+        carried = [p["pending_id"] for p in prior["carried_open"]]
+        answers = prior.get("assessments", {})
+        require(len(set(carried)) == len(carried) and not set(carried).intersection(answers)
+                and len(carried) + len(answers) == diagnostic["parent_pending_count"])
+        require(not answers or prior["status"] == "INTEGRATED")
+        register = doc.get("review_register", {})
+        if register.get("status") == "INDEXED":
+            require(sorted(carried) == sorted(r["parent"] for r in register["records"] if "parent" in r))
+
+
 def warning_rows(obj):
     if isinstance(obj, dict):
         for k, value in obj.items():
@@ -98,6 +189,7 @@ def binding(doc, recall, price_session):
                             ("nse_equity", "bse_equity", "nse_indices")))
         else:
             require(price_session is None or price_session < run["session_date"])
+    validate_continuity(doc)
     warnings = list(warning_rows([doc, recall]))
     return dict(schema="TITAN_REVIEW_1", run_id=run["run_id"], session=run["session_date"],
                 mode=run["mode"], target=meta["target"], price_session=price_session,

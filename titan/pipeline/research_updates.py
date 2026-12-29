@@ -250,6 +250,7 @@ def _worklist(parent, reviews, current, staged, filings):
 def load_parent_research(*, client, parent, raw, receipt, cutoff, target, current, staged):
     """One manifest lookup, at most one download. Fail closed without changing discovery."""
     fallback = {}
+    stage = "VERIFY_PARENT"
     try:
         from titan.common.calendar_gate import previous_trading_day
         # A verified closed-day evening can carry open questions across a
@@ -264,33 +265,52 @@ def load_parent_research(*, client, parent, raw, receipt, cutoff, target, curren
         fallback = {"parent_run_id": parent.run_id, "parent_sha256": receipt.json_sha256,
                     "retain_all_pending": True, "access_clearance": False, "forecast_credit": False,
                     "carried_open": [p.model_dump(mode="json") for p in parent.pending_items]}
+        prefix = f"sop_v3_research_{receipt.json_sha256}_"
+        source = dict(parent_session=evening, target=target, read_cutoff=cutoff.isoformat(),
+                      parent_file_id=receipt.json_file_id, parent_pending_count=len(parent.pending_items),
+                      expected_prefix=prefix)
+        fallback["review_diagnostic"] = source
         if signal != evening:
             LOG.warning("Closed-day evening %s after price session %s. Retaining pending only.", evening, signal)
+            source["reason"] = "CLOSED_DAY_PARENT"
             return {"status": "NO_REVIEW", **fallback}
+        stage = "INDEX_PARENT_SIGNALS"
         from titan.pipeline.session_evidence import digest
         previous = _obs(parent)
         fallback["parent_signals"] = {
             row.event_id: digest(previous[row.event_id].model_dump(mode="json"))
             for row in parent.pending_items if row.event_id in previous}
         fallback["parent_deal_links"] = _deal_aliases(parent.pending_items, current.pending_items)
-        prefix = f"sop_v3_research_{receipt.json_sha256}_"
+        stage = "LIST_REVIEWS"
         files = [f for f in client.list_files(client.ensure_folder("processed"))
                  if f["name"].startswith(prefix)]
+        source["matches"] = len(files)
         if not files:
+            source["reason"] = "NO_MATCHING_REVIEW"
+            LOG.warning("No matching private parent review. Retained %d pending.", len(parent.pending_items))
             return {"status": "NO_REVIEW", **fallback}
+        stage = "UNIQUE_REVIEW"
         _check(len(files) == 1, "conflicting reviews")
         item = files[0]
+        stage = "VERIFY_PUBLICATION_TIME"
         published = _time(item["modifiedTime"])
         _check(published <= cutoff, "review after cutoff")
+        stage = "VERIFY_FILENAME"
         expected = item["name"][len(prefix):]
         _check(re.fullmatch(HASH + r"\.json\.gz", expected), "invalid name")
+        stage = "DOWNLOAD_AND_DECOMPRESS"
         with gzip.GzipFile(fileobj=io.BytesIO(client.download_bytes(item["id"]))) as stream:
             content = stream.read(MAX_BYTES + 1)
+        stage = "VERIFY_CHECKSUM"
         digest = hashlib.sha256(content).hexdigest()
         _check(len(content) <= MAX_BYTES and digest + ".json.gz" == expected, "review checksum")
+        stage = "PARSE_JSON"
         doc = json.loads(content, object_pairs_hook=_distinct)
+        stage = "VALIDATE_PARENT_AND_REVIEW"
         rows = _validated(doc, parent, receipt, published, target)
+        stage = "VALIDATE_FILINGS"
         filings = _filings(doc, rows)
+        stage = "BUILD_WORKLIST"
         counts = Counter(x["disposition"] for x in rows.values())
         fields = ("decision_id", "disposition", "parent_decision_id", "event_id", "reviewed_ist",
                   "evidence", "countercase", "invalidation_or_proof", "next_check")
@@ -299,6 +319,7 @@ def load_parent_research(*, client, parent, raw, receipt, cutoff, target, curren
             "parent_run_id": parent.run_id, "parent_sha256": receipt.json_sha256,
             "review_run_id": doc["run_id"], "source_sha256": digest, "source_file_id": item["id"],
             "available_at": published.isoformat(), "read_cutoff": cutoff.isoformat(),
+            "review_diagnostic": dict(source, reason="MATCH_VERIFIED"),
             "dispositions": dict(counts), "forecast_credit": False,
             "access_clearance": False,
             "assessments": {pid: {k: x[k] for k in fields} for pid, x in rows.items()
@@ -309,5 +330,7 @@ def load_parent_research(*, client, parent, raw, receipt, cutoff, target, curren
             "current_worklist": _worklist(parent, rows, current, staged, filings),
         }
     except Exception as exc:
-        LOG.warning("Parent research rejected (%s). Retain the complete pending queue.", type(exc).__name__)
+        fallback.setdefault("review_diagnostic", {})["reason"] = stage
+        LOG.warning("Parent research rejected at %s (%s). Retain the complete pending queue.",
+                    stage, type(exc).__name__)
         return {"status": "REJECTED", "error_type": type(exc).__name__, "retain_all_pending": True, **fallback}
