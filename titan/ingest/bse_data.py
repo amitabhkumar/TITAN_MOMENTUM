@@ -616,16 +616,22 @@ def observe_announcement_count(result, n, backward, count, expected):
         result["lower_count"] = dict(page=n, before=expected, observed=count)
         return
     if "lower_count" in result:
-        # After a corroborated increase and recovery, a later interior snapshot
-        # may lag the peak. Record its *actual* count for positional verification.
+        # After a corroborated increase an older snapshot may span adjacent
+        # outward pages. Only retain the same previously observed one-row lag.
+        # A run of these pages requires a full return at the high count below.
         # Do not revisit the page, lower the target or move the turning point.
         earlier = result.get("additional_reversals", [])
         previous = earlier[-1] if earlier else result["lower_count"]
         separated = (backward and not previous.get("backward")) or (
             n < previous["page"] - 1 if backward else n > previous["page"] + 1
         )
+        same_snapshot = (
+            not backward and not previous.get("backward") and n == previous["page"] + 1
+            and previous["before"] == expected and previous["observed"] == count == expected - 1
+            and result.get("row_count_changes") and result["row_count_changes"][-1]["before"] == count
+        )
         if ("initial_rows" in result and result.get("first_page_rows") == 50
-                and separated and 0 < expected - count <= 2
+                and (separated or same_snapshot) and 0 < expected - count <= 2
                 and (3 if backward else 1) < n < (expected + 49) // 50
                 and (count - 1) // 50 == (expected - 1) // 50):
             result.setdefault("additional_reversals", []).append(
@@ -782,7 +788,7 @@ def reconcile_late_prefix(forward, returning, target):
 
 
 def _verify_repeated_reversals(forward, returning):
-    """Accept only isolated, bounded drops with subsequent corroboration.
+    """Validate bounded drops and independently corroborate any adjacent lag.
 
     Walk the genuine observations in acquisition order, counting the pivot once.
     The final three observations must independently report the highest total.
@@ -796,13 +802,20 @@ def _verify_repeated_reversals(forward, returning):
         raise ValueError("Unconfirmed announcement high-water count")
     peak = counts[0]
     reversals = 0
+    full_return = all(total == highest for total, _ in returning)
     for index, count in enumerate(counts):
         if count < peak:
-            if (index == pages - 1 or count < peak - 2 or counts[index - 1] != peak
-                    or counts[index + 1] < peak or (not reversals and (
+            if (index == pages - 1 or count < peak - 2 or (not reversals and (
                         index >= pages or peak == counts[0] or count != peak - 1
                         or count not in counts[:index]))):
                 raise ValueError("Unconfirmed announcement reversal")
+            if counts[index - 1] < peak or counts[index + 1] < peak:
+                # Every adjacent observation must match the same known old
+                # total. The pivot and all reverse pages must form a complete
+                # independent list. verify_mixed_counts then checks every slot.
+                if (not full_return or index >= pages - 1 or count != peak - 1
+                        or count not in counts[:counts.index(peak)]):
+                    raise ValueError("Unconfirmed consecutive announcement lag")
             reversals += 1
         else:
             peak = count
