@@ -146,3 +146,11 @@ class TestDeliveryRecovery(unittest.TestCase):
         self.approval.rename(path)
         self.approval.symlink_to(path)
         self.assertIsNone(self.attach())
+
+
+class TestHistoryIsolation(unittest.TestCase):
+    def test_dated_delivery_cannot_mutate_nse_manifest_tree(self):
+        calendars = Path(bd.__file__).resolve().parents[1] / "calendars"
+        self.assertEqual(bd._HISTORY, calendars / "bse_history")
+        self.assertNotIn(calendars / "history", bd._HISTORY.parents)
+        self.assertNotEqual(calendars / "history", bd._HISTORY)
