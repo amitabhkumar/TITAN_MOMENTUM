@@ -55,18 +55,41 @@ def transfer(client, factory, tasks: Sequence, manifests, mime):
         if path.name in names:
             raise ValueError("Duplicate staging path")
         names.add(path.name)
-    # Replace N lookups with one paged listing before and after each dense folder.
-    # Small folders retain the existing client path.
-    before = {f: _snapshot(client, f, names) for f, names in expected.items() if len(names) >= 8}
-    inventory_seconds = monotonic() - started
+    # Check sparse folders too. This avoids redundant writes and catches
+    # ambiguous destinations before any file is created or replaced.
     workers = local()
     counts = Counter()
     elapsed = Counter()
 
-    def send(folder, path):
+    def connection():
         if not hasattr(workers, "client"):
             workers.client = factory()
-        transport = workers.client
+        return workers.client
+
+    def inventory(pool, folders):
+        """Bound independent read-only listings to the existing worker window."""
+        if len(folders) == 1:
+            folder, names = next(iter(folders.items()))
+            return {folder: _snapshot(client, folder, names)}
+
+        def inspect(folder, names):
+            return folder, _snapshot(connection(), folder, names)
+
+        observed = {}
+        pending = set()
+        todo = iter(folders.items())
+        while len(observed) < len(folders):
+            while len(pending) < WINDOW:
+                item = next(todo, None)
+                if item is None:
+                    break
+                pending.add(pool.submit(inspect, *item))
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            observed.update(f.result() for f in done)
+        return observed
+
+    def send(folder, path):
+        transport = connection()
         data = path.read_bytes()
         digest = sha256(data).hexdigest()
         old = before.get(folder, {}).get(path.name)
@@ -74,7 +97,7 @@ def transfer(client, factory, tasks: Sequence, manifests, mime):
         if old and old[1] == digest:
             fid, action = old[0], "reused"
         else:
-            insert = folder in before and not old
+            insert = not old
             write = transport.create_bytes if insert else transport.upsert_bytes
             try:
                 fid, _ = write(folder, path.name, data, mimetype=mime(path))
@@ -112,9 +135,8 @@ def transfer(client, factory, tasks: Sequence, manifests, mime):
                 largest_latency = max(largest_latency, seconds)
                 large += int(size > LARGE)
             write_end = monotonic()
-            for folder, files in written.items():
-                if _snapshot(client, folder, files) != files:
-                    raise ValueError("Drive staging readback differs")
+            if inventory(pool, written) != written:
+                raise ValueError("Drive staging readback differs")
             verified = True
         finally:
             end = monotonic()
@@ -125,12 +147,18 @@ def transfer(client, factory, tasks: Sequence, manifests, mime):
                      end - boundary, largest_latency)
 
     with ThreadPoolExecutor(max_workers=WINDOW) as pool:
+        before = inventory(pool, expected)
+        inventory_seconds = monotonic() - started
+        existing = [fid for scope in before.values() for fid, _ in scope.values()]
+        if len(existing) != len(set(existing)):
+            raise ValueError("Shared Drive staging identity before transfer")
+
         def kind(item):
             name = item[1].name
             return 2 if name == "ingest_summary.json" else int(name in manifests or name == "manifest.json")
         for group, label in enumerate(("content", "manifest", "summary")):
             phase(pool, [item for item in tasks if kind(item) == group], label)
-    LOG.info("TITAN_TRANSFER_TIMING inventory_s=%.3f dense_folders=%d", inventory_seconds, len(before))
+    LOG.info("TITAN_TRANSFER_TIMING inventory_s=%.3f folders=%d", inventory_seconds, len(before))
     LOG.info("TITAN_STAGING verified=%d wall_s=%.3f counts=%s cumulative_seconds=%s",
              len(tasks), monotonic() - started, dict(counts), dict(elapsed))
     return dict(counts)

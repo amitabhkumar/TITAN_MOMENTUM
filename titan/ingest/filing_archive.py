@@ -258,12 +258,16 @@ def evidence(item, raw, *, deferred=False):
     return buf.getvalue()
 
 
-def read_isolated_sources(client):
+def read_isolated_sources(client, *, recover_into=None):
     """Discover only a completed attachment subtask. Other verification stages are independent.
     No partial forecast, access status, old plan or answer can flow into the live queue.
     """
     sources = {}
-    for folder in client.list_folders(client.root_folder_id):
+    folders = client.list_folders(client.root_folder_id)
+    if recover_into is not None:
+        from titan.ingest.recovered_originals import Originals
+        recover_into.recovered = Originals(client, folders=folders)
+    for folder in folders:
         match = re.fullmatch(r"isolated_R75_([a-f0-9]{7})_([0-9]{8})", folder["name"])
         if not match:
             continue
@@ -612,7 +616,13 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
             counts["same_unreadable_url"] += 1
             continue
         try:
-            if item["url"] in visited:
+            recovered = (archive.recovered.read(item)
+                         if hasattr(archive, "recovered") and item["url"] not in visited else None)
+            if recovered is not None:
+                raw, trace = recovered
+                item = dict(item, original_recovery=trace)
+                counts["verified_recovery"] += 1
+            elif item["url"] in visited:
                 with ZipFile(BytesIO(archive.read(visited[item["url"]]))) as source:
                     raw = source.read("original.pdf")
                     proof = json.loads(source.read("receipt.json"))
@@ -699,7 +709,7 @@ def run(directory, day, start, budget, withheld=None):
     if not config:
         raise ValueError("Missing storage")
     store = Archive(GoogleDriveClient(build_drive_service(config), config.root_folder_id))
-    store.isolated = read_isolated_sources(store.drive)
+    store.isolated = read_isolated_sources(store.drive, recover_into=store)
     store.batch_keys = retained_batch_keys(store.drive)
     try:
         watch = attention(directory, day)
