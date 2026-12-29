@@ -228,10 +228,58 @@ def _phase(job, label):
             job, label, returned, monotonic() - t)
 
 
+def _pm_missing(job, staging, day, started):
+    from titan.ingest.postmarket_filings import scheduled as collect_new
+    with _phase(job, "postmarket_missing"):
+        collect_new(staging, day, started)
+
+
+def _local_hashes(raw):
+    require(set(raw) == set(NAMES) and all(raw.values()), "incomplete local publication")
+    return {k: sha256(v).digest() for k, v in raw.items()}
+
+
+def _stage(sync, job, staging, day, started, concurrent_capture):
+    """The isolated attachment process writes only private evidence and its own token.
+
+    Keep the Drive client on its original thread. Join before attempting publication,
+    even if the worker fails or the staging writer itself must abort.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from titan.pipeline.publication_sync import snapshot
+
+    def stage():
+        with _phase(job, "sync"):
+            sync.sync_up()
+
+    if not concurrent_capture:
+        stage()
+        return None
+
+    def prepare():
+        # Do the same local publication validation as sync_up before opening a browser.
+        # Keep a separate hash binding across the independent staging transfer.
+        with _phase(job, "preflight"):
+            return _local_hashes(snapshot(staging.parent / "processed", sync.frozen_dir,
+                                          job=job, session=day))
+
+    try:
+        before = prepare()
+    except Exception:
+        stage()  # Retain the ordinary staging and error path. No browser allowed.
+        raise
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(_pm_missing, job, staging, day, started)
+        stage()
+    return before, task
+
+
 def release(sync, job, staging, day, started, scheduled, ok, trading):
     """The CLI stages once, runs at most one worker, then explicitly releases the review."""
-    with _phase(job, "sync"):
-        sync.sync_up()
+    pm = job == "run-postmarket" and scheduled and trading is True and staging is not None
+    concurrent_capture = bool(ok and pm and (staging / "ingest-postmarket" / day /
+                              "bse_postmarket_snapshots" / "announcements" / "manifest.json").is_file())
+    overlap = _stage(sync, job, staging, day, started, concurrent_capture)
     from titan.pipeline.withheld_review import preserve
     staged = getattr(sync, "_daily_snapshot", None)
     if not ok:
@@ -247,10 +295,13 @@ def release(sync, job, staging, day, started, scheduled, ok, trading):
         return
     stage = "FILING"
     try:
-        if job == "run-postmarket" and scheduled and trading is True and staging is not None:
-            from titan.ingest.postmarket_filings import scheduled as collect_new
-            with _phase(job, "postmarket_missing"):
-                collect_new(staging, day, started)
+        if overlap is not None:
+            before, task = overlap
+            task.result()
+            require(staged and _local_hashes(staged[1]) == before,
+                    "publication changed during parallel staging")
+        elif pm:
+            _pm_missing(job, staging, day, started)
         if job in archive.JOBS and scheduled:
             directory = staging / archive.JOBS[job] / day / "bse_data" / "announcements"
             if trading or (directory / "manifest.json").is_file():
