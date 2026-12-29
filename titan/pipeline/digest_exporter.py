@@ -454,7 +454,9 @@ def export_sop_v3_processed_artifacts(
     outstanding_pdfs: list[FreezeRecord] | None = None,
     parent_research: dict[str, Any] | None = None,
     review_state: tuple | None = None,
+    continuity_ledger: dict[str, Any] | None = None,
     observed_cutoff: datetime | None = None,
+    weekly_review: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """
     Build and atomically write the two compact ChatGPT-ready SOP V3.0 JSONs:
@@ -902,6 +904,11 @@ def export_sop_v3_processed_artifacts(
                     ann["identity_reference"] = binding["code"]
                     ann["identity_status"] = "RESEARCH_ONLY"
                     ann["access_label"] = "Unknown"
+    if weekly_review is not None:
+        if (report.mode != RunMode.WEEKLY_REVIEW or weekly_review["review_run_id"] != report.run_id
+                or weekly_review["review_date_saturday"] != session_date):
+            raise ValueError("Unrelated weekly report")
+        digest_payload["weekly_review"] = weekly_review
     if review_state is not None:
         from titan.pipeline.postmarket_continuity import attach
         attach(digest_payload, review_state, getattr(staged_data, "bse_announcement_evidence", None))
@@ -1004,6 +1011,11 @@ def export_sop_v3_processed_artifacts(
         summary["announcement_exceptions"] = observations
         digest_payload["listing_scope"] = summary
     carry = getattr(staged_data, "open_questions", None)
+    if continuity_ledger is not None:
+        carry = continuity_ledger
+    if carry is not None and observed_cutoff is not None:
+        from titan.pipeline.review_contract import question_inventory
+        digest_payload["question_continuity"] = question_inventory(carry, observed_cutoff)
     if carry and "report_scope" in carry:
         digest_payload["carried_question_scope"] = carry["report_scope"]
         if "research_follow_up" not in digest_payload:

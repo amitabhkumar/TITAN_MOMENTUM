@@ -674,11 +674,13 @@ class GoogleDriveStateSync:
         from titan.pipeline.publication_sync import versions
         processed_items = self.client.list_files(processed_folder_id)
         self._publication_versions = versions(processed_items)
+        self._restored_processed = {}
         for item in processed_items:
             name = str(item.get("name", ""))
             if name.endswith(".json"):
                 raw = self.client.download_bytes(str(item["id"]))
                 (processed_dir / name).write_bytes(raw)
+                self._restored_processed[name] = hashlib.sha256(raw).digest()
                 processed_pulled += 1
 
         from googleapiclient.errors import HttpError
@@ -796,7 +798,7 @@ class GoogleDriveStateSync:
             folder, path = item
             client.upsert_bytes(folder, path.name, path.read_bytes(), mimetype=self._guess_mimetype(path))
 
-        if (self._job not in ("run-evening", "run-morning", "run-postmarket") or len(tasks) < 16
+        if (self._job not in ("run-evening", "run-morning", "run-postmarket", "run-weekly") or len(tasks) < 16
                 or type(self.client) is not GoogleDriveClient):
             for item in tasks:
                 upload(self.client, item)
@@ -945,6 +947,10 @@ class GoogleDriveStateSync:
                     continue  # Private inputs are immutable. Preserve their availability time.
                 if p.name.startswith(".") or p.name.endswith(".tmp") or p.name == "sop_v3_bse_filing_reviews.json":
                     continue
+                # An input read during sync_down is never a fresh producer receipt.
+                # Re-uploading it can erase a newer source and reset its availability.
+                if getattr(self, "_restored_processed", {}).get(p.name) == hashlib.sha256(p.read_bytes()).digest():
+                    continue
                 self.client.upsert_bytes(
                     processed_folder_id,
                     p.name,
@@ -956,8 +962,8 @@ class GoogleDriveStateSync:
                 raw = snapshot(processed_dir, self.frozen_dir, job=self._job, session=self._session_date)
                 if archive_failures:
                     raise OSError("EOD archive incomplete. Review publication withheld.")
-                if self._job in ("run-morning", "run-evening", "run-postmarket",
-                                 "pipeline-morning", "pipeline-evening", "pipeline-postmarket"):
+                if self._job in ("run-morning", "run-evening", "run-postmarket", "run-weekly",
+                                 "pipeline-morning", "pipeline-evening", "pipeline-postmarket", "pipeline-weekly"):
                     daily_snapshot = processed_folder_id, raw
                 else:
                     processed_files_pushed += commit(self.client, processed_folder_id, raw,

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from titan.common.calendar_gate import IST, previous_trading_day
 from titan.pipeline.bse_triage import classify_bse_notice
 from titan.pipeline.queue_integrity import canonical_hash, object_pairs
-from titan.pipeline.review_contract import warning_rows
+from titan.pipeline.review_contract import validate_continuity, warning_rows
 from titan.schemas.sop_v3_models import PendingItem, UniqueItemAccounting
 
 LOG = logging.getLogger(__name__)
@@ -96,7 +96,10 @@ def latest_worker(client, doc, digest_hash, cutoff):
         folder = matches[0]
     pattern = "research-" + cutoff.astimezone(IST).strftime("%Y%m%d") + r"T[0-9]{12}-([0-9a-f]{64})[.]json"
     matches = [i for i in client.list_files(folder) if re.fullmatch(pattern, i["name"])]
-    require(len(matches) == 1)
+    if not matches:
+        return dict(status="UNVERIFIED", reason="NO_WORKER_RECEIPT")
+    if len(matches) != 1:
+        return dict(status="UNVERIFIED", reason="AMBIGUOUS_WORKER_RECEIPTS", matches=len(matches))
     item = matches[0]
     require(datetime.fromisoformat(item["modifiedTime"]) <= cutoff)
     raw = client.download_bytes(item["id"])
@@ -133,8 +136,12 @@ def prior_context(doc, recall):
     day = previous_trading_day(doc["run_metadata"]["session_date"])
     verified = prices.get("expected") == day and prices.get("gaps") == [] and all(
         prices.get(k) == [day] for k in ("nse_equity", "bse_equity", "nse_indices"))
+    validate_continuity(doc)
+    warnings = list(warning_rows([doc, recall]))
     meta = dict(parent=doc["run_metadata"]["run_id"], revision=canonical_hash(doc),
-                inherited_open_warnings=list(warning_rows([doc, recall])),
+                inherited_open_warnings=warnings, inherited_warning_count=len(warnings),
+                inherited_warning_sha256=canonical_hash(warnings),
+                question_ledger_status=doc.get("question_continuity", {}).get("status", "UNVERIFIED"),
                 prior_price_session=day if verified else None,
                 prior_sector_map=doc.get("sector_map_coverage", {}),
                 prior_memberships=doc.get("index_memberships", {}),
@@ -236,9 +243,16 @@ def prepare(folder, storage, history, staged, session, cutoff, run_id):
     if history is not None:
         try:
             doc, recall, digest_hash = morning(folder, storage, history, session, cutoff)
-            worker = latest_worker(storage.client, doc, digest_hash, cutoff)
         except Exception as exc:
-            LOG.warning("Review parent or research receipt held: %s", type(exc).__name__)
+            LOG.warning("Morning publication held: %s", type(exc).__name__)
+        else:
+            # A missing worker must not invalidate a separately verified morning parent.
+            try:
+                worker = latest_worker(storage.client, doc, digest_hash, cutoff)
+            except Exception as exc:
+                LOG.warning("Worker receipt held: %s", type(exc).__name__)
+                worker = dict(status="UNVERIFIED", reason="WORKER_VERIFICATION_FAILED",
+                              error_type=type(exc).__name__)
     # If a synced publication cannot be matched, the frozen index still supplies
     # a separately pinned pending inventory. No identity, price or access reuse.
     raw = staged.bse_announcements if staged else []
@@ -306,6 +320,8 @@ def attach(doc, state, acquisition):
 
 
 def validate_inventory(doc):
+    if "handoff" in doc:
+        validate_continuity(doc)
     meta = doc["postmarket_continuity"]
     q = doc["triage_summary"]["pending_items"]
     n = meta["inherited"]

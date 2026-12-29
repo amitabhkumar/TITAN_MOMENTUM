@@ -40,10 +40,12 @@ def compact(text):
 def check_source(body, pages, terms):
     """Independently read the actual bytes. Never supply credentials or modify a PDF."""
     from pypdf import PdfReader
+    from titan.ingest.pdf_guard import page_text
     try:
         pdf = PdfReader(BytesIO(body), strict=False)
-        require(len(pdf.pages) == len(pages))
-        observed = [compact(page.extract_text() or "") for page in pdf.pages]
+        require(not pdf.is_encrypted and 0 < len(pdf.pages) == len(pages) <= 25)
+        digest = archive.checksum(body)
+        observed = [compact(page_text(page, digest, n)) for n, page in enumerate(pdf.pages, 1)]
     except Exception as error:
         raise ValueError("Original cannot be checked") from error
     require(all(len(text) >= 60 for text in observed))

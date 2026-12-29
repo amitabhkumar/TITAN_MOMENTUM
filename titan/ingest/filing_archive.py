@@ -74,7 +74,7 @@ def merge_rows(rows):
     return sorted(merged, key=lambda t: (t["tier"], t["public"], t["news"]))
 
 
-def read_capture(folder, day, start):
+def read_capture(folder, day, start, *, require_dom_receipts=False):
     """Use only hash-checked official response rows and links in saved page snapshots."""
     manifest = json.loads((folder / "manifest.json").read_bytes())
     if manifest["dataset"] != "announcements" or manifest["requested_report_date"] != day:
@@ -111,7 +111,11 @@ def read_capture(folder, day, start):
                 raise ValueError("Mismatched page time")
             snapshot = folder / (file[:-5] + "_after_dom.json")
             if snapshot.is_file():
-                for a in json.loads(snapshot.read_bytes()).get("links", []):
+                body = snapshot.read_bytes()
+                if require_dom_receipts or "after_dom" in request:
+                    if request.get("after_dom") != dict(file=snapshot.name, bytes=len(body), sha256=checksum(body)):
+                        raise ValueError("Unverified filing links")
+                for a in json.loads(body).get("links", []):
                     url = a.get("url") or ""
                     filename = attachment(url)
                     if filename:
@@ -426,7 +430,7 @@ class Archive:
         return True
 
 
-def finish_text(archive, deadline, stopped):
+def finish_text(archive, deadline, stopped, *, only=None):
     """Extract from durable originals only after collection. Source receipts never change."""
     from pypdf import PdfReader
     queue = sorted(name.removesuffix(".source.zip") for name in archive.files
@@ -436,6 +440,8 @@ def finish_text(archive, deadline, stopped):
     for key in queue:
         if stopped or time.monotonic() + 45 >= deadline:
             break
+        if only is not None and key not in only:
+            continue
         with ZipFile(BytesIO(archive.read(key + ".source.zip"))) as bundle:
             proof = json.loads(bundle.read("receipt.json"))
             raw = bundle.read("original.pdf")
@@ -515,7 +521,7 @@ def _transport_complete(status):
             and status["forecast_credit"] is False)
 
 
-def process(items, issues, day, archive, collect, deadline, *, watch=None):
+def process(items, issues, day, archive, collect, deadline, *, watch=None, withheld=None):
     from titan.ingest.held_filings import held, preserve, use_verified
     old, since = archive.previous()
     # New installations start with the first live day. Do not backfill historical filings.
@@ -569,6 +575,15 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
             counts["held_alias"] += len(aliases)
             holds.extend(aliases)
             eligible = [item for item in eligible if item["url"] not in blocked]
+    if withheld:
+        # Retain older pending rows. This restricted worker cannot retry, resolve or
+        # newly request an earlier plan's URL, even if the notice was relisted.
+        prior_keys = {request_key(r) for r in old}
+        prior_urls = {r["url"] for r in old if r.get("url")}
+        deferred = [r for r in eligible if request_key(r) in prior_keys or r["url"] in prior_urls]
+        counts["withheld_prior"] = len(deferred)
+        holds.extend(deferred)
+        eligible = [r for r in eligible if request_key(r) not in prior_keys and r["url"] not in prior_urls]
     if watch:
         eligible = prioritized(eligible, watch)
     key = datetime.now(IST).strftime("%Y%m%d%H%M%S%f")
@@ -577,9 +592,10 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
                        not issues)
     archive.put("plan-" + key + ".json", pack(dict(
         case_sources=carry,
-        shared_sources={r["url"]: reusable_urls[r["url"]] for r in eligible if r["url"] in reusable_urls},
+        shared_sources={r["url"]: reusable_urls[r["url"]] for r in eligible + holds if r["url"] in reusable_urls},
         schema=VERSION, day=day, since=since, issues=issues, captured=items, pending=eligible + holds,
-        counts=dict(counts), as_of=stamp(), research_complete=False)))
+        counts=dict(counts), as_of=stamp(), research_complete=False,
+        **({"withheld_sha256": withheld} if withheld else {}))))
     visited = dict(reusable_urls)
     failure = None
     initial_holds = counts["document_held"]
@@ -637,7 +653,10 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
         outstanding.pop(request_key(item))
         worst = max(worst, time.monotonic() - tick)
     started = time.monotonic()
-    text = finish_text(archive, deadline, failure)
+    if withheld:
+        text = finish_text(archive, deadline, failure, only={request_key(r) for r in eligible})
+    else:
+        text = finish_text(archive, deadline, failure)
     timers["deferred_wall_s"] = time.monotonic() - started
     timers["longest_completed_s"] = worst
     timers.update(getattr(archive, "totals", {}))
@@ -658,15 +677,24 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None):
         raise ValueError("Missing original accounting")
     result.update(transport_complete=_transport_complete(result), missing_by_key=outstanding,
                   timing=dict(timers), plan="plan-" + key + ".json")
+    if withheld:
+        result.update(withheld_sha256=withheld, publishable=False)
     archive.put("status-" + key + ".json", pack(result))
     return result
 
 
-def run(directory, day, start, budget):
+def run(directory, day, start, budget, withheld=None):
     from titan.ingest.filing_browser import Browser
     from titan.storage.gdrive import GDriveConfig, GoogleDriveClient, build_drive_service
     deadline = time.monotonic() + int(budget)
-    items, issues = read_capture(Path(directory), day, datetime.fromisoformat(start))
+    items, issues = read_capture(Path(directory), day, datetime.fromisoformat(start),
+                                 require_dom_receipts=bool(withheld))
+    if withheld:
+        from titan.pipeline.filing_publication import withheld_capture, marker
+        withheld_capture(Path(directory), day, datetime.fromisoformat(start), withheld, items, issues)
+        # A second invocation for this run is never a reason to revisit the exchange.
+        with marker(Path(directory).parents[4] / "processed", start).open("xb") as stream:
+            stream.write(pack(dict(withheld_sha256=withheld, publishable=False)))
     config = GDriveConfig.from_env()
     if not config:
         raise ValueError("Missing storage")
@@ -679,18 +707,21 @@ def run(directory, day, start, budget):
         LOG.warning("TITAN_FILING_WATCH unavailable")
         watch = {}
     if time.monotonic() + 50 >= deadline:
-        status = process(items, issues, day, store, None, deadline, watch=watch)
+        status = process(items, issues, day, store, None, deadline, watch=watch, withheld=withheld)
     else:
         with Browser() as reader:
-            status = process(items, issues, day, store, reader.download, deadline, watch=watch)
+            status = process(items, issues, day, store, reader.download, deadline, watch=watch, withheld=withheld)
     LOG.warning("TITAN_FILING_STATUS %s", json.dumps({k:v for k,v in status.items()
                                                       if k != "missing_by_key"}))
     if status["pending_downloads"]:
         LOG.error("TITAN_FILING_INCOMPLETE pending=%d stop=%s", status["pending_downloads"], status["stopped"])
-    from titan.ingest.research_receipt import finish
     if getattr(store, "invalid_reviews", False):
         LOG.warning("TITAN_RESEARCH_RECEIPT held conflicting readback")
         return False
+    if withheld:
+        LOG.warning("TITAN_FILING_WITHHELD evidence_only=true publishable=false sha256=%s", withheld)
+        return status["transport_complete"]
+    from titan.ingest.research_receipt import finish
     # Keep the research receipt separate from issuance and bind it to the saved status.
     store.transport = status
     joined = finish(directory, day, store, deadline, stamp())
@@ -723,7 +754,7 @@ def filing_limit(started, observed, job):
     return max(0, int((stop - now).total_seconds()) - EXIT_RESERVE)
 
 
-def after_sync(job, root, day, started):
+def after_sync(job, root, day, started, *, withheld=None):
     """Bounded child after staging, before any review publication."""
     try:
         if job not in JOBS or day != started.date().isoformat():
@@ -734,8 +765,10 @@ def after_sync(job, root, day, started):
             LOG.warning("TITAN_FILING_DEFERRED budget")
             return False
         directory = root / JOBS[job] / day / "bse_data" / "announcements"
-        proc = subprocess.run([sys.executable, "-m", __name__, str(directory), day,
-                               started.isoformat(), str(limit-10)], timeout=limit, check=False)
+        args = [sys.executable, "-m", __name__, str(directory), day, started.isoformat(), str(limit-10)]
+        if withheld:
+            args.append(withheld)
+        proc = subprocess.run(args, timeout=limit, check=False)
         if proc.returncode:
             LOG.warning("TITAN_FILING_INCOMPLETE worker exit %d", proc.returncode)
         return proc.returncode == 0

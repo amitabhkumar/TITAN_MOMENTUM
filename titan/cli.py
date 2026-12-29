@@ -619,6 +619,25 @@ def _run_formal_pipeline_job(
         unknown_pdf = set(history.unknown_pdf)
         unverified_claims = set(history.unverified_link_claims)
 
+    # Weekly and closed-session reviews have no live discovery ledger. If a
+    # morning publication was held, read the independently pinned ledger here
+    # too. Never restore an unverified morning queue or inherit its decisions.
+    continuity_ledger = None
+    if (drive_client is not None and mode in (RunMode.WEEKLY_REVIEW, RunMode.POST_MARKET_REVIEW)
+            and (review_state is None or review_state[0].get("question_ledger_status") != "LOADED")):
+        from titan.pipeline.review_followup import load_questions
+        continuity_ledger = load_questions(drive_client, observed_cutoff)
+        if continuity_ledger["status"] != "LOADED":
+            completeness = ReportCompleteness.PRELIMINARY
+            history_notes.append("Private question ledger unavailable. Outstanding count unverified.")
+        else:
+            evidence = continuity_ledger["primary"]
+            n = len(continuity_ledger["questions"]) - len(evidence["resolved"])
+            if n or evidence["status"] == "SOURCE_HELD" or evidence["issues"]:
+                completeness = ReportCompleteness.PRELIMINARY
+                history_notes.append(f"Private ledger retains {n} open questions outside the current queue.")
+
+    weekly_payload = None
     # Weekly strategy review ledger generation (SOP-19)
     if mode == RunMode.WEEKLY_REVIEW:
         sat_dt = date.fromisoformat(session_date)
@@ -627,8 +646,9 @@ def _run_formal_pipeline_job(
         latest_outcomes = list(outcome_ledger.load_latest_by_decision_event().values())
         observations = [
             V3OutcomeObservation(
-                setup_type=SetupType.EVENT,
-                confidence="Medium",
+                # Outcome records do not carry an authenticated original setup or confidence.
+                setup_type=None,
+                confidence=None,
                 outcome=o,
             )
             for o in latest_outcomes
@@ -650,6 +670,13 @@ def _run_formal_pipeline_job(
             unknown_pdf=frozenset(unknown_pdf),
             unindexed=frozenset(history.unindexed) if history is not None else frozenset(),
         )
+        from titan.pipeline.weekly_release import coverage
+        weekly_payload = weekly_report.model_dump(mode="json")
+        timing = coverage(session_date, prior_records, history.unknown_json if history is not None else ())
+        weekly_payload["freeze_timing"] = timing
+        history_notes.append("Prior seven days, JSON freeze timing only. " +
+                             ", ".join(f"{k} {v}" for k, v in sorted(timing["counts"].items())) +
+                             ". Separate issuance evidence required.")
         history_notes.extend(weekly_report.unavailable_inputs)
         weekly_ledger.append_report(weekly_report)
         logger.info(
@@ -756,6 +783,8 @@ def _run_formal_pipeline_job(
         outstanding_pdfs=outstanding,
         parent_research=parent_research,
         review_state=review_state,
+        continuity_ledger=continuity_ledger,
+        weekly_review=weekly_payload,
         observed_cutoff=observed_cutoff,
     )
     logger.info(
@@ -1009,6 +1038,9 @@ def dispatch(
                 from titan.pipeline.filing_publication import release
                 release(drive_sync, job, staging_dir, session_date, start_ist,
                         target_date is None, review_ok, gate.is_trading_day)
+            elif job in ("run-weekly", "pipeline-weekly"):
+                from titan.pipeline.weekly_release import release as release_weekly
+                release_weekly(drive_sync, job, session_date, start_ist, target_date is None, review_ok)
             else:
                 drive_sync.sync_up()
 

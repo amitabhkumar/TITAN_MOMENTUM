@@ -54,7 +54,8 @@ def load_questions(client, cutoff):
         _require(data["schema"] == 1 and data["scope"] == "OPEN_QUESTIONS_ONLY")
         _require(re.fullmatch(HASH, data["parent_sha256"]))
         recorded = _timestamp(data["recorded_at"])
-        _require(recorded <= published and data["count"] == len(data["questions"]))
+        _require(recorded <= published and type(data["count"]) is int
+                 and isinstance(data["questions"], list) and data["count"] == len(data["questions"]))
         seen = set()
         questions = []
         for row in data["questions"]:
@@ -68,9 +69,10 @@ def load_questions(client, cutoff):
         ledger = {"status": "LOADED", "sha256": digest, "parent_sha256": data["parent_sha256"],
                 "recorded_at": recorded.isoformat(), "published": published.isoformat(),
                 "questions": questions}
-        ledger["primary"] = collect(client, files, ledger, cutoff)
-        from titan.pipeline.case_sources import independent
+        # A source lookup failure must never erase a validated inventory.
         try:
+            ledger["primary"] = collect(client, files, ledger, cutoff)
+            from titan.pipeline.case_sources import independent
             independent(client, files, ledger, cutoff)
         except Exception as exc:
             ledger["primary"] = {"status": "SOURCE_HELD", "issues": [], "resolved": {},

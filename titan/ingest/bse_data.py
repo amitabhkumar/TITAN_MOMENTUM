@@ -566,6 +566,7 @@ def announcement_ui_response(
             and q.get("strType") == ["C"]
         )
 
+    meta = None
     try:
         with page.expect_response(matches, timeout=90000) as event:
             with timed(result, "pagination_click" if backward or n > 1 else "submit_click", page=n, label=label):
@@ -596,14 +597,16 @@ def announcement_ui_response(
             )
         return obj
     finally:
-        write_blob(dest, label + "_after_dom.json", json.dumps(snapshot_page(page), ensure_ascii=False).encode())
+        snapshot = write_blob(dest, label + "_after_dom.json", json.dumps(snapshot_page(page), ensure_ascii=False).encode())
+        if meta is not None:
+            meta["after_dom"] = snapshot
 
 
 def observe_announcement_count(result, n, backward, count, expected):
     """Only defer judgment on one interior page. Never shrink the expected total."""
     if count == expected:
         return
-    if (not backward and n == 2 and result.get("first_page_rows") == 50
+    if (not backward and 1 < n < (expected + 49) // 50 and result.get("first_page_rows") == 50
             and count == expected - 1 and count > 100
             and (count - 1) // 50 == (expected - 1) // 50
             and not result.get("row_count_changes") and "lower_count" not in result):
@@ -626,14 +629,15 @@ def observe_announcement_count(result, n, backward, count, expected):
     result.setdefault("row_count_changes", []).append(dict(page=n, before=expected, after=count))
 
 
-def verify_lower_count(forward, returning, target):
+def verify_lower_count(forward, returning, target, page=2):
     """Accept only a complete stable return, retaining every observed disclosure.
 
-    The saved page two can match the final slice exactly, or be displaced one
+    The single affected page can match the final slice exactly, or be displaced one
     row by a newer first-page entry. A persistent decline or loss stays held.
     """
     total = forward[0][0]
     if (total <= 101 or (total - 1) % 50 == 0 or len(forward) != (total + 49) // 50
+            or not 1 < page < len(forward)
             or len(returning) != len(forward) or returning[-1] != forward[-1]):
         raise ValueError("Incomplete announcement count check")
     final = []
@@ -660,7 +664,8 @@ def verify_lower_count(forward, returning, target):
         if count != total:
             raise ValueError("Different announcement target")
         if batch != returning[j][1]:
-            if (j != 1 or batch != final[51:101] or
+            start = j * 50 + 1
+            if (j != page - 1 or batch != final[start:start+50] or
                     datetime.fromisoformat(final[0]["DissemDT"]) <= datetime.fromisoformat(final[1]["DissemDT"])):
                 raise ValueError("Announcement changed or disappeared")
     return final
@@ -822,7 +827,7 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
         check = fetch(n, "ann_recheck_%03d" % n)
         returning.append((result["expected_rows"], check["Table"]))
     if "lower_count" in result:
-        final = verify_lower_count(forward, returning[::-1], target)
+        final = verify_lower_count(forward, returning[::-1], target, result["lower_count"]["page"])
         result.update(status="VALIDATED_DATED_RECORDS", captured_unique_rows=len(final),
                       pagination_stable=False, unique_ids=True, record_dates_match=True,
                       reconciliation="Original total restored, every observed row verified on full return",
@@ -1339,6 +1344,57 @@ def collect_regulatory(page: Any, dest: Path, snap: dict[str, Any], target: str,
         result["coverage"] = "SCRIP unavailable or quarantined. No dated regulatory exports accepted."
 
 
+def _var_groups(dest: Path, target: str, result: dict[str, Any]) -> None:
+    """A dated grouping snapshot cannot establish applicable rates or trading clearance."""
+    result.update(status="PARTIAL", exports=[], group_file_session=target,
+                  coverage="Group files only. Effective dates and numerical VaR rates unverified.")
+    files = {f["file"]: f for f in result["downloads"]}
+    groups, codes = {}, set()
+    try:
+        if not files or result["download_errors"] or len(files) != len(result["downloads"]):
+            raise ValueError("Missing, failed or ambiguous VaR downloads")
+        for member in result["archive_members"]:
+            match = re.fullmatch(r"gr([12])_(\d{8})\.csv", Path(member["member"]).name, re.I)
+            if not match:
+                continue
+            group, stamp = match.groups()
+            if group in groups or parse_source_date(stamp).isoformat() != target:
+                raise ValueError("Duplicate group or unexpected file session")
+            source = files[member["archive"]]
+            if (not official(source["source_url"]) or source["http_status"] != 200
+                    or fingerprint((dest / source["file"]).read_bytes())["sha256"] != source["sha256"]):
+                raise ValueError("Unverified group source")
+            payload = (dest / member["file"]).read_bytes()
+            with zipfile.ZipFile(dest / source["file"]) as archive:
+                if (archive.namelist().count(member["member"]) != 1 or archive.read(member["member"]) != payload
+                        or fingerprint(payload)["sha256"] != member["sha256"]):
+                    raise ValueError("Archive member mismatch")
+            reader = csv.DictReader(io.StringIO(decode_reference(payload)[0]), strict=True)
+            fields = reader.fieldnames or []
+            if len(set(fields)) != len(fields):
+                raise ValueError("Repeated group fields")
+            [code] = [k for k in ("Scrip Code", "SCRIP_CODE") if k in fields]
+            rows = require_rows(list(reader), [code, "ISIN"])
+            for row in rows:
+                value = row[code].strip()
+                if (None in row or None in row.values() or not re.fullmatch(r"\d{6}", value)
+                        or value in codes or not re.fullmatch(r"IN[A-Z0-9]{9}[0-9]", row["ISIN"].strip())):
+                    raise ValueError("Invalid or duplicate group listing")
+                codes.add(value)
+            groups[group] = (member, source, rows, code)
+        if set(groups) != {"1", "2"}:
+            raise ValueError("Both dated grouping files required for a complete snapshot")
+    except (ValueError, TypeError, AttributeError, LookupError, OSError, csv.Error, zipfile.BadZipFile) as exc:
+        result["group_hold"] = str(exc)
+        return
+    for member, source, rows, code in groups.values():
+        export = export_rows(dest, Path(member["file"]).stem + "_records", rows, [code, "ISIN"],
+                             source["source_url"], result["coverage"])
+        export.update(archive_sha256=source["sha256"], member=member["member"], member_sha256=member["sha256"])
+        result["exports"].append(export)
+    result.update(status="VALIDATED_SNAPSHOT")
+
+
 def adapt(
     context: Any,
     page: Any,
@@ -1633,23 +1689,7 @@ def adapt(
                     )
                 result.update(status="VALIDATED_DATED_RECORDS" if result["exports"] else "PARTIAL")
             if key == "var_margin":
-                for member in result["archive_members"]:
-                    if not re.fullmatch(r"gr[12]_\d{8}\.csv", Path(member["member"]).name, re.I):
-                        continue
-                    text, _enc = decode_reference((dest / member["file"]).read_bytes())
-                    rows = list(csv.DictReader(io.StringIO(text)))
-                    keyfield = "Scrip Code" if "Scrip Code" in rows[0] else "SCRIP_CODE"
-                    result["exports"].append(
-                        export_rows(
-                            dest,
-                            Path(member["file"]).stem + "_records",
-                            rows,
-                            [keyfield, "ISIN"],
-                            files[0]["source_url"],
-                            "Published VaR grouping file, not numerical VaR rates",
-                        )
-                    )
-                result.update(status="VALIDATED_SNAPSHOT" if result["exports"] else "PARTIAL")
+                _var_groups(dest, target, result)
     elif key == "calendar":
         tables = page.locator("table").evaluate_all(
             """ts=>ts.map(t=>({caption:t.caption?.innerText||'',rows:[...t.rows].map(r=>[...r.cells].map(c=>c.innerText))}))"""
@@ -1830,7 +1870,7 @@ def collect_one(context: Any, key: str, target: str, out: Path, from_date: str |
     return result
 
 
-EOD_DATASETS = {"delivery", "bulk_block", "breadth", "asm", "gsm", "regulatory_files", "price_bands"}
+EOD_DATASETS = {"delivery", "bulk_block", "breadth", "asm", "gsm", "regulatory_files", "price_bands", "var_margin"}
 
 
 def _fallback_previous_session(ref: date, holidays: set[date], special: set[date]) -> date:

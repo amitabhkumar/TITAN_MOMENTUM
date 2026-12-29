@@ -19,12 +19,13 @@ def _get(obj, key):
     return obj[key] if isinstance(obj, dict) else getattr(obj, key)
 
 
-def _validate(ledger):
+def _validate(ledger, *, allow_archive_gap=False):
     check(ledger["status"] == "LOADED")
     primary = ledger["primary"]
     qs = {q["id"]: q for q in ledger["questions"]}
     check(len(qs) == len(ledger["questions"]) and primary["status"] in ("CHECKED", "NO_ADMITTED_SOURCE")
-          and not primary.get("archive_hold") and not primary.get("missing_or_ambiguous_archives")
+          and (allow_archive_gap or (not primary.get("archive_hold")
+                                     and not primary.get("missing_or_ambiguous_archives")))
           and set(primary["issues"]) <= qs.keys() and set(primary["resolved"]) <= qs.keys()
           and not set(primary["issues"]).intersection(primary["resolved"])
           and (not primary["resolved"] or primary["status"] == "CHECKED"))
@@ -67,11 +68,18 @@ def classify(ledger, report, staged, signal, cutoff, *, parent=None, morning=Fal
     """Only consume the fresh in-memory inventory. Never load a supplied exemption list."""
     held = dict(policy=POLICY, status="HELD", blocks_completion=True)
     try:
-        qs = _validate(ledger)
+        qs = _validate(ledger, allow_archive_gap=True)
         primary = ledger["primary"]
         start = instant(ledger["recorded_at"])
         check(start <= instant(ledger["published"]) <= cutoff and date.fromisoformat(signal)
               <= cutoff.astimezone(UTC_OFFSET).date())
+        if primary.get("archive_hold") or primary.get("missing_or_ambiguous_archives"):
+            return dict(held, reason="ARCHIVE_COVERAGE_HELD", ledger_sha256=ledger["sha256"],
+                        input_count=len(qs), pending=len(qs) - len(primary["resolved"]),
+                        archive_hold=primary.get("archive_hold"),
+                        archive_ids=primary.get("missing_or_ambiguous_archives", []),
+                        evidence_issue_ids=sorted(primary["issues"]),
+                        next_check="Verify each archive receipt and original filing before reassessment.")
         by_isin, by_symbol, by_id = defaultdict(set), defaultdict(set), defaultdict(set)
         gaps = set()
 
@@ -170,6 +178,11 @@ def apply_scope(staged, triage, signal, cutoff, **kw):
     ledger = staged.open_questions
     result = classify(ledger, triage, staged, signal, cutoff, **kw)
     ledger["report_scope"] = result
+    if result.get("reason") == "ARCHIVE_COVERAGE_HELD":
+        return True, (f"Prior questions held. {result['pending']} open, "
+                      f"{len(result['archive_ids'])} missing, ambiguous or late filing archives, "
+                      f"{len(result['evidence_issue_ids'])} questions with evidence issues. "
+                      "Review archive receipts and original filings before issuer use.")
     if result["status"] != "CHECKED":
         return True, "Prior question inventory or scope unverified. Retain all prior warnings."
     names = sorted({r["ticker"] for r in result["decisions"] if r["state"] != "CARRY"})

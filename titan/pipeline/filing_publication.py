@@ -112,8 +112,63 @@ def inventory(client, stored, expected):
 
 def verify_status(status, day):
     require(status.get("schema") == archive.VERSION and status.get("day") == day
+            and "withheld_sha256" not in status and status.get("publishable", True) is True
             and status.get("missing_by_key") == {} and status.get("transport_complete") is True
             and archive._transport_complete(status), "filing transport incomplete")
+
+
+def withheld_capture(directory, day, started, checksum, items, issues):
+    """Authenticate an independent BSE capture. Never authorize a review or a new scan."""
+    from titan.pipeline.withheld_review import pack
+    run_dir = directory.parents[1]
+    job, = [job for job, name in archive.JOBS.items() if name == run_dir.parent.name]
+    now = datetime.now(IST)
+    require(not issues and items and archive.filing_limit(started, now, job) > 0,
+            "incomplete or expired capture")
+    mode = MODES[job.split("-", 1)[1]]
+    folder = directory.parents[4] / "processed"
+    raw = {name: (folder / name).read_bytes() for name in NAMES}
+    _, body = pack(raw, NAMES, mode, day, started, "UPSTREAM")
+    require(archive.checksum(body) == checksum, "withheld readback changed")
+    doc = parse(raw[DIGEST])
+    summary = parse((run_dir / "ingest_summary.json").read_bytes())
+    steps = summary["steps"]
+    require(doc["run_metadata"]["is_trading_day"] is summary["is_trading_day"] is True
+            and summary["job"] == archive.JOBS[job] and summary["date_tag"] == day
+            and summary["status"] == "PARTIAL" and summary["started_at_ist"] == started.isoformat()
+            and set(steps) == {"nse_market_data", "nse_reports", "nse_deals",
+                               "bse_bhavcopy", "bse_data", "reference_data"}
+            and steps["nse_market_data"]["ok"] is False
+            and all(step["ok"] is True for k, step in steps.items() if k != "nse_market_data"),
+            "not an isolated NSE price failure")
+    bse = steps["bse_data"]["manifest"]
+    manifest = parse((directory / "manifest.json").read_bytes())
+    observed, = [d for d in bse["datasets"] if d["dataset"] == "announcements"]
+    require(steps["bse_data"]["status"] == bse["status"] == "COMPLETE"
+            and bse["date_plan"]["historical_replay"] is False
+            and bse["date_plan"]["announcement_window_truncated"] is False
+            and not any(d.get("access_errors") for d in bse["datasets"])
+            and manifest == {k:v for k,v in observed.items() if k not in ("execution_calendar_date", "date_policy")}
+            and manifest["source_url"] == "https://www.bseindia.com/corporates/ann.html"
+            and manifest["page_http_status"] == 200 and manifest["status"] == "VALIDATED_DATED_RECORDS"
+            and manifest["record_dates_match"] is manifest["unique_ids"] is True
+            and started <= datetime.fromisoformat(manifest["started_at"])
+            <= datetime.fromisoformat(manifest["finished_at"]) <= datetime.fromisoformat(summary["finished_at_ist"])
+            <= datetime.fromisoformat(doc["run_metadata"]["completion_time_ist"]) <= now,
+            "unknown or denied BSE capture")
+    for receipt in manifest["daily_reconciliation"]:
+        require(receipt["requests"] and all(
+            r["url"].startswith("https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/")
+            and r["http_status"] == 200
+            and datetime.fromisoformat(r["retrieved_at"]) <= datetime.fromisoformat(manifest["finished_at"])
+            for r in receipt["requests"]), "invalid BSE request provenance")
+    expected = scope(doc)
+    require(len(items) == len(expected) == manifest["expected_rows"] == manifest["captured_unique_rows"]
+            and {r["news"] for r in items} == set(expected)
+            and all((not r["attachment"] and r["state"] == "No attachment shown" and expected[r["news"]] is None)
+                    or (r["state"] == "Listed" and archive.attachment(r["url"]) == r["attachment"]
+                        and archive.request_key(r) == expected[r["news"]]) for r in items),
+            "attachment or identity conflict")
 
 
 def result(client, stored, ref, doc, expected, digest, started, now):
@@ -162,7 +217,13 @@ def release(sync, job, staging, day, started, scheduled, ok, trading):
     from titan.pipeline.withheld_review import preserve
     staged = getattr(sync, "_daily_snapshot", None)
     if not ok:
-        preserve(sync, staged, job, day, started, scheduled, "UPSTREAM")
+        held = preserve(sync, staged, job, day, started, scheduled, "UPSTREAM")
+        if (held and trading is True and scheduled is True and staging is not None
+                and job in archive.JOBS and (staging / archive.JOBS[job] / day / "ingest_summary.json").is_file()
+                and not marker(staging.parent / "processed", started.isoformat()).exists()):
+            # A verified hold is still a failed scan. The child checks the exact inputs
+            # before opening a browser and cannot issue a publication or research receipt.
+            archive.after_sync(job, staging, day, started, withheld=held)
         return
     stage = "FILING"
     try:

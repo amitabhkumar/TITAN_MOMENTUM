@@ -153,6 +153,8 @@ def collect(client, ledger, rows, cutoff, bindings, inspect):
                        (floors[q["id"]] < start and floors[q["id"]] == x["public"]))]
     primary["issuer_candidates"] = sum(q["kind"]=="Issuer" for q,x in candidates)
     leads, accepted, missing = [], [], []
+    # A single notice can block several questions. Retain every link separately.
+    diagnostics = primary["archive_issues"] = []
     fallback = None
     for q,x in candidates:
         token = request_key(x)
@@ -163,6 +165,10 @@ def collect(client, ledger, rows, cutoff, bindings, inspect):
             if token in fallback:
                 copies = [fallback[token]]
         if len(copies)!=1 or instant(copies[0]["modifiedTime"])>cutoff:
+            reason = ("MISSING" if not copies else
+                      "AMBIGUOUS" if len(copies) != 1 else "AFTER_CUTOFF")
+            diagnostics.append(dict(id=q["id"], news=x["news"], key=token,
+                                    reason=reason, copies=len(copies)))
             missing.append(x["news"])
             bad.add(q["id"])
             continue
@@ -190,7 +196,9 @@ def collect(client, ledger, rows, cutoff, bindings, inspect):
                 accepted.append(answer)
             else:
                 leads[-1].update(question_hash=digest(q), archive_tag=item["description"], reusable=True)
-        except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError):
+        except (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+            diagnostics.append(dict(id=q["id"], news=x["news"], key=token,
+                                    reason="INSPECTION_FAILED", error_type=type(exc).__name__))
             bad.add(q["id"])
     primary["missing_or_ambiguous_archives"] = sorted(set(missing))
     primary["case_intake"] = dict(retained=len(prior), candidates=len(candidates), receipts=leads,
