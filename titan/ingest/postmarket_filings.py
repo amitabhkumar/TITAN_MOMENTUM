@@ -197,6 +197,9 @@ def select(items, day, store):
                 for suffix in (".zip", ".source.zip", ".text.json"))):
             blocked.add(x["url"])
             counts["previous_or_held"] += 1
+        elif archive._private_hold(store, x):
+            blocked.add(x["url"])
+            counts["private_held"] += 1
         elif datetime.fromisoformat(x["public"]).astimezone(IST).date().isoformat() != day:
             counts["prior_day_scope"] += 1
             blocked.add(x["url"])
@@ -292,7 +295,7 @@ def recovery_scope(items, store, day):
     for item in items:
         key = archive.request_key(item)
         if (item["state"] != "Listed" or key not in store.recovered.by_key
-                or key in store.batch_keys or key in store.isolated
+                or key in store.batch_keys or key in store.isolated or archive._private_hold(store, item)
                 or held(store.files, key) or key + ".zip" in store.files
                 or (key + ".source.zip" in store.files and key + ".text.json" in store.files)):
             continue
