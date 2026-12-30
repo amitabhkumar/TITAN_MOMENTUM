@@ -259,7 +259,9 @@ def evidence(item, raw, *, deferred=False):
 
 
 def _private_hold(store, item):
-    index = getattr(store, "private_holds", None)
+    # Only an index explicitly attached by the storage reader is evidence.
+    # An optional attribute supplied dynamically by a proxy is not a receipt.
+    index = getattr(store, "__dict__", {}).get("private_holds")
     return index is not None and index.blocks(item)
 
 
@@ -792,7 +794,7 @@ def run(directory, day, start, budget, withheld=None):
     store = Archive(GoogleDriveClient(build_drive_service(config), config.root_folder_id))
     store.isolated = read_isolated_sources(store.drive, recover_into=store)
     store.batch_keys = retained_batch_keys(store.drive)
-    if not issues and getattr(store, "private_holds", None):
+    if not issues and getattr(store, "__dict__", {}).get("private_holds") is not None:
         store.private_holds.observe(Path(directory), items, day)
     try:
         watch = attention(directory, day)

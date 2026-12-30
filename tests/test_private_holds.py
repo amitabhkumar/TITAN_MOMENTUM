@@ -66,6 +66,13 @@ class TestPrivateHolds(unittest.TestCase):
         self.run_items(self.a, self.b)
         self.fetch.assert_called_once_with(self.b["url"])
 
+    def test_dynamic_proxy_cannot_fabricate_an_index(self):
+        proxy = Mock()
+        self.assertFalse(fa._private_hold(proxy, self.a))
+        proxy.private_holds = inventory(self.a)
+        self.assertTrue(fa._private_hold(proxy, self.a))
+        self.assertFalse(fa._private_hold(proxy, self.b))
+
     def test_postmarket_workers(self):
         self.store.private_holds = inventory(self.a)
         rows = [self.a, self.b, row("alias", "a.pdf")]
