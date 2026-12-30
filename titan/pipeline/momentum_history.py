@@ -172,7 +172,13 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
     if exchange == "NSE":
         path = folder / "nse_market_data" / f"sec_bhavdata_full_{day:%d%m%Y}.csv"
         if prior_recovery:
-            data, registry, at, hashes = nse_dated_history.recover(day, cutoff, folder)
+            quarantined = []
+            data, registry, at, hashes = nse_dated_history.recover(
+                day, cutoff, folder, quarantined=quarantined)
+            result.unmatched.update(quarantined)
+            for ticker, series in quarantined:
+                result.gaps.append(f"{day} NSE {ticker} {series} excluded from prior history: "
+                                   "ticker absent from the dated master, no automatic alias applied")
             result.received = at
             result.hashes.update(hashes)
             result.sources.extend(f"NSE prior-only recovery {day} prepared={at.isoformat()} {k} sha256={v}"
