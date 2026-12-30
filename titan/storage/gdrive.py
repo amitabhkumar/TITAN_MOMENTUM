@@ -34,6 +34,7 @@ from titan.storage.frozen_history import sync_frozen_history
 logger = logging.getLogger("titan.storage.gdrive")
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+ISOLATED_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 
@@ -75,6 +76,45 @@ class GDriveConfig:
         )
 
 
+def _isolated_drive() -> bool:
+    from titan.pipeline.execution_identity import isolated_context
+    return isolated_context(os.environ)
+
+
+def _isolated_credentials(config: GDriveConfig, oauth):
+    from google.auth.credentials import Credentials
+
+    class IsolatedCredentials(Credentials):
+        def __init__(self):
+            super().__init__()
+            self.refresh_token = config.refresh_token
+            self.granted_scopes = None
+
+        def refresh(self, request):
+            # Reject reuse after a failed refresh. google-auth can retain the last
+            # granted_scopes if a subsequent response omits scope, so each grant
+            # is obtained on a fresh object before its token reaches the transport.
+            previous = self.refresh_token
+            self.token = self.expiry = self.granted_scopes = self.refresh_token = None
+            if not previous or not _isolated_drive() or config != GDriveConfig.from_env():
+                raise ValueError("Unverified isolated Drive credentials")
+            candidate = oauth(
+                token=None, refresh_token=previous, token_uri=TOKEN_URI,
+                client_id=config.client_id, client_secret=config.client_secret,
+                scopes=[ISOLATED_DRIVE_SCOPE],
+            )
+            candidate.refresh(request)
+            if (candidate.granted_scopes != [ISOLATED_DRIVE_SCOPE]
+                    or not candidate.token or not candidate.expiry or not candidate.valid):
+                raise ValueError("Unverified isolated Drive grant")
+            self.refresh_token = candidate.refresh_token
+            self.granted_scopes = candidate.granted_scopes
+            self.expiry = candidate.expiry
+            self.token = candidate.token
+
+    return IsolatedCredentials()
+
+
 def build_drive_service(config: GDriveConfig) -> Any:
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
@@ -90,14 +130,17 @@ def build_drive_service(config: GDriveConfig) -> Any:
             with Session() as session:
                 return super().refresh(Request(session=session))
 
-    creds = DriveCredentials(
-        token=None,
-        refresh_token=config.refresh_token,
-        token_uri=TOKEN_URI,
-        client_id=config.client_id,
-        client_secret=config.client_secret,
-        scopes=DRIVE_SCOPES,
-    )
+    if _isolated_drive():
+        creds = _isolated_credentials(config, DriveCredentials)
+    else:
+        creds = DriveCredentials(
+            token=None,
+            refresh_token=config.refresh_token,
+            token_uri=TOKEN_URI,
+            client_id=config.client_id,
+            client_secret=config.client_secret,
+            scopes=DRIVE_SCOPES,
+        )
     creds.refresh(None)
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
@@ -108,13 +151,75 @@ class GoogleDriveClient:
     def __init__(self, service: Any, root_folder_id: str) -> None:
         self.service = service
         self.root_folder_id = root_folder_id
+        self._isolated = _isolated_drive()
         self._folder_cache: dict[tuple[str, str], str] = {}
 
     @staticmethod
     def _escape_query(value: str) -> str:
         return value.replace("\\", "\\\\").replace("'", "\\'")
 
+    def _isolated_folders(self, parent: str, name: str | None = None) -> list[dict[str, Any]]:
+        """Validate pre-provisioned children, including every dated staging ancestor.
+
+        A drive.file listing can hide existing children. Never infer permission
+        to create a replacement from an empty result or reuse a stale path.
+        """
+        from titan.pipeline.execution_identity import require_test_resource
+
+        require_test_resource(parent)
+        if parent != self.root_folder_id and parent not in self._folder_cache.values():
+            raise ValueError("Unverified isolated Drive parent")
+        # Include same-name files and shortcuts so collisions fail closed.
+        query = (f"name = '{self._escape_query(name)}'" if name is not None else
+                 f"(mimeType = '{FOLDER_MIME}' or mimeType = 'application/vnd.google-apps.shortcut')")
+        query += f" and '{self._escape_query(parent)}' in parents and trashed = false"
+        folders = []
+        pending = {}
+        seen = set()
+        token = None
+        while True:
+            result = self.service.files().list(
+                q=query, pageSize=2 if name is not None else 200, pageToken=token,
+                fields="nextPageToken,incompleteSearch,files(id,name,mimeType,parents,trashed,"
+                       "modifiedTime,shortcutDetails,isAppAuthorized,shared,ownedByMe)",
+            ).execute(num_retries=0)
+            if (not isinstance(result, dict) or result.get("incompleteSearch") is not False
+                    or not isinstance(result.get("files"), list)):
+                raise ValueError("Incomplete isolated Drive listing")
+            token = result.get("nextPageToken")
+            if name is not None and (token or len(result["files"]) != 1):
+                raise ValueError("Missing or ambiguous isolated Drive folder")
+            for item in result["files"]:
+                if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                        or not item["name"] or (name is not None and item["name"] != name)
+                        or item.get("parents") != [parent] or item.get("mimeType") != FOLDER_MIME
+                        or item.get("trashed") is not False or "shortcutDetails" in item
+                        or item.get("isAppAuthorized") is not True or item.get("shared") is not False
+                        or item.get("ownedByMe") is not True):
+                    raise ValueError("Unverified isolated Drive folder")
+                ident = item.get("id")
+                require_test_resource(ident)
+                key = (parent, item["name"])
+                if (ident in (parent, self.root_folder_id) or key in pending or ident in pending.values()
+                        or self._folder_cache.get(key, ident) != ident
+                        or (key not in self._folder_cache and ident in self._folder_cache.values())):
+                    raise ValueError("Conflicting isolated Drive folder identity")
+                pending[key] = ident
+                folders.append(item)
+            if not token:
+                break
+            if not isinstance(token, str) or token in seen:
+                raise ValueError("Invalid isolated Drive page token")
+            seen.add(token)
+        self._folder_cache.update(pending)
+        return folders
+
     def ensure_folder(self, name: str, parent_id: str | None = None) -> str:
+        if self._isolated:
+            if not isinstance(name, str) or not name:
+                raise ValueError("Missing isolated Drive folder name")
+            parent = self.root_folder_id if parent_id is None else parent_id
+            return self._isolated_folders(parent, name)[0]["id"]
         parent = parent_id or self.root_folder_id
         key = (parent, name)
         if key in self._folder_cache:
@@ -171,6 +276,8 @@ class GoogleDriveClient:
         return results
 
     def list_folders(self, folder_id: str) -> list[dict[str, Any]]:
+        if self._isolated:
+            return self._isolated_folders(folder_id)
         results: list[dict[str, Any]] = []
         page_token: str | None = None
         q = (
@@ -196,6 +303,8 @@ class GoogleDriveClient:
         return results
 
     def trash_item(self, file_id: str) -> None:
+        if self._isolated:
+            raise ValueError("Isolated Drive runs cannot trash items")
         self.service.files().update(
             fileId=file_id,
             body={"trashed": True},
@@ -435,6 +544,8 @@ class GoogleDriveStateSync:
     )
 
     def _call_with_retry(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if _isolated_drive():
+            return fn(*args, **kwargs)
         last_exc: Exception | None = None
         for attempt in range(1, self.RETRY_MAX_ATTEMPTS + 1):
             try:
@@ -757,7 +868,7 @@ class GoogleDriveStateSync:
         retention_days: int,
         reference_date: date | None = None,
     ) -> int:
-        if retention_days <= 0:
+        if retention_days <= 0 or _isolated_drive():
             return 0
         if not (hasattr(self.client, "list_folders") and hasattr(self.client, "trash_item")):
             return 0
@@ -997,6 +1108,12 @@ class GoogleDriveStateSync:
 
 def _cli_main() -> int:
     import argparse
+
+    # Only the scheduled dispatch verifies the isolated credentials and folders.
+    # Even sync-down can publish restored EOD history.
+    if _isolated_drive():
+        logger.error("Isolated Drive storage requires verified evening dispatch")
+        return 1
 
     parser = argparse.ArgumentParser(prog="python -m titan.storage.gdrive")
     sub = parser.add_subparsers(dest="cmd", required=True)

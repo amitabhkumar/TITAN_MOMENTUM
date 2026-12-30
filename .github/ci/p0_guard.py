@@ -29,7 +29,12 @@ def _required():
             or sha256("\n".join(sorted(preflight)).encode()).hexdigest() !=
             "dc4b0dfc07cc44a382ee88edae05a39f74ba1c8aa046375bb403d913571c38d8"):
         raise pytest.UsageError("Changed P0 isolation or connector test inventory")
-    return required
+    isolated = Path(__file__).with_name("p0_test_drive.txt").read_text(encoding="utf-8").splitlines()
+    if (len(isolated) != 61 or len(required.union(isolated)) != 1853
+            or sha256("\n".join(sorted(isolated)).encode()).hexdigest() !=
+            "6f2409938272443a41cac2368b355fa8800c48e5a71e5389288a7a119cdea98d"):
+        raise pytest.UsageError("Changed P0 test Drive inventory")
+    return required.union(isolated)
 
 
 class Inventory:

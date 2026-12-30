@@ -940,9 +940,8 @@ def _run_manual_command(
 
 
 def _isolated_context(env):
-    from titan.pipeline.execution_identity import ISOLATED_JOB
-    return (env.get("CLOUD_RUN_JOB") == ISOLATED_JOB or env.get("TITAN_P0_ISOLATED", "0") != "0"
-            or "TITAN_P0_ISOLATED_SCOPE_SHA256" in env or "TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID" in env)
+    from titan.pipeline.execution_identity import isolated_context
+    return isolated_context(env)
 
 
 def dispatch(
@@ -968,7 +967,7 @@ def dispatch(
     from titan.pipeline.preliminary import enabled
     isolated = _isolated_context(environ)
     cloud = bool(environ.get("CLOUD_RUN_JOB") or environ.get("CLOUD_RUN_EXECUTION"))
-    gdrive_cfg = service = None
+    gdrive_cfg = service = drive_client = None
     if isolated:
         try:
             if dry_run or target_date is not None or job != "run-evening":
@@ -979,6 +978,9 @@ def dispatch(
                 raise ValueError("Missing isolated credentials")
             service = build_drive_service(gdrive_cfg)
             require_isolated_drive(service, environ)
+            from titan.pipeline.isolated_folders import require_isolated_folders
+            drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
+            require_isolated_folders(drive_client, environ, start_ist.date().isoformat())
         except Exception:
             logger.error("TITAN_ISOLATION_HELD")
             return 1
@@ -1014,7 +1016,8 @@ def dispatch(
         logger.info("Google Drive durable storage ACTIVE")
         if service is None:
             service = build_drive_service(gdrive_cfg)
-        drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
+        if drive_client is None:
+            drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
         from titan.pipeline.preliminary import put_once
         if target_date is None and enabled():
             from titan.pipeline.execution_identity import startup_record
@@ -1023,6 +1026,9 @@ def dispatch(
                 if record:
                     put_once(drive_client, drive_client.ensure_folder("execution_identity"), *record)
             except Exception as exc:
+                if isolated:
+                    logger.error("TITAN_ISOLATION_STARTUP_HELD")
+                    return 1
                 logger.warning("TITAN_EXECUTION_UNVERIFIED reason=%s", type(exc).__name__)
         drive_sync = GoogleDriveStateSync(
             drive_client,

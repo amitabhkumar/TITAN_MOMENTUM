@@ -39,7 +39,25 @@ def _runtime_identity():
     return metadata("project/project-id"), metadata("instance/service-accounts/default/email")
 
 
-def isolated_scope_sha256(project, service_account, root, control, ledger, permission_id, withdrawals_id):
+# Independent of deployment env and its approval hash. Refresh with ADR 0000
+# if the production root moves. Never embed raw Drive identifiers in this module.
+_PROTECTED_ROOTS = frozenset({"4694dc8c7929eb9ad126f1128a507950d2c42e54d3742ad49726a381badab510"})
+
+
+def isolated_context(env):
+    return (env.get("CLOUD_RUN_JOB") == ISOLATED_JOB or env.get("TITAN_P0_ISOLATED", "0") != "0"
+            or any(k in env for k in ("TITAN_P0_ISOLATED_SCOPE_SHA256",
+                                       "TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID",
+                                       "TITAN_P0_ISOLATED_PARENT_ID")))
+
+
+def require_test_resource(ident):
+    _check(isinstance(ident, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,200}", ident)
+           and ident != "root" and sha256(ident.encode()).hexdigest() not in _PROTECTED_ROOTS)
+
+
+def isolated_scope_sha256(project, service_account, root, control, ledger, permission_id, withdrawals_id,
+                          *, client_id, parent_id):
     """Compute offline from an independently approved, nonproduction deployment plan.
 
     Provision this pin separately. A pin checks the intended resource bindings.
@@ -47,13 +65,17 @@ def isolated_scope_sha256(project, service_account, root, control, ledger, permi
     """
     from titan.pipeline.cloud_ledger import location
     location(ledger)
+    resources = (parent_id, root, control, withdrawals_id)
+    for ident in resources:
+        require_test_resource(ident)
     _check(re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
            and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]@" + re.escape(project)
                             + r"\.iam\.gserviceaccount\.com", service_account)
-           and all(re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item)
-                   for item in (root, control, permission_id, withdrawals_id))
-           and len({root, control, withdrawals_id}) == 3)
-    return digest(dict(schema="TITAN_ISOLATED_SCOPE_2", job=ISOLATED_JOB, project=project,
+           and re.fullmatch(r"[A-Za-z0-9_-]{1,200}", permission_id)
+           and isinstance(client_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,256}", client_id)
+           and len(set(resources)) == len(resources))
+    return digest(dict(schema="TITAN_ISOLATED_SCOPE_3", job=ISOLATED_JOB, project=project,
+                       client_id=client_id, parent_id=parent_id, scope="https://www.googleapis.com/auth/drive.file",
                        service_account=service_account, root=root, control=control, ledger=ledger,
                        permission_id=permission_id, withdrawals_id=withdrawals_id))
 
@@ -64,8 +86,7 @@ def require_daily_identity(job, env):
     pin = env.get("TITAN_P0_ISOLATED_SCOPE_SHA256")
     _check(job in JOBS)
     if name != ISOLATED_JOB:
-        _check(name == "titan-" + job and env.get("TITAN_P0_ISOLATED", "0") == "0"
-               and pin is None and "TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID" not in env)
+        _check(name == "titan-" + job and not isolated_context(env))
         return
     _check(job == "run-evening" and env.get("TITAN_P0_ISOLATED") == env.get("TITAN_P0_PRIVATE_REVIEW") == "1"
            and pin and re.fullmatch("[a-f0-9]{64}", pin)
@@ -76,6 +97,7 @@ def require_daily_identity(job, env):
            and all(env.get(k, "").strip() for k in ("GDRIVE_CLIENT_ID", "GDRIVE_CLIENT_SECRET",
                                                     "GDRIVE_REFRESH_TOKEN", "GDRIVE_ROOT_FOLDER_ID",
                                                     "TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID",
+                                                    "TITAN_P0_ISOLATED_PARENT_ID",
                                                     "TITAN_P0_WITHDRAWALS_ID",
                                                     "TITAN_P0_CONTROL_FOLDER_ID", "TITAN_P0_DURABLE_STAGE_LEDGER")))
     project, account = _runtime_identity()
@@ -84,7 +106,9 @@ def require_daily_identity(job, env):
                                              env["TITAN_P0_CONTROL_FOLDER_ID"],
                                              env["TITAN_P0_DURABLE_STAGE_LEDGER"],
                                              env["TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID"],
-                                             env["TITAN_P0_WITHDRAWALS_ID"]))
+                                             env["TITAN_P0_WITHDRAWALS_ID"],
+                                             client_id=env["GDRIVE_CLIENT_ID"],
+                                             parent_id=env["TITAN_P0_ISOLATED_PARENT_ID"]))
 
 
 def require_isolated_drive(service, env):
