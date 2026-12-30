@@ -339,6 +339,9 @@ def withheld_capture(directory, day, started, checksum, items, issues):
     if all(step["ok"] is True for k, step in steps.items() if k != "nse_market_data"):
         require(steps["bse_data"]["status"] == bse["status"] == "COMPLETE", "partial BSE capture")
     elif job == "run-morning":
+        require(all(steps[k]["ok"] is False for k in ("nse_reports", "nse_deals", "reference_data"))
+                and all(steps[k]["ok"] is True for k in ("bse_bhavcopy", "bse_data")),
+                "not a complete morning BSE capture with a shared NSE failure")
         _denied_morning(run_dir, day, summary)
     else:
         require(job == "run-evening", "not an isolated NSE price failure")
