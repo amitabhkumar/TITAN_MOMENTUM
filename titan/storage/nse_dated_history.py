@@ -58,8 +58,8 @@ def eligible(day, signal_day, venue, local, archive, conflict_at):
     return True
 
 
-def recover(day: date, cutoff: datetime, local: Path | None = None):
-    """Read one complete supplemental group. Require an unambiguous identity for every price."""
+def recover(day: date, cutoff: datetime, local: Path | None = None, *, quarantined=None):
+    """Read one complete supplemental group. Require an unambiguous identity for each admitted price."""
     base = CALENDARS / "history" / str(day)
     _require(session_window(day, 1) == [day], "not a confirmed normal session")
     following = next_trading_day(str(day))
@@ -115,8 +115,22 @@ def recover(day: date, cutoff: datetime, local: Path | None = None):
         ids = dated_master(morning, str(day), available, active_only=True)
         prices = parse_equity_delivery_csv(raw)
         keys = {(r.symbol, r.series) for r in prices}
-        _require(len(keys) == len(prices) and keys <= ids.keys()
-                 and len({ids[k] for k in keys}) == len(keys), "missing, ambiguous or deleted price identity")
+        _require(len(keys) == len(prices), "duplicate price key")
+        # An opt-in recovery inventory can explicitly quarantine a price whose ticker
+        # is entirely absent. Never infer an alias, discard a damaged listing or
+        # normalize a series mismatch. Unmodified receipts retain all-or-nothing checks.
+        missing = keys - ids.keys()
+        declared = recovery.get("quarantined_absent_keys", [])
+        _require(declared == [list(k) for k in sorted(missing)],
+                 "missing, ambiguous or deleted price identity; invalid quarantine")
+        excluded = {symbol for symbol, series in missing}
+        if missing:
+            _require(quarantined is not None and len(excluded) == len(missing)
+                     and all(symbol and series for symbol, series in missing),
+                     "missing quarantine sink or ambiguous ticker")
+        kept = keys - missing
+        _require(kept and len({ids[k] for k in kept}) == len(kept),
+                 "missing or ambiguous price identity")
         with gzip.open(master, "rt", encoding="utf-8-sig", newline="") as source:
             reader = csv.DictReader(source, strict=True)
             _require(reader.fieldnames and len(set(reader.fieldnames)) == len(reader.fieldnames)
@@ -124,7 +138,8 @@ def recover(day: date, cutoff: datetime, local: Path | None = None):
             matched = []
             for row in reader:
                 key = row["TckrSymb"].strip(), row["SctySrs"].strip()
-                if key not in keys:
+                _require(key[0] not in excluded, "quarantined ticker exists in master")
+                if key not in kept:
                     continue
                 _require(None not in row and None not in row.values() and row["DelFlg"] == "N"
                          and row["ISIN"].strip() == ids[key] and row["FinInstrmId"].isdigit()
@@ -137,6 +152,9 @@ def recover(day: date, cutoff: datetime, local: Path | None = None):
     registry = populate_universe_from_nse_master(matched)
     _require(registry._by_isin, "no ordinary matched listings")
     hashes["recovery.json"] = _hash(receipt)
+    if missing:
+        prices = [p for p in prices if (p.symbol, p.series) in kept]
+        quarantined.extend(sorted(missing))
     return prices, registry, available, hashes
 
 
@@ -161,9 +179,12 @@ def verify_release(through: date, required: list[date], cutoff: datetime):
         result["special"][s] = proof
     for d in required:
         _require(d in days[1:], "recovery outside prior-only window")
-        prices, registry, at, hashes = recover(d, cutoff)
+        held = []
+        prices, registry, at, hashes = recover(d, cutoff, quarantined=held)
         result["history"][str(d)] = dict(rows=len(prices), ordinary=len(registry._by_isin),
                                           prepared_at=at.isoformat(), hashes=hashes)
+        if held:
+            result["history"][str(d)]["quarantined"] = held
     return result
 
 

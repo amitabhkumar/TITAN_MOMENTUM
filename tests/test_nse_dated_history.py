@@ -86,6 +86,51 @@ class DatedRecovery(unittest.TestCase):
             self.assertEqual((bar.close, bar.volume, bar.deliverable_qty, previous), (105, 500, 200, 100))
             self.assertEqual((evidence.received, len(evidence.sources)), (WHEN, 6))
 
+    def mark_absent(self, keys):
+        path = self.base / "recovery.json"
+        info = json.loads(path.read_bytes())
+        info["quarantined_absent_keys"] = keys
+        path.write_bytes(dumps(info))
+
+    def test_exact_missing_ticker_preserved_in_gaps_and_never_mapped(self):
+        self.fixture(second="OLD,EQ,15-Dec-2026,10,11,12,9,11,10,5\n")
+        self.mark_absent([["OLD", "EQ"]])
+        with self.assertRaises(ValueError):
+            history.recover(DAY, WHEN)
+        evidence = _Evidence()
+        rows, ids = _daily(self.local, DAY, "NSE", WHEN, self.root, evidence, set(), prior_recovery=True)
+        self.assertEqual(set(rows), {("NSE", "EXAMPLE", "EQ", "INE000001001")})
+        self.assertEqual(ids, {"INE000001001"})
+        self.assertEqual(len(evidence.gaps), 1)
+        self.assertEqual(evidence.unmatched, {("OLD", "EQ")})
+        self.assertIn("OLD EQ excluded", evidence.gaps[0])
+        self.assertEqual(len(evidence.sources), 6)
+
+    def test_quarantine_must_be_exact_and_explicit(self):
+        self.fixture(second="OLD,EQ,15-Dec-2026,10,11,12,9,11,10,5\n")
+        for keys in ([], None, "OLD", [["OLD","BE"]], [["EXAMPLE","EQ"]],
+                     [["OLD","EQ"],["OLD","EQ"]], [["OLD","EQ"],["EXTRA","EQ"]]):
+            self.mark_absent(keys)
+            held = []
+            with self.subTest(keys=keys), self.assertRaises(ValueError):
+                history.recover(DAY, WHEN, quarantined=held)
+            self.assertEqual(held, [])
+
+    def test_never_quarantine_a_mismatched_series_or_deleted_listing(self):
+        for change in (dict(deleted="Y"), dict(series="BE")):
+            self.fixture(**change, second="FUND,EQ,15-Dec-2026,10,11,12,9,11,10,5\n")
+            self.mark_absent([["EXAMPLE","EQ"]])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                history.recover(DAY, WHEN, quarantined=[])
+
+    def test_quarantine_does_not_waive_source_or_cutoff(self):
+        for change in (dict(master_changes={"csv_sha256":"0"*64}), dict(inconsistent=True),
+                       dict(price_changes={"sha256":"0"*64}), {}):
+            self.fixture(**change, second="OLD,EQ,15-Dec-2026,10,11,12,9,11,10,5\n")
+            self.mark_absent([["OLD","EQ"]])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                history.recover(DAY, WHEN if change else WHEN-timedelta(seconds=1), quarantined=[])
+
     def test_prior_only_no_competing_or_conflicting_sources(self):
         self.fixture()
         def check(signal=NEXT, venue="NSE", conflict=None):
