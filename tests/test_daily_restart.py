@@ -1,7 +1,6 @@
 """Private restart controls using synthetic packets and process-local fake storage."""
 from datetime import datetime, timedelta
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 from unittest.mock import patch
@@ -44,7 +43,9 @@ os._exit(13)
     reserve_daily('run-evening', NOW + timedelta(days=1))
 
 
-def test_live_guard_requires_persistent_file_and_first_attempt(tmp_path):
+def test_live_guard_requires_persistent_file_and_first_attempt(tmp_path, monkeypatch):
+    from test_cloud_ledger import MemoryGCS, URI
+    from titan.pipeline import cloud_ledger
     path = tmp_path/'stages.db'
     env = dict(CLOUD_RUN_JOB='titan-run-evening', CLOUD_RUN_EXECUTION='titan-run-evening-one',
                CLOUD_RUN_TASK_INDEX='0', CLOUD_RUN_TASK_ATTEMPT='0')
@@ -54,13 +55,20 @@ def test_live_guard_requires_persistent_file_and_first_attempt(tmp_path):
     with pytest.raises(ValueError):
         reserve_daily('run-evening', NOW, environ=env)
     path.touch()
+    # Even an existing local file is unsuitable for a Cloud Run reservation.
+    with pytest.raises(ValueError):
+        reserve_daily('run-evening', NOW, environ=env)
+    env['TITAN_P0_DURABLE_STAGE_LEDGER'] = URI
+    store = MemoryGCS()
+    monkeypatch.setattr(cloud_ledger, 'GCS', lambda path: store)
     with pytest.raises(ValueError):
         reserve_daily('run-evening', NOW, environ=dict(env, CLOUD_RUN_TASK_ATTEMPT='1'))
+    assert not store.objects
     reserve_daily('run-evening', NOW, environ=env)
     # Neither a second execution that day nor a rollover of the first execution is new work.
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(ValueError, match="duplicate daily reservation"):
         reserve_daily('run-evening', NOW, environ=dict(env, CLOUD_RUN_EXECUTION='titan-run-evening-two'))
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(ValueError, match="generation conflict"):
         reserve_daily('run-evening', NOW+timedelta(days=1), environ=env)
 
 

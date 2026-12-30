@@ -152,5 +152,10 @@ def publish_preliminary(sync, staged, job, staging, day, started, held, stage, *
             packet['gaps'].append('Prior scoped answers unverified. Questions remain open.')
         elif evidence['status'] != 'VERIFIED':
             packet['gaps'].append('Earlier BSE capture unverified. Only current observations are included.')
-    return private.checkpointed_commit(sync.client, packet, clock=clock, with_index=True,
-                                       ledger_path=getattr(sync, "private_review_ledger", None))
+    ref = private.checkpointed_commit(sync.client, packet, clock=clock, with_index=True,
+                                      ledger_path=getattr(sync, "private_review_ledger", None))
+    control = getattr(sync, 'private_review_control', None)
+    if control:
+        from titan.pipeline.review_delivery import publish_selection
+        publish_selection(sync.client, control, ref, clock=clock, capture=current)
+    return ref

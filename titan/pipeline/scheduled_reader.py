@@ -173,7 +173,7 @@ def _ordinary(raw, slot):
     return 'USE_STANDARD_VALIDATOR'
 
 
-def read_snapshot(folder, *, control, control_sha256, mode, target, as_of):
+def read_snapshot(folder, *, control, control_sha256, mode, target, as_of, withdrawals=()):
     """Verify a local copy of the three current files, after exact-name Drive pickup.
 
     control bytes and their independently authenticated SHA-256 must come from the
@@ -200,7 +200,7 @@ def read_snapshot(folder, *, control, control_sha256, mode, target, as_of):
                 and isinstance(trust['withdrawn'], list)
                 and all(re.fullmatch(r'[a-f0-9]{64}', h) for h in (
                     slot['parent'], slot['revision'], trust['index_sha256'], *trust['withdrawn'])))
-        blocked = set(trust['withdrawn'])
+        blocked = set(trust['withdrawn']).union(withdrawals)
         require(not blocked.intersection((slot['parent'], slot['revision'], trust['index_sha256'])))
         root = Path(folder)
 
@@ -235,6 +235,10 @@ def read_snapshot(folder, *, control, control_sha256, mode, target, as_of):
         if result['status'] != 'PRELIMINARY':
             return dict(stopped, status=result['status'])
         body = result['evidence']
+        parents = body.get('evidence_parents', {})
+        require(not blocked.intersection(parents.get('source_hashes', []))
+                and not blocked.intersection(parents.get(k) for k in
+                                             ('earlier_sha256', 'index_sha256', 'prior_sha256')))
         obs = body['observations']
         q = body['queue']
         require(all(r['status'] in ('Done', 'Partial', 'Unavailable') for r in body['routes']))

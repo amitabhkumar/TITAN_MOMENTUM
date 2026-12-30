@@ -8,7 +8,8 @@ from zipfile import ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ('titan/__init__.py', 'titan/pipeline/__init__.py',
            'titan/pipeline/review_contract.py', 'titan/pipeline/preliminary.py',
-           'titan/pipeline/worker_status.py', 'titan/pipeline/scheduled_reader.py')
+           'titan/pipeline/worker_status.py', 'titan/pipeline/scheduled_reader.py',
+           'titan/pipeline/review_delivery.py', 'titan/pipeline/connector_pickup.py')
 
 
 def build(target):
@@ -21,7 +22,14 @@ def build(target):
         z.writestr(ZipInfo('titan/pipeline/approved_source.sha256'), approved.encode('ascii'))
         for name in SOURCES:
             z.writestr(ZipInfo(name), (ROOT / name).read_bytes())
-        z.writestr(ZipInfo('__main__.py'), b'from titan.pipeline.scheduled_reader import main\nraise SystemExit(main())\n')
+        z.writestr(ZipInfo('__main__.py'), b'''import sys
+if sys.argv[1:2] == ['--drive']:
+    del sys.argv[1]
+    from titan.pipeline.connector_pickup import main
+else:
+    from titan.pipeline.scheduled_reader import main
+raise SystemExit(main())
+''')
 
 
 if __name__ == '__main__':

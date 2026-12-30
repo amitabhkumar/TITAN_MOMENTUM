@@ -224,9 +224,9 @@ def checkpointed_commit(client, body, *, clock, ledger_path=None, with_index=Fal
     """Seal the selected delivery as one stage. Never resubmit an interrupted write."""
     if not ledger_path:
         return _deliver(client, body, clock, with_index)['reference']
-    from titan.pipeline.stage_ledger import StageLedger, stage_key
+    from titan.pipeline.stage_ledger import open_ledger, stage_key
     from titan.pipeline.reviewer_input import read_preliminary, read_indexed_slot
-    ledger = StageLedger(ledger_path, clock=clock)
+    ledger = open_ledger(ledger_path, clock=clock)
     slot = body['slot']
     key = stage_key(stage='preliminary_delivery', session=slot['session'], mode=slot['mode'],
                     scope=slot['run'], code_sha256=producer_source_sha256(), schema=VERSION,

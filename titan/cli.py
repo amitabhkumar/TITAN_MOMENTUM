@@ -957,6 +957,20 @@ def dispatch(
         dry_run,
     )
 
+    from os import environ
+    from titan.pipeline.execution_identity import ISOLATED_JOB, JOBS, require_daily_identity
+    from titan.pipeline.preliminary import enabled
+    isolated = (environ.get("CLOUD_RUN_JOB") == ISOLATED_JOB
+                or environ.get("TITAN_P0_ISOLATED", "0") != "0"
+                or "TITAN_P0_ISOLATED_SCOPE_SHA256" in environ)
+    if isolated:
+        try:
+            if dry_run or target_date is not None:
+                raise ValueError("Isolation requires the real daily path")
+            require_daily_identity(job, environ)
+        except (ValueError, TypeError, KeyError):
+            logger.error("TITAN_ISOLATION_HELD")
+            return 1
     if dry_run:
         logger.info("Dry-run verified for job='%s' (%s).", job, VALID_JOBS[job])
         return 0
@@ -964,10 +978,14 @@ def dispatch(
     # Keep the report session fixed. Only a caller-supplied --date overrides exchange date selection.
     session_date = target_date or start_ist.date().isoformat()
     # Reserve before storage sync, ingestion or any other scheduled work.
-    from titan.pipeline.preliminary import enabled
-    if target_date is None and job in ("run-morning", "run-postmarket", "run-evening") and enabled():
+    if target_date is None and job in JOBS and enabled():
         from titan.pipeline.stage_ledger import reserve_daily
         try:
+            if environ.get("CLOUD_RUN_JOB") or environ.get("CLOUD_RUN_EXECUTION"):
+                from titan.pipeline.review_delivery import control_folder
+                control_folder(environ)
+                if GDriveConfig.from_env() is None:
+                    raise ValueError("Missing private delivery storage")
             reserve_daily(job, start_ist)
         except Exception as exc:
             logger.error("TITAN_DAILY_RESERVATION_HELD job=%s reason=%s", job, type(exc).__name__)
@@ -975,10 +993,7 @@ def dispatch(
     drive_sync: GoogleDriveStateSync | None = None
     gdrive_cfg = GDriveConfig.from_env()
     if gdrive_cfg is not None:
-        logger.info(
-            "Google Drive durable storage ACTIVE | root_folder_id=%s",
-            gdrive_cfg.root_folder_id,
-        )
+        logger.info("Google Drive durable storage ACTIVE")
         service = build_drive_service(gdrive_cfg)
         drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
         from titan.pipeline.preliminary import put_once
@@ -996,9 +1011,9 @@ def dispatch(
             staging_dir=staging_dir,
         )
         if enabled() and target_date is None:
-            from os import environ
-            # No implicit local ledger on ephemeral Cloud Run filesystems.
             drive_sync.private_review_ledger = environ.get("TITAN_P0_DURABLE_STAGE_LEDGER")
+            drive_sync.private_review_withdrawals = environ.get("TITAN_P0_WITHDRAWALS_ID")
+            drive_sync.private_review_control = environ.get("TITAN_P0_CONTROL_FOLDER_ID")
         pipeline_job = SEQUENTIAL_JOBS[job][1] if job in SEQUENTIAL_JOBS else job
         gate = evaluate_calendar_gate(JOB_TO_MODE[pipeline_job], session_date)
         drive_sync.sync_down(

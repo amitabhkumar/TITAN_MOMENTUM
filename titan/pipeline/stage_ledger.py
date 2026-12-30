@@ -1,4 +1,4 @@
-"""One-attempt private stage cache on a caller-provided durable SQLite volume.
+"""One-attempt checkpoint policy shared by Cloud Storage and local SQLite.
 
 A receipt authenticates no source by itself. Supply independent verified input
 and output digests. A reused stage retains its original times and earns no
@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from datetime import date, datetime
 from hashlib import sha256
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -56,13 +57,12 @@ def _load(db, key, now, checked):
     """Reject a changed, incomplete or superseded ancestor even if its bytes match."""
     if key in checked:
         return checked[key]
-    row = db.execute("SELECT * FROM attempts WHERE key=?", (key,)).fetchone()
+    row = db.row(key)
     _check(row is not None, "missing checkpoint")
     _check(row["state"] == "VERIFIED", row["state"])
     spec = parse(row["spec"])
     _check(_identity(spec) == (key, row["slot"]), "changed stage key")
-    _check(not db.execute("SELECT 1 FROM attempts WHERE slot=? AND seq>?",
-                          (row["slot"], row["seq"])).fetchone(), "superseded stage")
+    _check(db.latest(row["slot"])["seq"] == row["seq"], "superseded stage")
     _check(spec["start"] <= row["started"] <= row["ended"] <= min(now, spec["cutoff"]),
            "invalid stage time")
     _check(sha256(row["body"]).hexdigest() == row["output"]
@@ -75,13 +75,91 @@ def _load(db, key, now, checked):
 
 def _parents(db, spec, now, checked, seq=None):
     for parent in spec["parents"].values():
-        ref = db.execute("SELECT key,seq,ended FROM attempts WHERE receipt=?", (parent,)).fetchone()
+        ref = db.parent(parent)
         _check(ref and (seq is None or ref["seq"] < seq) and ref["ended"] <= now,
                "unavailable parent")
         _load(db, ref["key"], now, checked)
 
 
-class StageLedger:
+class _Policy:
+    def claim(self, spec):
+        """Reserve before any work. A crash leaves STARTED and forbids silent resumption."""
+        key, slot = _identity(spec)
+        with self._transaction(spec, True) as db:
+            now = _stamp(self.clock())
+            _check(spec["start"] <= now <= spec["cutoff"], "outside stage window")
+            prior = db.latest(slot)
+            if prior:
+                _check(prior["state"] == "VERIFIED", prior["state"])
+                _check(prior["ended"] <= now, "clock regression")
+            _check(not db.row(key), "stage already attempted")
+            _parents(db, spec, now, {})
+            ticket = secrets.token_hex(16)
+            db.append(key, slot, json.dumps(spec), ticket, now)
+            return ticket
+
+    def _seal(self, spec, ticket, state, raw=None, expected=None):
+        key, _ = _identity(spec)
+        with self._transaction(spec, True) as db:
+            now = _stamp(self.clock())
+            row = db.row(key)
+            _check(row and row["state"] == "STARTED" and ticket and row["ticket"] == ticket
+                   and row["started"] <= now, "unowned attempt or clock regression")
+            receipt = None
+            if state == "VERIFIED":
+                _check(type(raw) is bytes and raw and sha256(raw).hexdigest() == expected,
+                       "unverified output")
+                receipt = digest([key, row["started"], now, expected])
+            db.seal(key, state, now, raw, expected, receipt)
+            if receipt:
+                _load(db, key, now, {})
+            return receipt
+
+    def finish(self, spec, ticket, raw, *, expected_sha256):
+        return self._seal(spec, ticket, "VERIFIED", raw, expected_sha256)
+
+    def fail(self, spec, ticket, *, denied=False):
+        self._seal(spec, ticket, "DENIED" if denied else "FAILED")
+
+    def read(self, spec):
+        """None means a new key. Never fall back to another revision or retry a hold."""
+        key, slot = _identity(spec)
+        with self._transaction(spec, False) as db:
+            now = _stamp(self.clock())
+            if not db.row(key):
+                prior = db.latest(slot)
+                _check(not prior or prior["state"] == "VERIFIED", prior["state"] if prior else "")
+                return None
+            row = _load(db, key, now, {})
+            return row["body"], row["receipt"]
+
+
+class _LocalRows:
+    def __init__(self, db):
+        self.db = db
+
+    def row(self, key):
+        return self.db.execute("SELECT * FROM attempts WHERE key=?", (key,)).fetchone()
+
+    def latest(self, slot):
+        return self.db.execute("SELECT * FROM attempts WHERE slot=? ORDER BY seq DESC LIMIT 1",
+                               (slot,)).fetchone()
+
+    def parent(self, receipt):
+        return self.db.execute("SELECT * FROM attempts WHERE receipt=?", (receipt,)).fetchone()
+
+    def append(self, key, slot, spec, ticket, now):
+        self.db.execute("""INSERT INTO attempts(key,slot,spec,ticket,state,started)
+                           VALUES(?,?,?,?,'STARTED',?)""", (key, slot, spec, ticket, now))
+
+    def seal(self, key, state, now, raw, expected, receipt):
+        self.db.execute("""UPDATE attempts SET state=?,ended=?,body=?,output=?,receipt=?,ticket=NULL
+                           WHERE key=?""", (state, now, raw, expected, receipt, key))
+
+
+class StageLedger(_Policy):
+    """Local development, tests and replay only."""
+
     def __init__(self, path, *, clock=None):
         self.path = path
         self.clock = clock or (lambda: datetime.now(IST))
@@ -98,61 +176,19 @@ class StageLedger:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
 
-    def claim(self, spec):
-        """Reserve before any work. A crash leaves STARTED and forbids silent resumption."""
-        key, slot = _identity(spec)
-        with self._db(True) as db:
-            now = _stamp(self.clock())
-            _check(spec["start"] <= now <= spec["cutoff"], "outside stage window")
-            prior = db.execute("SELECT * FROM attempts WHERE slot=? ORDER BY seq DESC LIMIT 1",
-                               (slot,)).fetchone()
-            if prior:
-                _check(prior["state"] == "VERIFIED", prior["state"])
-                _check(prior["ended"] <= now, "clock regression")
-            _check(not db.execute("SELECT 1 FROM attempts WHERE key=?", (key,)).fetchone(),
-                   "stage already attempted")
-            _parents(db, spec, now, {})
-            ticket = secrets.token_hex(16)
-            db.execute("""INSERT INTO attempts(key,slot,spec,ticket,state,started)
-                          VALUES(?,?,?,?,'STARTED',?)""", (key, slot, json.dumps(spec), ticket, now))
-            return ticket
+    @contextmanager
+    def _transaction(self, spec, write):
+        with self._db(write) as db:
+            yield _LocalRows(db)
 
-    def _seal(self, spec, ticket, state, raw=None, expected=None):
-        key, _ = _identity(spec)
-        with self._db(True) as db:
-            now = _stamp(self.clock())
-            row = db.execute("SELECT * FROM attempts WHERE key=? AND ticket=? AND state='STARTED'",
-                             (key, ticket)).fetchone()
-            _check(row and row["started"] <= now, "unowned attempt or clock regression")
-            receipt = None
-            if state == "VERIFIED":
-                _check(type(raw) is bytes and raw and sha256(raw).hexdigest() == expected,
-                       "unverified output")
-                receipt = digest([key, row["started"], now, expected])
-            db.execute("""UPDATE attempts SET state=?,ended=?,body=?,output=?,receipt=?,ticket=NULL
-                          WHERE key=?""", (state, now, raw, expected, receipt, key))
-            if receipt:
-                _load(db, key, now, {})
-            return receipt
 
-    def finish(self, spec, ticket, raw, *, expected_sha256):
-        return self._seal(spec, ticket, "VERIFIED", raw, expected_sha256)
-
-    def fail(self, spec, ticket, *, denied=False):
-        self._seal(spec, ticket, "DENIED" if denied else "FAILED")
-
-    def read(self, spec):
-        """None means a new key. Never fall back to another revision or retry a hold."""
-        key, slot = _identity(spec)
-        with self._db() as db:
-            now = _stamp(self.clock())
-            if not db.execute("SELECT 1 FROM attempts WHERE key=?", (key,)).fetchone():
-                prior = db.execute("SELECT state FROM attempts WHERE slot=? ORDER BY seq DESC LIMIT 1",
-                                   (slot,)).fetchone()
-                _check(not prior or prior["state"] == "VERIFIED", prior["state"] if prior else "")
-                return None
-            row = _load(db, key, now, {})
-            return row["body"], row["receipt"]
+def open_ledger(path, *, clock=None):
+    if str(path).startswith("gs://"):
+        from titan.pipeline.cloud_ledger import CloudLedger
+        return CloudLedger(path, clock=clock)
+    _check(not (os.getenv("CLOUD_RUN_JOB") or os.getenv("CLOUD_RUN_EXECUTION")),
+           "Cloud Run requires a Cloud Storage ledger")
+    return StageLedger(path, clock=clock)
 
 
 def reserve_daily(job, started, *, environ=None):
@@ -160,24 +196,26 @@ def reserve_daily(job, started, *, environ=None):
 
     A reservation is never evidence that any work finished. Failures, timeouts
     and concurrent duplicates cannot start another attempt. A new execution
-    name cannot bypass the same-day guard. Live jobs require a pre-provisioned
-    shared SQLite file with working locks. Local tests may create a fresh file.
+    name cannot bypass the same-day guard. Cloud Run requires conditional object
+    writes. A local, mounted or ephemeral database path is refused there.
     """
-    import os
     from pathlib import Path
-    from titan.pipeline.execution_identity import JOBS
+    from titan.pipeline.execution_identity import JOBS, require_daily_identity
     env = os.environ if environ is None else environ
     path = env.get('TITAN_P0_DURABLE_STAGE_LEDGER')
     execution = env.get('CLOUD_RUN_EXECUTION')
     cloud = bool(env.get('CLOUD_RUN_JOB') or execution)
     if not cloud and not path:
         return
-    _check(job in JOBS and path and Path(path).is_absolute(), 'missing daily ledger')
-    if cloud:
-        _check(Path(path).is_file() and env.get('CLOUD_RUN_JOB') == 'titan-' + job and execution
-               and env.get('CLOUD_RUN_TASK_ATTEMPT') == env.get('CLOUD_RUN_TASK_INDEX') == '0',
-               'unverified first task or missing daily ledger')
+    _check(job in JOBS and path, 'missing daily ledger')
     stamp = _stamp(started)
+    if cloud:
+        require_daily_identity(job, env)
+        _check(execution and env.get('CLOUD_RUN_TASK_ATTEMPT') == env.get('CLOUD_RUN_TASK_INDEX') == '0',
+               'unverified first task')
+        from titan.pipeline.cloud_ledger import reserve
+        return reserve(path, job, stamp, execution)
+    _check(Path(path).is_absolute(), 'missing daily ledger')
     ledger = StageLedger(path)
     with ledger._db(True) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS daily_reservations(

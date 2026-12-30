@@ -64,27 +64,41 @@ def resolve(sync, doc, current, revision, *, env=None):
         require(current['mode'] == 'EVENING_DISCOVERY')
         refs, pin = _sources(sync, current, revision, os.environ if env is None else env)
         if refs is None:
-            return None, None, dict(status='UNCONFIRMED')
-        require(set(refs) - {'prior'} == {'earlier'}
-                and len({value[0] for value in refs.values()}) == len(refs))
-        earlier = fetch(refs['earlier'])
-        require(earlier['mode'] == 'POST_MARKET_REVIEW'
-                and earlier['target'] == earlier['session'] == current['session'])
-        register(doc, current=current, earlier=earlier)
-        evidence = dict(status='VERIFIED', index_sha256=pin, earlier_sha256=refs['earlier'][1])
+            control = getattr(sync, 'private_review_control', None)
+            if not control:
+                return None, None, dict(status='UNCONFIRMED')
+            from titan.pipeline.review_delivery import earlier_capture
+            earlier, evidence = earlier_capture(sync.client, control, current, revision,
+                                                sync.private_review_withdrawals)
+            register(doc, current=current, earlier=earlier)
+        else:
+            require(set(refs) - {'prior'} == {'earlier'}
+                    and len({value[0] for value in refs.values()}) == len(refs))
+            earlier = fetch(refs['earlier'])
+            require(earlier['mode'] == 'POST_MARKET_REVIEW'
+                    and earlier['target'] == earlier['session'] == current['session'])
+            register(doc, current=current, earlier=earlier)
+            evidence = dict(status='VERIFIED', index_sha256=pin, earlier_sha256=refs['earlier'][1])
     except Exception:
-        # This boundary includes the one private Drive read, which can fail
-        # independently of the current packet. Never retry or silently substitute.
+        # Earlier evidence can fail independently. Never retry or silently substitute.
         return None, None, dict(status='UNVERIFIED')
-    if 'prior' not in refs:
-        return earlier, None, evidence
     try:
-        prior = fetch(refs['prior'])
+        if refs is None:
+            from titan.pipeline.review_delivery import prior_answers
+            prior, prior_hash = prior_answers(sync.client, control, current, sync.private_review_withdrawals)
+            if prior is None:
+                return earlier, None, evidence
+            evidence['source_hashes'].append(prior['bundle_sha256'])
+        elif 'prior' in refs:
+            prior = fetch(refs['prior'])
+            prior_hash = refs['prior'][1]
+        else:
+            return earlier, None, evidence
         for key in ('receipt_time', 'as_of'):
             when = datetime.fromisoformat(prior[key])
             require(when.utcoffset() == IST.utcoffset(None) and when.date().isoformat() == current['session'])
         register(doc, current=current, earlier=earlier, prior=prior)
-        evidence['prior_sha256'] = refs['prior'][1]
+        evidence['prior_sha256'] = prior_hash
     except Exception:
         return earlier, None, dict(evidence, status='PRIOR_UNVERIFIED')
     return earlier, prior, evidence

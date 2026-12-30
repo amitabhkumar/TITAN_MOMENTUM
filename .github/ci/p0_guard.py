@@ -18,7 +18,12 @@ def _required():
     if (len(nodes) != len(set(nodes)) or len(nodes) != 1660
             or sha256("\n".join(sorted(nodes)).encode()).hexdigest() != BASELINE):
         raise pytest.UsageError("Changed P0 baseline inventory")
-    return set(nodes)
+    extra = Path(__file__).with_name("p0_additions.txt").read_text(encoding="utf-8").splitlines()
+    if (len(extra) != 89 or len(set(extra).union(nodes)) != 1749
+            or sha256("\n".join(sorted(extra)).encode()).hexdigest() !=
+            "06fed9e723a84e5cc78a9306c8f4ec93afafcf46a53d9271279f879f21689d7a"):
+        raise pytest.UsageError("Changed P0 delivery and cloud test inventory")
+    return set(nodes).union(extra)
 
 
 class Inventory:
