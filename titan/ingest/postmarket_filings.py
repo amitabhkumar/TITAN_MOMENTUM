@@ -34,8 +34,8 @@ def seconds(start, now):
     return max(0, int((stop - now).total_seconds()) - archive.EXIT_RESERVE)
 
 
-def _partial_scope(folder, day, start, summary):
-    """Require the complete announcement window. Only the other two feeds may fail."""
+def _partial_scope(folder, day, start, summary, *, observed=False):
+    """Verify the envelope. The separate observation path authenticates its own pages."""
     step = summary["steps"][ROOT]
     m = step["manifest"]
     plan = m["date_plan"]
@@ -67,6 +67,11 @@ def _partial_scope(folder, day, start, summary):
               and all(type(r["http_status"]) is int and r["http_status"] not in (401, 403, 429)
                       for r in part["responses"]))
         if name == "announcements":
+            if observed:
+                check(part["status"] == "FAILED" and part["coverage"] == "UNVERIFIED"
+                      and part["requested_from_date"] == plan["announcement_from_date"]
+                      and part["error"] == "ValueError: Unobserved announcement position")
+                continue
             check(part["status"] == "VALIDATED_DATED_RECORDS" and not part.get("error")
                   and part["unique_ids"] is part["record_dates_match"] is True
                   and part["requested_from_date"] == plan["announcement_from_date"])
@@ -85,6 +90,10 @@ def _partial_scope(folder, day, start, summary):
     ann = parts["announcements"]
     days = ann["daily_reconciliation"]
     first = date.fromisoformat(ann["requested_from_date"])
+    if observed:
+        check(days and days[-1]["date"] == day and all(
+            d["date"] == (first + timedelta(days=i)).isoformat() for i, d in enumerate(days)))
+        return ann
     check(failures and days and days[-1]["date"] == day
           and all(d["date"] == (first + timedelta(days=i)).isoformat()
                   and d["status"] == "VALIDATED_DATED_RECORDS"
@@ -171,6 +180,99 @@ def capture(folder, day, start, now, *, recovery=None):
                    or (x["state"] == "Listed" and archive.attachment(x["url"]) == x["attachment"]
                        and archive.request_key(x) == keys[x["news"]])))
     return items, archive.checksum(raw)
+
+
+def _observations(folder, day, start, now):
+    """Bind only the current partial traversal to its own saved DOM links.
+
+    The authenticated capture may have a missing position. No implicit URLs,
+    previous-day links, inferred identities or publication files are used.
+    """
+    from titan.ingest.partial_announcements import read_partial
+    from titan.pipeline.bse_triage import classify_bse_notice
+
+    run = folder.parents[1]
+    summary_file = run / "ingest_summary.json"
+    check(folder.parts[-4:] == ("ingest-postmarket", day, ROOT, "announcements")
+          and not any(p.is_symlink() for p in (run.parent, run, folder.parent, folder, summary_file))
+          and start.astimezone(IST).date().isoformat() == day and seconds(start, now) > 0)
+    raw = summary_file.read_bytes()
+    summary = parse(raw)
+    ann = _partial_scope(folder, day, start, summary, observed=True)
+    end = datetime.fromisoformat(summary["finished_at_ist"])
+    check(end <= now)
+    manifest = (folder / "manifest.json").read_bytes()
+    check(parse(manifest) == {k: v for k, v in ann.items() if k not in ("execution_calendar_date", "date_policy")})
+    proof = read_partial(folder, day, end)
+    check(proof["manifest_sha256"] == archive.checksum(manifest)
+          and proof["scope"] == "OBSERVED_ROWS_ONLY" and proof["session"] == day
+          and proof["unobserved_positions"] and proof["source_error"] == ann["error"]
+          and all(proof[k] is False for k in ("publishable", "forecast_credit", "trade_clearance",
+                                               "watermark_advance", "coverage_complete")))
+    links = {}
+    for rec in ann["daily_reconciliation"][-1]["requests"]:
+        ref = rec["after_dom"]
+        name = rec["file"].removesuffix(".json") + "_after_dom.json"
+        check(name == ref["file"] and Path(name).name == name and not (folder / name).is_symlink())
+        body = (folder / name).read_bytes()
+        check(len(body) == ref["bytes"] and archive.checksum(body) == ref["sha256"])
+        for link in parse(body).get("links", []):
+            url = link.get("url") or ""
+            file = archive.attachment(url)
+            if file:
+                links.setdefault(file, set()).add((rec["sha256"], rec["retrieved_at"], url))
+
+    rows, pending = [], []
+    for row in proof["rows"]:
+        news = row["NEWSID"]
+        file = str(row.get("ATTACHMENTNAME") or "").strip()
+        page, when = proof["page_hash"][news], proof["retrieved_at"][news]
+        public = datetime.fromisoformat(row["DissemDT"]).replace(tzinfo=IST)
+        check(news.lower() not in proof["quarantined"] and public.date().isoformat() == day
+              and public <= datetime.fromisoformat(when) <= end)
+        url = ""
+        if file:
+            refs = links.get(file, set())
+            if len({u for _, _, u in refs}) != 1 or not any((p, t) == (page, when) for p, t, _ in refs):
+                pending.append(news.lower())
+                continue
+            url = next(iter(refs))[2]
+        routine, question, _, priority = classify_bse_notice(row)
+        rows.append(dict(news=news.lower(), code=str(row["SCRIP_CD"]), attachment=file,
+                         state="Listed" if file else "No attachment shown", url=url,
+                         public=public.isoformat(), collected=when, page_hash=page,
+                         subject=row["NEWSSUB"][:500], question=question,
+                         tier=2 if routine else (0 if priority else 1)))
+    rows.sort(key=lambda r: (r["tier"], r["public"], r["news"]))
+    check(len({r["news"] for r in rows} | set(pending)) == len(proof["rows"])
+          and summary_file.read_bytes() == raw
+          and archive.checksum((folder / "manifest.json").read_bytes()) == proof["manifest_sha256"])
+    # Only fixed-size references are passed to the isolated child.
+    pin = dict(scope="OBSERVED_ROWS_ONLY", summary=archive.checksum(raw),
+               manifest=proof["manifest_sha256"], items=archive.checksum(archive.pack(rows)),
+               held_links=len(pending), held_sha256=archive.checksum(archive.pack(pending)),
+               quarantined=len(proof["quarantined"]), peak=proof["reported_peak"],
+               missing_positions=len(proof["unobserved_positions"]),
+               coverage_complete=False, watermark_advance=False)
+    return rows, pin
+
+
+def scheduled_observations(root, day, start):
+    """Best-effort private task after a position gap. Never retry or grant publication."""
+    folder = root / "ingest-postmarket" / day / ROOT / "announcements"
+    try:
+        now = datetime.now(IST)
+        if seconds(start, now) < 90:
+            return "NO_WINDOW"
+        _, pin = _observations(folder, day, start, now)
+    except (OSError, LookupError, TypeError, ValueError, AttributeError, OverflowError, RecursionError) as exc:
+        LOG.info("TITAN_PM_OBSERVED_INELIGIBLE reason=%s", type(exc).__name__)
+        return "NOT_ELIGIBLE"
+    try:
+        return "COMPLETED" if scheduled(root, day, start, recovery=pin) else "NO_WINDOW"
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        LOG.warning("TITAN_PM_OBSERVED_HELD reason=%s", type(exc).__name__)
+        return "HELD"
 
 
 def select(items, day, store):
@@ -365,7 +467,13 @@ def run(folder, day, start, budget, *, recovery=None):
     from titan.ingest.filing_browser import Browser
     from titan.storage.gdrive import GDriveConfig, GoogleDriveClient, build_drive_service
     deadline = monotonic() + budget
-    items, digest = capture(folder, day, start, datetime.now(IST), recovery=recovery)
+    observed = recovery is not None and recovery.get("scope") == "OBSERVED_ROWS_ONLY"
+    if observed:
+        items, pin = _observations(folder, day, start, datetime.now(IST))
+        check(pin == recovery)
+        digest = None  # An observation-only task has no publication digest.
+    else:
+        items, digest = capture(folder, day, start, datetime.now(IST), recovery=recovery)
     cfg = GDriveConfig.from_env()
     store = archive.Archive(GoogleDriveClient(build_drive_service(cfg), cfg.root_folder_id))
     store.isolated = archive.read_isolated_sources(store.drive, recover_into=store)
@@ -381,6 +489,10 @@ def run(folder, day, start, budget, *, recovery=None):
         trace.update(upstream="PARTIAL_OR_BLOCKED", recovery_only=True, binding=recovery)
     if not tasks and not reuse_rows:
         LOG.info("TITAN_PM_NO_NEW_LINKS %s", trace)
+        if observed:
+            # Archive.put verifies the bytes by readback, including for an empty plan.
+            trace.update(requests=0, saved=0, completed=archive.stamp(), zero_eligible_links=True)
+            store.put("pm-result-" + key + ".json", archive.pack(trace))
         return True
     check(monotonic() + 55 < deadline)
     # Separate plan names cannot supersede the discovery archive's pending plan.
@@ -427,6 +539,8 @@ def scheduled(root, day, start, *, recovery=None):
         args.append(archive.pack(recovery).decode())
     if subprocess.run(args, timeout=budget, check=False).returncode:
         raise RuntimeError("Post-market attachment work held")
+    if recovery is not None and recovery.get("scope") == "OBSERVED_ROWS_ONLY":
+        return True
 
 
 if __name__ == "__main__":

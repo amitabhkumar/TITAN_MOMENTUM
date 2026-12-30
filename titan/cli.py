@@ -939,6 +939,11 @@ def _run_manual_command(
     return 2
 
 
+def _isolated_context(env):
+    from titan.pipeline.execution_identity import isolated_context
+    return isolated_context(env)
+
+
 def dispatch(
     job: str,
     target_date: str | None,
@@ -957,26 +962,83 @@ def dispatch(
         dry_run,
     )
 
+    from os import environ
+    from titan.pipeline.execution_identity import JOBS, require_daily_identity, require_isolated_drive
+    from titan.pipeline.preliminary import enabled
+    isolated = _isolated_context(environ)
+    cloud = bool(environ.get("CLOUD_RUN_JOB") or environ.get("CLOUD_RUN_EXECUTION"))
+    gdrive_cfg = service = drive_client = None
+    if isolated:
+        try:
+            if dry_run or target_date is not None or job != "run-evening":
+                raise ValueError("Isolation requires the real evening path")
+            require_daily_identity(job, environ)
+            gdrive_cfg = GDriveConfig.from_env()
+            if not gdrive_cfg:
+                raise ValueError("Missing isolated credentials")
+            service = build_drive_service(gdrive_cfg)
+            require_isolated_drive(service, environ)
+            from titan.pipeline.isolated_folders import require_isolated_folders
+            drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
+            require_isolated_folders(drive_client, environ, start_ist.date().isoformat())
+        except Exception:
+            logger.error("TITAN_ISOLATION_HELD")
+            return 1
+    elif cloud and (job not in SEQUENTIAL_JOBS or environ.get("CLOUD_RUN_JOB") != "titan-" + job):
+        # An unrecognized clone may not inherit ordinary Drive writes even with review off.
+        logger.error("TITAN_CLOUD_JOB_MISMATCH")
+        return 1
     if dry_run:
         logger.info("Dry-run verified for job='%s' (%s).", job, VALID_JOBS[job])
         return 0
 
     # Keep the report session fixed. Only a caller-supplied --date overrides exchange date selection.
     session_date = target_date or start_ist.date().isoformat()
+    # Reserve before storage sync, ingestion or any other scheduled work.
+    if target_date is None and job in JOBS and enabled():
+        from titan.pipeline.stage_ledger import reserve_daily
+        try:
+            if cloud:
+                from titan.pipeline.review_delivery import control_folder
+                control_folder(environ)
+                if gdrive_cfg is None:
+                    gdrive_cfg = GDriveConfig.from_env()
+                if gdrive_cfg is None:
+                    raise ValueError("Missing private delivery storage")
+            reserve_daily(job, start_ist)
+        except Exception as exc:
+            logger.error("TITAN_DAILY_RESERVATION_HELD job=%s reason=%s", job, type(exc).__name__)
+            return 1
     drive_sync: GoogleDriveStateSync | None = None
-    gdrive_cfg = GDriveConfig.from_env()
+    if gdrive_cfg is None:
+        gdrive_cfg = GDriveConfig.from_env()
     if gdrive_cfg is not None:
-        logger.info(
-            "Google Drive durable storage ACTIVE | root_folder_id=%s",
-            gdrive_cfg.root_folder_id,
-        )
-        service = build_drive_service(gdrive_cfg)
-        drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
+        logger.info("Google Drive durable storage ACTIVE")
+        if service is None:
+            service = build_drive_service(gdrive_cfg)
+        if drive_client is None:
+            drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
+        from titan.pipeline.preliminary import put_once
+        if target_date is None and enabled():
+            from titan.pipeline.execution_identity import startup_record
+            try:
+                record = startup_record(job)
+                if record:
+                    put_once(drive_client, drive_client.ensure_folder("execution_identity"), *record)
+            except Exception as exc:
+                if isolated:
+                    logger.error("TITAN_ISOLATION_STARTUP_HELD")
+                    return 1
+                logger.warning("TITAN_EXECUTION_UNVERIFIED reason=%s", type(exc).__name__)
         drive_sync = GoogleDriveStateSync(
             drive_client,
             frozen_dir=DEFAULT_FROZEN_DIR,
             staging_dir=staging_dir,
         )
+        if enabled() and target_date is None:
+            drive_sync.private_review_ledger = environ.get("TITAN_P0_DURABLE_STAGE_LEDGER")
+            drive_sync.private_review_withdrawals = environ.get("TITAN_P0_WITHDRAWALS_ID")
+            drive_sync.private_review_control = environ.get("TITAN_P0_CONTROL_FOLDER_ID")
         pipeline_job = SEQUENTIAL_JOBS[job][1] if job in SEQUENTIAL_JOBS else job
         gate = evaluate_calendar_gate(JOB_TO_MODE[pipeline_job], session_date)
         drive_sync.sync_down(
@@ -1025,7 +1087,7 @@ def dispatch(
                 )
             if ingest_rc != 0:
                 logger.warning(
-                    "Sequential Run '%s': '%s' returned rc=%d; proceeding to '%s' so PRELIMINARY JSON & PDF are still delivered (SOP-04/15).",
+                    "Sequential Run '%s' saw '%s' return rc=%d. Continuing to '%s'. Evidence and delivery remain unconfirmed.",
                     job,
                     ingest_job,
                     ingest_rc,
@@ -1141,6 +1203,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     receipt = (args.artifact_basename, args.frozen_sha256, args.response_id, args.transcript)
     if args.job == "acknowledge-pdf":
+        from os import environ
+        if _isolated_context(environ) or environ.get("CLOUD_RUN_JOB") or environ.get("CLOUD_RUN_EXECUTION"):
+            logger.error("TITAN_CLOUD_ACKNOWLEDGEMENT_HELD")
+            return 1
         from titan.render.chat_export import read_posted_response
         from titan.storage.frozen_history import acknowledge_pdf_publication
 
