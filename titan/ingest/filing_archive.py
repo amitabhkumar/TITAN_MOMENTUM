@@ -258,6 +258,13 @@ def evidence(item, raw, *, deferred=False):
     return buf.getvalue()
 
 
+def _private_hold(store, item):
+    # Only an index explicitly attached by the storage reader is evidence.
+    # An optional attribute supplied dynamically by a proxy is not a receipt.
+    index = getattr(store, "__dict__", {}).get("private_holds")
+    return index is not None and index.blocks(item)
+
+
 def read_isolated_sources(client, *, recover_into=None):
     """Discover only a completed attachment subtask. Other verification stages are independent.
     No partial forecast, access status, old plan or answer can flow into the live queue.
@@ -267,6 +274,8 @@ def read_isolated_sources(client, *, recover_into=None):
     if recover_into is not None:
         from titan.ingest.recovered_originals import Originals
         recover_into.recovered = Originals(client, folders=folders)
+        from titan.ingest.private_holds import Holds
+        recover_into.private_holds = Holds(client, folders)
     for folder in folders:
         match = re.fullmatch(r"isolated_R75_([a-f0-9]{7})_([0-9]{8})", folder["name"])
         if not match:
@@ -610,6 +619,11 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
                     name = request_key(item) + suffix
                     if name in archive.files:
                         reusable_urls[item["url"]] = name
+            elif _private_hold(archive, item) and (
+                    not archive.private_holds.permits(item) or item not in items
+                    or request_key(item) in getattr(getattr(archive, "recovered", None), "by_key", {})):
+                counts["private_held"] += 1
+                holds.append(item)
             else:
                 eligible.append(item)
     # An unresolved alias of a previously rejected link must not request the URL again.
@@ -645,6 +659,16 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
         schema=VERSION, day=day, since=since, issues=issues, captured=items, pending=eligible + holds,
         counts=dict(counts), as_of=stamp(), research_complete=False,
         **({"withheld_sha256": withheld} if withheld else {}))))
+    # Block browser fallback even when a differently keyed alias would be
+    # processed before the recovered record. Independent local checks still run.
+    originals = getattr(archive, "recovered", None)
+    prior = getattr(originals, "by_key", {})
+    no_fetch = {r["attachment"].casefold() for r in holds if r.get("attachment")}
+    no_fetch.update(r["attachment"].casefold() for r in eligible if request_key(r) in prior)
+    for k in getattr(getattr(originals, "supplement", None), "legacy", ()):
+        entry = prior.get(k)
+        if entry and entry[0]["row"].get("attachment"):
+            no_fetch.add(entry[0]["row"]["attachment"].casefold())
     visited = dict(reusable_urls)
     failure = None
     initial_holds = counts["document_held"]
@@ -662,11 +686,17 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
             continue
         try:
             try:
-                recovered = (archive.recovered.read(item)
-                             if hasattr(archive, "recovered") and item["url"] not in visited else None)
-            except SupplementConflict:
+                if _private_hold(archive, item):
+                    recovered = archive.private_holds.read(item)
+                else:
+                    recovered = (archive.recovered.read(item)
+                                 if hasattr(archive, "recovered") and (
+                                     item["url"] not in visited or request_key(item) in prior) else None)
+            except RelistingConflict as exc:
                 # Leave this key pending. No browser fallback, no successful-collection credit.
-                counts["supplement_conflict"] += 1
+                no_fetch.add(item["attachment"].casefold())
+                counts["supplement_conflict" if isinstance(exc, SupplementConflict)
+                       else "relisting_conflict"] += 1
                 continue
             if recovered is not None:
                 raw, trace = recovered
@@ -680,6 +710,9 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
                             or request_key(proof["row"]) != visited[item["url"]].split(".")[0]):
                         raise ValueError("Shared source mismatch")
                 counts["shared_url"] += 1
+            elif item["attachment"].casefold() in no_fetch:
+                counts["blocked_recovery_alias"] += 1
+                continue
             else:
                 # Preserve the serial browser, pacing and stop conditions.
                 started = time.monotonic()
@@ -761,6 +794,8 @@ def run(directory, day, start, budget, withheld=None):
     store = Archive(GoogleDriveClient(build_drive_service(config), config.root_folder_id))
     store.isolated = read_isolated_sources(store.drive, recover_into=store)
     store.batch_keys = retained_batch_keys(store.drive)
+    if not issues and getattr(store, "__dict__", {}).get("private_holds") is not None:
+        store.private_holds.observe(Path(directory), items, day)
     try:
         watch = attention(directory, day)
     except (KeyError, IndexError, OSError, ValueError, AttributeError, TypeError):
