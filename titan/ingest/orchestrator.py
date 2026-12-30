@@ -25,6 +25,7 @@ from titan.ingest import (
 from titan.ingest.coverage import NineRouteCoverageBuilder
 from titan.ingest.prior_close import morning_close
 from titan.ingest.nse_reports import IST
+from titan.ingest.nse_stop import NSE_STEPS, blocked, denied
 from titan.ledger.watermarks import WatermarkLedger
 from titan.schemas.sop_v3_models import RouteStatus
 
@@ -396,15 +397,32 @@ def run_ingest_job(
 
     overrides = connectors_override or {}
     succeeded = 0
+    denial_step = None
+    denial_day = None
 
     for step_name, fallback_feed, fallback_route, default_fn in plan:
         step_dir = run_dir / step_name
         step_dir.mkdir(parents=True, exist_ok=True)
         fn = overrides.get(step_name, default_fn)
         try:
+            if denial_step and step_name in NSE_STEPS:
+                # No synthetic HTTP result, watermark advance, or previous receipt replacement.
+                skip = blocked(step_name, denial_step, denial_day)
+                summary["steps"][step_name] = {
+                    "status": skip["status"], "ok": False,
+                    "staging_dir": str(step_dir), "manifest": skip,
+                }
+                logger.warning("Holding %s after %s denied access", step_name, denial_step)
+                if coverage_builder and fallback_route is not None:
+                    coverage_builder.record_route(fallback_route, status=RouteStatus.UNAVAILABLE,
+                                                  source=f"{step_name} skipped after {denial_step} denial")
+                continue
             logger.info("Running ingest step '%s' for job='%s' -> %s", step_name, job, step_dir)
             step_res = fn(step_dir)
-            ok = _connector_succeeded(step_res)
+            if step_name in NSE_STEPS and denied(step_res):
+                denial_step = step_name
+                denial_day = step_res.get("report_date")
+            ok = _connector_succeeded(step_res) and denial_step != step_name
             step_status = step_res.get("status", "UNKNOWN")
             if ok:
                 succeeded += 1
@@ -425,6 +443,8 @@ def run_ingest_job(
             }
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
+            if step_name in NSE_STEPS and denied({"error": err_msg}):
+                denial_step = denial_step or step_name
             logger.exception("Ingest step '%s' failed (isolated; continuing): %s", step_name, err_msg)
             fail_ts = datetime.now(IST).isoformat()
             failed_sources = [(fallback_feed, fallback_route)]

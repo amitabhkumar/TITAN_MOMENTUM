@@ -120,34 +120,55 @@ def verify_status(status, day):
             and archive._transport_complete(status), "filing transport incomplete")
 
 
-def _denied_eod(run_dir, day, summary):
-    """Evidence only. Match a specific NSE access failure and a quarantined earlier edition."""
-    from io import BytesIO
-    from zipfile import ZipFile
-    from titan.ingest import bse_bhavcopy, bse_data
-    from titan.pipeline.morning_coverage import snapshot
-
-    steps = summary["steps"]
+def _denied_sources(steps, day, *, morning):
+    """Recognise only the observed landing-page denial or its explicit dependent holds."""
+    blocked = "BLOCKED_PRIOR_NSE_DENIAL"
+    shared = steps["nse_reports"]["status"] == blocked
     states = {"nse_market_data": "PARTIAL_OR_BLOCKED", "nse_reports": "FAILED",
               "nse_deals": "PARTIAL_OR_BLOCKED", "reference_data": "PARTIAL",
-              "bse_bhavcopy": "VALIDATED_DOWNLOAD", "bse_data": "PARTIAL"}
+              "bse_bhavcopy": "COMPLETE" if morning else "VALIDATED_DOWNLOAD",
+              "bse_data": "COMPLETE" if morning else "PARTIAL"}
+    downstream = ("nse_reports", "nse_deals", "reference_data")
+    if shared:
+        states.update(dict.fromkeys(downstream, blocked))
     manifests = {k: s["manifest"] for k, s in steps.items()}
-    require(summary["job"] == "ingest-eod" and set(steps) == set(states)
-            and all(s["ok"] is (k == "bse_bhavcopy") and s["status"] == manifests[k]["status"] == states[k]
+    require(set(steps) == set(states)
+            and all(s["ok"] is (k == "bse_bhavcopy" or (morning and k == "bse_data"))
+                    and s["status"] == manifests[k]["status"] == states[k]
                     for k, s in steps.items()), "unsupported upstream failure")
     market, reports, deals = (manifests[k] for k in ("nse_market_data", "nse_reports", "nse_deals"))
+    require(market["report_date"] == day, "wrong market date")
+    if morning:
+        stamp = datetime.fromisoformat(day).strftime("%d%m%Y")
+        files = market["files"]
+        error = files["equity_delivery"]["reason"]
+        names = dict(equity_delivery="sec_bhavdata_full_"+stamp+".csv", indices="ind_close_all_"+stamp+".csv")
+        require(files == {key: dict(file=name, status="UNAVAILABLE", reason=error)
+                          for key, name in names.items()}, "unverified morning market failure")
+    else:
+        error = market["datasets"][0]["error"]
+        require(sorted(d["dataset"] for d in market["datasets"]) == ["equity_delivery", "indices"]
+                and all(d["status"] == "UNAVAILABLE_REQUIRED_DATE" and d["required_date"] == day
+                        and d["observation"] == {"state": "PAGE_FAILED", "page_http_status": 403}
+                        and d["error"] == error for d in market["datasets"]),
+                "unverified evening market failure")
+    urls = ("https://www.nseindia.in/all-reports", "https://www.nseindia.com/all-reports")
+    require(error in {f"NseAccessDenied: NSE access denied: {url} (HTTP 403, title='Access Denied')"
+                      for url in urls}, "unverified NSE source failure")
+    if shared:
+        for key in downstream:
+            empty = dict(fetches={}) if key == "reference_data" else dict(datasets=[])
+            expected = dict(status=blocked, blocked_by="nse_market_data", network_attempted=False,
+                            report_date=day, retry_policy="NONE", **empty)
+            require(manifests[key] == expected and manifests[key]["network_attempted"] is False,
+                    "unverified dependent hold")
+        return manifests
     page = reports["reports_page"]
     denial = f"NSE access denied: {page['url']} (HTTP 403, title='Access Denied')"
-    require(all(m["report_date"] == day for m in (market, reports, deals))
-            and page["url"] in ("https://www.nseindia.in/all-reports", "https://www.nseindia.com/all-reports")
-            and page["status"] == 403 and page["title"] == "Access Denied"
-            and reports["error"] == "NseAccessDenied: " + denial == "NseAccessDenied: " + deals["navigation_error"]
-            and reports["datasets"] == deals["datasets"] == []
-            and sorted(d["dataset"] for d in market["datasets"]) == ["equity_delivery", "indices"]
-            and all(d["status"] == "UNAVAILABLE_REQUIRED_DATE" and d["required_date"] == day
-                    and d["observation"] == {"state": "PAGE_FAILED", "page_http_status": 403}
-                    and d["error"] == reports["error"] for d in market["datasets"]),
-            "unverified NSE source failure")
+    require(reports["report_date"] == day == deals["report_date"]
+            and page["url"] in urls and page["status"] == 403 and page["title"] == "Access Denied"
+            and error == reports["error"] == "NseAccessDenied: " + denial == "NseAccessDenied: " + deals["navigation_error"]
+            and reports["datasets"] == deals["datasets"] == [], "unverified NSE source failure")
     refs = manifests["reference_data"]["fetches"]
     sectors = refs["symbol_sector_map"]
     require(set(refs) == {"equity_l", "symbol_sector_map", "etf_list", "ca_feed"}
@@ -160,6 +181,85 @@ def _denied_eod(run_dir, day, summary):
             and all(refs[k]["status"] == "failed" and refs[k]["method"] == "NSE_VISIBLE_PAGE"
                     and refs[k]["error"] == "PermissionError: NSE reference page unavailable"
                     for k in ("etf_list", "ca_feed")), "unknown reference failure")
+    return manifests
+
+
+def _denied_morning(run_dir, day, summary):
+    """Retain independent BSE evidence only for a complete, stable morning capture."""
+    from datetime import timedelta
+    from titan.ingest import bse_bhavcopy, bse_data
+    from titan.pipeline.morning_coverage import snapshot
+
+    started = datetime.fromisoformat(summary["started_at_ist"]).astimezone(IST)
+    prior = bse_data.dataset_dates(started)["eod_date"]
+    require(summary["job"] == "ingest-morning" and prior < day == started.date().isoformat(),
+            "unexpected morning session")
+    manifests = _denied_sources(summary["steps"], prior, morning=True)
+    bhav, bse = manifests["bse_bhavcopy"], manifests["bse_data"]
+    name = "BhavCopy_BSE_CM_0_0_0_" + prior.replace("-", "") + "_F_0000.csv"
+    ref = bhav["files"]["bse"]
+    path = run_dir / "bse_bhavcopy" / name
+    require(bhav["report_date"] == prior and set(bhav["files"]) == {"bse"}
+            and ref["file"] == name and ref["status"] == "REUSED"
+            and datetime.fromisoformat(ref["acquired_at"]).utcoffset() is not None
+            and datetime.fromisoformat(ref["acquired_at"]).astimezone(IST).date().isoformat() == prior
+            and path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= bse_data.MAX_BYTES,
+            "invalid cash file reuse")
+    raw = path.read_bytes()
+    require(archive.checksum(raw) == ref["sha256"], "changed cash file")
+    bse_bhavcopy.validate(raw, datetime.fromisoformat(prior).date())
+    plan = bse["date_plan"]
+    dates = dict(announcements=day, asm=prior, gsm=prior, corporate_actions=day)
+    require(bse["requested_report_date"] == plan["event_date"] == day
+            and plan["announcement_from_date"] == plan["eod_date"] == prior
+            and sorted(d["dataset"] for d in bse["datasets"]) == sorted(dates)
+            and all(d["requested_report_date"] == dates[d["dataset"]]
+                    and d["status"] == "VALIDATED_DATED_RECORDS"
+                    and d["access_errors"] == [] and not d.get("error") and not d.get("download_errors")
+                    and d["page_http_status"] == 200 and d["responses"]
+                    and all(r["http_status"] == 200 for r in d["responses"])
+                    for d in bse["datasets"]), "incomplete morning collection")
+    record, = [d for d in bse["datasets"] if d["dataset"] == "announcements"]
+    daily = record["daily_reconciliation"]
+    first = datetime.fromisoformat(prior).date()
+    window = [(first + timedelta(days=i)).isoformat() for i in range((started.date()-first).days+1)]
+    require(record["pagination_stable"] is True
+            and [d["date"] for d in daily] == window
+            and record["requests"] == [q for d in daily for q in d["requests"]]
+            and sum(d["expected_rows"] for d in daily) == record["expected_rows"]
+            and all(d["pagination_stable"] is d["unique_ids"] is d["record_dates_match"] is True
+                    and d["status"] == "VALIDATED_DATED_RECORDS" and d["duplicate_records"] == 0
+                    and d["expected_rows"] == d["captured_unique_rows"] for d in daily),
+            "unstable morning announcements")
+    previous = datetime.fromisoformat(record["started_at"])
+    for dated in daily:
+        total = dated["expected_rows"]
+        pages = max(1, (total+49)//50)
+        visits = [(n, False) for n in range(1, pages+1)]
+        visits += [(n, True) for n in range(pages-1, 0, -1)] if pages > 1 else [(1, False)]
+        require([(q["page_number"], q["backward"]) for q in dated["requests"]] == visits,
+                "missing morning return verification")
+        for q in dated["requests"]:
+            stamp = datetime.fromisoformat(q["retrieved_at"])
+            matches = [r for r in record["responses"] if r["method"] == "GET"
+                       and r.get("sha256") == q["sha256"] and r["url"] == q["url"]
+                       and r["bytes"] == q["bytes"]
+                       and previous < datetime.fromisoformat(r["response_observed_at"])
+                       <= datetime.fromisoformat(r["retrieved_at"]) <= stamp]
+            require(len(matches) == 1 and q["official_rows"] == total, "unverified morning page")
+            previous = stamp
+    snapshot(run_dir, "ingest-morning", day)
+
+
+def _denied_eod(run_dir, day, summary):
+    """Evidence only. Match a specific NSE access failure and a quarantined earlier edition."""
+    from io import BytesIO
+    from zipfile import ZipFile
+    from titan.ingest import bse_bhavcopy, bse_data
+    from titan.pipeline.morning_coverage import snapshot
+
+    require(summary["job"] == "ingest-eod", "unexpected evening session")
+    manifests = _denied_sources(summary["steps"], day, morning=False)
 
     def read(path, ref):
         require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size == ref["bytes"]
@@ -238,6 +338,11 @@ def withheld_capture(directory, day, started, checksum, items, issues):
     observed, = [d for d in bse["datasets"] if d["dataset"] == "announcements"]
     if all(step["ok"] is True for k, step in steps.items() if k != "nse_market_data"):
         require(steps["bse_data"]["status"] == bse["status"] == "COMPLETE", "partial BSE capture")
+    elif job == "run-morning":
+        require(all(steps[k]["ok"] is False for k in ("nse_reports", "nse_deals", "reference_data"))
+                and all(steps[k]["ok"] is True for k in ("bse_bhavcopy", "bse_data")),
+                "not a complete morning BSE capture with a shared NSE failure")
+        _denied_morning(run_dir, day, summary)
     else:
         require(job == "run-evening", "not an isolated NSE price failure")
         _denied_eod(run_dir, day, summary)

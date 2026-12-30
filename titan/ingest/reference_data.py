@@ -27,6 +27,8 @@ import requests
 from titan.common.nse_sources import WEB_ORIGIN, CA_PATH
 from titan.features.universe import UniverseRegistry
 from titan.ingest.coverage import NineRouteCoverageBuilder
+from titan.ingest.nse_reports import check_nse_access
+from titan.ingest.nse_stop import denied
 from titan.ledger.watermarks import WatermarkLedger
 from titan.schemas.sop_v3_models import RouteStatus
 
@@ -228,6 +230,7 @@ def fetch_equity_l(
 ) -> dict[str, Any]:
     url = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
     r = sess.get(url, headers=NSE_HEADERS, timeout=30)
+    check_nse_access(url, getattr(r, "status_code", None))
     r.raise_for_status()
     raw = r.content
     rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
@@ -262,12 +265,14 @@ def fetch_symbol_sector_map(
     loaded_indices: list[str] = []
     failed_indices: list[str] = []
 
+    nse_denied = False
     for slug, index_name in SECTOR_INDICES:
         url = SECTOR_CONSTITUENT_URLS.get(
             slug, f"https://nsearchives.nseindia.com/content/indices/ind_{slug}list.csv",
         )
         try:
             r = sess.get(url, headers=NSE_HEADERS, timeout=20)
+            check_nse_access(url, r.status_code)
             if r.status_code != 200 or not r.content:
                 failed_indices.append(f"{index_name} (HTTP {r.status_code})")
                 continue
@@ -313,6 +318,9 @@ def fetch_symbol_sector_map(
                 failed_indices.append(f"{index_name} (no constituent symbols)")
         except Exception as exc:
             failed_indices.append(f"{index_name} ({exc})")
+            if denied({"error": f"{type(exc).__name__}: {exc}"}):
+                nse_denied = True
+                break
 
     if not rows:
         raise RuntimeError(f"No sector constituent CSVs loaded. Failures: {failed_indices}")
@@ -323,6 +331,7 @@ def fetch_symbol_sector_map(
     out_path.write_bytes(raw)
     result: dict[str, Any] = {
         "status": "partial" if failed_indices else "ok",
+        **({"nse_denied": True} if nse_denied else {}),
         "file": "symbol_sector_map.csv",
         "path": str(out_path),
         "unique_symbols": len(seen_symbols),
@@ -347,6 +356,7 @@ def fetch_etf_list(
     live = isinstance(sess, _PlaywrightContextSession)
     url = WEB_ORIGIN + "/api/etf" if live else "https://www.nseindia.com/api/etf"
     r = sess.get(url, timeout=30)
+    check_nse_access(url, getattr(r, "status_code", None))
     r.raise_for_status()
     payload = r.json()
     if live:
@@ -409,6 +419,7 @@ def fetch_ca_feed(
     if live:
         url = WEB_ORIGIN + CA_PATH + url[url.index("?"):]
     r = sess.get(url, timeout=30)
+    check_nse_access(url, getattr(r, "status_code", None))
     r.raise_for_status()
     if live:
         url = r.url
@@ -568,13 +579,21 @@ def run_reference_data_ingest(
             ("ca_feed", lambda: fetch_ca_feed(sess, output_dir, ddmmyyyy, clock, uploader=uploader)),
         ]
 
+        stopped_by = None
         for name, fn in tasks:
+            if stopped_by:
+                results["fetches"][name] = dict(status="BLOCKED_PRIOR_NSE_DENIAL",
+                                                blocked_by=stopped_by, network_attempted=False)
+                continue
             try:
                 res = fn()
             except Exception as exc:
                 res = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
             if session is None and name in ("etf_list", "ca_feed"):
                 res["method"] = "NSE_VISIBLE_PAGE"
+            if denied(res):
+                stopped_by = name
+                results["nse_denied"] = True
             results["fetches"][name] = res
 
             finished_ist = datetime.now(IST).isoformat()

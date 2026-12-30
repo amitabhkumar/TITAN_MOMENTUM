@@ -5,6 +5,7 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 from titan.common.nse_sources import WEB_ORIGIN, CA_PATH
+from titan.ingest.nse_reports import check_nse_access
 
 
 def _match(actual, expected):
@@ -140,6 +141,7 @@ def _funds(page, *, morning_session=None):
 
 def _page(page, path):
     doc = page.goto(WEB_ORIGIN + path, wait_until="domcontentloaded", timeout=45000)
+    check_nse_access(WEB_ORIGIN + path, doc.status if doc is not None else None)
     if doc is None or doc.status != 200 or not page.url.startswith(WEB_ORIGIN + "/"):
         raise PermissionError("NSE reference page unavailable")
 
@@ -163,6 +165,7 @@ def visible_response(context, expected, *, morning_session=None):
         else:
             return _funds(page, morning_session=morning_session)
         reply = event.value
+        check_nse_access(expected, reply.status)
         if reply.status != 200 or reply.request.method != "GET" or reply.request.redirected_from:
             raise PermissionError(f"NSE refused the dated page response ({reply.status})")
         body = reply.body()
