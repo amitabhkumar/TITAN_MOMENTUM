@@ -34,7 +34,14 @@ def _required():
             or sha256("\n".join(sorted(isolated)).encode()).hexdigest() !=
             "6f2409938272443a41cac2368b355fa8800c48e5a71e5389288a7a119cdea98d"):
         raise pytest.UsageError("Changed P0 test Drive inventory")
-    return required.union(isolated)
+    inventory = {
+        "tests/test_isolated_inventory.py::test_bhavcopy_calendar_receipt_is_preprovisioned_even_on_denial",
+        "tests/test_isolated_inventory.py::test_only_session_staging_paths_change_across_evening_runs",
+    }
+    required.update(isolated, inventory)
+    if len(required) != 1855:
+        raise pytest.UsageError("Changed P0 isolated staging inventory")
+    return required
 
 
 class Inventory:

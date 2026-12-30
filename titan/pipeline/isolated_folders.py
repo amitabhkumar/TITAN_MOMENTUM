@@ -40,6 +40,9 @@ def evening_paths(day):
     yield ("staging", "pipeline-evening", day)
     for step in ("nse_market_data", "nse_reports", "nse_deals", "bse_bhavcopy", "reference_data"):
         yield ("staging", "ingest-eod", day, step)
+    # Bhavcopy obtains a separate calendar before choosing a price date.
+    # Even a denied calendar request leaves its own manifest for staging.
+    yield ("staging", "ingest-eod", day, "bse_bhavcopy", "calendar")
     for dataset in BSE_EOD_DATASETS:
         yield ("staging", "ingest-eod", day, "bse_data", dataset)
 
