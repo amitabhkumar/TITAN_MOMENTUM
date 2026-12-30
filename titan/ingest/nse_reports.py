@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from titan.features.restrictions import TFT_SERIES_BY_EXCHANGE
 from titan.ingest.coverage import NineRouteCoverageBuilder
+from titan.ingest.nse_stop import DENIAL_CODES, denied
 from titan.ingest.nse_access import decode_master, official_url, reconcile
 from titan.ledger.watermarks import WatermarkLedger
 from titan.schemas.sop_v3_models import AccessLabel, AccessStatus, RouteStatus
@@ -219,7 +220,7 @@ class NseAccessDenied(PermissionError):
 
 
 def check_nse_access(url: str, status: int | None, title: str = "") -> None:
-    if status in (401, 403, 429) or "access denied" in title.casefold():
+    if status in DENIAL_CODES or re.search(r"access denied|verify you are human|captcha|request blocked", str(title or ""), re.I):
         raise NseAccessDenied(f"NSE access denied: {url} (HTTP {status}, title={title!r})")
 
 
@@ -621,6 +622,30 @@ def filedate(name: str) -> date:
     return datetime.strptime(token, "%d%m%y" if len(token) == 6 else "%d%m%Y").date()
 
 
+def _card_download(page, card, item):
+    # A denied response need not emit a browser download event. Keep the first
+    # refusal while the click is pending, even when expect_download times out.
+    refusals = []
+
+    def observe(response):
+        if response.status in DENIAL_CODES and official_url(response.url):
+            refusals.append(response.status)
+
+    listening = callable(getattr(page, "on", None)) and callable(getattr(page, "remove_listener", None))
+    if listening:
+        page.on("response", observe)
+    try:
+        with page.expect_download(timeout=60000) as event:
+            card.get_by_label("Download File", exact=True).click()
+        return event.value
+    finally:
+        if listening:
+            page.remove_listener("response", observe)
+        if refusals:
+            item["denial_during_click_http"] = refusals[0]
+            raise NseAccessDenied(f"NSE report interaction refused (HTTP {refusals[0]})")
+
+
 def fetch_nse_all_reports(
     *,
     explicit_date: str | None = None,
@@ -720,6 +745,7 @@ def fetch_nse_all_reports(
                     manifest["band_history"] = dict(source_url=history_url, status="STARTED")
                     try:
                         response = context.request.get(history_url, timeout=45000)
+                        check_nse_access(history_url, response.status)
                         if not response.ok:
                             raise ValueError("History HTTP " + str(response.status))
                         history_bytes = response.body()
@@ -734,6 +760,9 @@ def fetch_nse_all_reports(
                         manifest["band_history"].update(
                             status="UNAVAILABLE", error=f"{type(exc).__name__}: {exc}"
                         )
+
+                        if denied(manifest["band_history"]):
+                            raise
 
                 for name in required:
                     if name not in selected:
@@ -762,9 +791,7 @@ def fetch_nse_all_reports(
                         )
                         if card.count() != 1:
                             raise ValueError("Ambiguous visible report card")
-                        with page.expect_download(timeout=60000) as event:
-                            card.get_by_label("Download File", exact=True).click()
-                        download = event.value
+                        download = _card_download(page, card, item)
                         source = download.url
                         if not official_url(source):
                             raise ValueError("Download source not verified official NSE HTTPS: " + source)
@@ -803,6 +830,8 @@ def fetch_nse_all_reports(
                     except Exception as exc:
                         item.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
                         (output_dir / (name + ".part")).unlink(missing_ok=True)
+                        if denied(item):
+                            raise
 
                 master_name = "NSE_CM_security_" + target.strftime("%d%m%Y") + ".csv.gz"
                 master_url = "https://nsearchives.nseindia.com/content/cm/" + master_name
@@ -815,6 +844,7 @@ def fetch_nse_all_reports(
                 manifest["datasets"].append(master_item)
                 try:
                     response = context.request.get(master_url, timeout=45000)
+                    check_nse_access(master_url, response.status)
                     if not response.ok or not official_url(response.url):
                         raise ValueError("Master HTTP/source validation failed: " + str(response.status))
                     payload = response.body()
