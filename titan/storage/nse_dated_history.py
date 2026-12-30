@@ -7,6 +7,7 @@ recovery inventory. No synthetic EQUITY_L, combined source receipt or new downlo
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 import gzip
 from hashlib import sha256
@@ -22,6 +23,7 @@ from titan.ingest.nse_access import populate_universe_from_nse_master
 from titan.ingest.nse_market_data import _archive_urls, parse_equity_delivery_csv, validate
 from titan.pipeline.primary_evidence import _object, instant
 from titan.pipeline.reference_checks import dated_master
+from titan.storage.listing_history import bridges
 from titan.storage.eod_history import session_window, verified_eod_members
 from titan.storage.nse_historical_identity import udiff_name
 
@@ -114,23 +116,33 @@ def recover(day: date, cutoff: datetime, local: Path | None = None, *, quarantin
         # compressed and expanded digests, bounded decompression and unique listing keys.
         ids = dated_master(morning, str(day), available, active_only=True)
         prices = parse_equity_delivery_csv(raw)
-        keys = {(r.symbol, r.series) for r in prices}
-        _require(len(keys) == len(prices), "duplicate price key")
-        # An opt-in recovery inventory can explicitly quarantine a price whose ticker
-        # is entirely absent. Never infer an alias, discard a damaged listing or
-        # normalize a series mismatch. Unmodified receipts retain all-or-nothing checks.
-        missing = keys - ids.keys()
-        declared = recovery.get("quarantined_absent_keys", [])
-        _require(declared == [list(k) for k in sorted(missing)],
-                 "missing, ambiguous or deleted price identity; invalid quarantine")
-        excluded = {symbol for symbol, series in missing}
-        if missing:
-            _require(quarantined is not None and len(excluded) == len(missing)
-                     and all(symbol and series for symbol, series in missing),
-                     "missing quarantine sink or ambiguous ticker")
-        kept = keys - missing
-        _require(kept and len({ids[k] for k in kept}) == len(kept),
-                 "missing or ambiguous price identity")
+        counts = Counter((p.symbol, p.series) for p in prices)
+        keys = set(counts)
+        absent = keys - ids.keys()
+        # A declared quarantine is a signed-off description of the original
+        # mismatch. It must match exactly even after a later correction.
+        if "quarantined_absent_keys" in recovery:
+            _require(recovery["quarantined_absent_keys"] == [list(k) for k in sorted(absent)],
+                     "missing, ambiguous or deleted price identity; invalid quarantine")
+        excluded = {symbol for symbol, series in absent}
+        _require(all(symbol and series for symbol, series in absent), "empty listing")
+        aliases, prepared, pin = bridges(CALENDARS, day, cutoff, info["sha256"],
+                                         item["sha256"], ids, prices) if absent else ({}, None, None)
+        held = {k for k, n in counts.items() if n != 1}
+        # Do not take the first of two labels for one security and series.
+        # Two different trading series must never be collapsed together.
+        resolved = {k: ids[k] for k in keys - absent}
+        targets = {}
+        for old, (new, series, instrument) in aliases.items():
+            key = new, series
+            if old in absent and old[1] == series and key in ids:
+                resolved[old] = ids[key]
+                targets[key] = old, instrument
+        duplicates = Counter((isin, k[1]) for k, isin in resolved.items())
+        held.update(k for k, isin in resolved.items() if duplicates[isin, k[1]] != 1)
+        held.update(keys - resolved.keys())
+        included = set()
+        used = False
         with gzip.open(master, "rt", encoding="utf-8-sig", newline="") as source:
             reader = csv.DictReader(source, strict=True)
             _require(reader.fieldnames and len(set(reader.fieldnames)) == len(reader.fieldnames)
@@ -138,23 +150,44 @@ def recover(day: date, cutoff: datetime, local: Path | None = None, *, quarantin
             matched = []
             for row in reader:
                 key = row["TckrSymb"].strip(), row["SctySrs"].strip()
-                _require(key[0] not in excluded, "quarantined ticker exists in master")
-                if key not in kept:
+                if key[0] in excluded:
+                    _require("quarantined_absent_keys" not in recovery,
+                             "missing, ambiguous or deleted price identity; ticker exists in master")
+                if key not in resolved and key not in targets:
+                    continue
+                original = key
+                if key in targets:
+                    key, instrument = targets[key]
+                    if row["FinInstrmId"] != instrument:
+                        held.add(key)
+                        continue
+                if key in held:
                     continue
                 _require(None not in row and None not in row.values() and row["DelFlg"] == "N"
-                         and row["ISIN"].strip() == ids[key] and row["FinInstrmId"].isdigit()
+                         and row["ISIN"].strip() == resolved[key] and row["FinInstrmId"].isdigit()
                          and row["FinInstrmNm"].strip(), "master row")
-                # Exclude entitlements, funds and other instruments from ordinary price history.
-                if re.fullmatch(r"INE[A-Z0-9]{4}01[A-Z0-9]{2}[0-9]", ids[key]) and not key[0].endswith(("-RE", "-RT")):
+                included.add(key)
+                # Keep the historical label in the derived registry. No mutation
+                # of the master, original price, or its recovery inventory.
+                if original != key:
+                    row = dict(row, TckrSymb=key[0])
+                    used = True
+                if re.fullmatch(r"INE[A-Z0-9]{4}01[A-Z0-9]{2}[0-9]", resolved[key]) and not key[0].endswith(("-RE", "-RT")):
                     matched.append(row)
+        _require(included and keys == included | held and not included & held,
+                 "missing, ambiguous or deleted price identity")
+        _require(not held or quarantined is not None, "missing quarantine sink")
+        if used:
+            hashes["symbol_history.json"] = pin
+            available = max(available, prepared)
     except (EOFError, zlib.error) as exc:
         raise ValueError("NSE history: damaged master") from exc
     registry = populate_universe_from_nse_master(matched)
     _require(registry._by_isin, "no ordinary matched listings")
     hashes["recovery.json"] = _hash(receipt)
-    if missing:
-        prices = [p for p in prices if (p.symbol, p.series) in kept]
-        quarantined.extend(sorted(missing))
+    if held:
+        prices = [p for p in prices if (p.symbol, p.series) in included]
+        quarantined.extend(sorted(held))
     return prices, registry, available, hashes
 
 

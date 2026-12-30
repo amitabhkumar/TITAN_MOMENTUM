@@ -54,6 +54,7 @@ class MomentumHistory:
 
 @dataclass
 class _Evidence:
+    session: date | None = None
     turnover: dict = field(default_factory=dict)
     sources: list[str] = field(default_factory=list)
     hashes: dict[str, str] = field(default_factory=dict)
@@ -97,7 +98,7 @@ def _verified_copy(raw_dir: Path, archived_dir: Path | None, result: MomentumHis
             series[day] = rupees
     result.sources.extend(evidence.sources)
     result.gaps.extend(evidence.gaps)
-    if raw_dir.name == result.signal_session:
+    if (str(evidence.session) if evidence.session else raw_dir.name) == result.signal_session:
         result.unmatched.update(evidence.unmatched)
     result.gaps.extend(failures)
     return value
@@ -166,7 +167,10 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
     """Return unambiguous, validated bars keyed by listing; preserve ISIN and series across history."""
     rows = {}
     ambiguous = set()
+    result.session = day
     known_isins = defaultdict(set)
+    observed = defaultdict(list)
+    held = {}
     nse_isins = set(nse_isins)
     bse_unknown = 0
     if exchange == "NSE":
@@ -178,7 +182,7 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
             result.unmatched.update(quarantined)
             for ticker, series in quarantined:
                 result.gaps.append(f"{day} NSE {ticker} {series} excluded from prior history: "
-                                   "ticker absent from the dated master, no automatic alias applied")
+                                   "missing, ambiguous or duplicate dated identity applied")
             result.received = at
             result.hashes.update(hashes)
             result.sources.extend(f"NSE prior-only recovery {day} prepared={at.isoformat()} {k} sha256={v}"
@@ -189,13 +193,18 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
             if proof.is_file() and not (folder / "reference_data" / "EQUITY_L.csv").is_file():
                 manifest = _json(path.parent / "manifest.json")
                 receipt = manifest["historical_identity"]
-                master = identity_master(day, proof.read_bytes(), prices, receipt, datetime.fromisoformat(manifest["finished_at"]))
+                master = identity_master(day, proof.read_bytes(), prices, receipt,
+                                         datetime.fromisoformat(manifest["finished_at"]), quarantined=held)
+                result.unmatched.update(held)
+                result.gaps.extend(f"{day} NSE {s} {series}: {reason}"
+                                   for (s, series), reason in sorted(held.items()))
                 result.hashes["historical_identity"] = receipt["sha256"]
                 result.sources.append(f"{proof.name} sha256={receipt['sha256']}")
             else:
                 master = _source(folder / "reference_data" / "EQUITY_L.csv", cutoff, root, result, "equity_l")
             registry = populate_universe_from_equity_l(master)
-            data = parse_equity_delivery_csv(prices)
+            data = [row for row in parse_equity_delivery_csv(prices)
+                    if (row.symbol, row.series) not in held]
         symbols = defaultdict(list)
         for isin, listings in registry._by_isin.items():
             nse_isins.add(isin)
@@ -245,6 +254,7 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
             bar = row.bar
         key = (sec.exchange, sec.ticker, sec.series, sec.isin)
         known_isins[key[:3]].add(sec.isin)
+        observed[sec.exchange, sec.series, sec.isin].append(key)
         if not row.validation.is_valid or not validate_ohlcv_bar(bar).is_valid:
             continue
         # Use the exchange's reported value, without changing the OHLCV input.
@@ -258,8 +268,15 @@ def _daily(folder: Path, day: date, exchange: str, cutoff: datetime, root: Path,
             ambiguous.add(key)
         rows[key] = value
     ambiguous.update(k for k in rows if len(known_isins[k[:3]]) != 1)
-    for key in ambiguous:
-        del rows[key]
+    for group in observed.values():
+        if len(group) > 1:
+            ambiguous.update(group)
+    for key in sorted(ambiguous):
+        rows.pop(key, None)
+        result.turnover.pop(key, None)
+        if exchange == "NSE":
+            result.unmatched.add(key[1:3])
+        result.gaps.append(f"{day} {exchange} {key[1]} {key[2]} {key[3]} held: duplicate or conflicting identity")
     if ambiguous:
         result.gaps.append(f"{day} {exchange}: {len(ambiguous)} conflicting listing rows")
     if bse_unknown:
@@ -431,6 +448,59 @@ def _special_chain(days, key, older_close, expected, fetch):
     return math.isclose(expected, price, rel_tol=1e-7, abs_tol=.005)
 
 
+def _carry_labels(day, newer_day, daily, newer, labels, result, actions, special_dates):
+    """Index previous quotes by the signal key only for a proven adjacent chain.
+
+    Each input is already dated and verified. Values keep their original security
+    and quote. A missing interval can never be skipped. Never change BSE codes,
+    borrow a price from another venue, or infer an ISIN from similar prices.
+    """
+    if not labels:
+        return daily, {}
+    identities = defaultdict(list)
+    pairs = set()
+    for key in daily:
+        if key[0] == "NSE":
+            identities[key[2:]].append(key)
+            pairs.add(key[1:3])
+    recent = {k[1:3] for k in newer if k[0] == "NSE"}
+    active = {}
+    aligned = {}
+    special = any(day < d < newer_day for d in special_dates)
+    for new, signal in labels.items():
+        options = identities.get(new[2:], ())
+        if len(options) != 1:
+            continue
+        old = options[0]
+        if old != new:
+            if (new[1:3] in pairs or old[1:3] in recent or special
+                    or not re.fullmatch(r"INE[A-Z0-9]{4}01[A-Z0-9]{2}[0-9]", new[3])
+                    or any(day < d <= newer_day for ref in (new[3], new[1], old[1])
+                           for d, _ in actions.get(ref, ()))):
+                continue
+            prior = newer[new][2]
+            bar = daily[old][1]
+            if (not prior or prior <= 0 or bar.corporate_action_adj_factor != 1
+                    or not math.isclose(prior, bar.close, rel_tol=1e-7, abs_tol=.005)):
+                continue
+            result.sources.append(f"NSE same ISIN {new[3]} {new[2]}: {old[1]} on {day}, "
+                                  f"{new[1]} on {newer_day}; dated masters and previous close matched")
+        active[old] = signal
+        if old != signal:
+            aligned[old] = signal
+    if not aligned:
+        return daily, active
+    view = daily.copy()
+    for old, signal in aligned.items():
+        view[signal] = view.pop(old)
+        turnover = result.reported_values.get(old, {})
+        if day in turnover:
+            series = result.reported_values.setdefault(signal, {})
+            if len(series) < 21:
+                series[day] = turnover[day]
+    return view, active
+
+
 def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
                           closed_context: bool = False) -> MomentumHistory:
     if cutoff.tzinfo is None:
@@ -520,6 +590,7 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
     truncated = defaultdict(int)
     verified_sessions = defaultdict(set)
     next_day = signal_day
+    labels, newer_raw = {}, {}
     for offset in range(2 if closed_context else max(51, len(dates))):
         day = next_day
         nse_isins = set()
@@ -570,6 +641,13 @@ def read_momentum_history(staged: StagedSessionData, *, cutoff: datetime,
                 result.gaps.append(f"{day} {exchange}: {exc}")
                 open_exchanges.remove(exchange)
         joins.advance(day, daily, result, actions, result.reference, special_dates)
+        original = daily
+        if offset:
+            daily, labels = _carry_labels(day, newer_day, daily, newer_raw, labels,
+                                          result, actions, special_dates)
+        else:
+            labels = {k: k for k in daily if k[0] == "NSE"}
+        newer_raw = original
         if result.reference is not None:
             try:
                 result.reference.capture(day, daily, nse_isins)
