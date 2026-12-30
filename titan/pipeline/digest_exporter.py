@@ -1150,6 +1150,10 @@ def export_sop_v3_processed_artifacts(
             observed_at=observed_cutoff.isoformat(), scheduled_cutoff=run["cutoff_time_ist"],
             through_cutoff_verified=False,
             per_source={w["source_name"]: w["last_successful_coverage"] for w in run["watermarks"]})
+    from titan.pipeline.partial_review import attach as attach_partial
+    from titan.pipeline.late_research import attach_history_summary
+    attach_partial(digest_payload, staged_data)
+    attach_history_summary(digest_payload)
     from titan.pipeline.handoff import publish
     publish(digest_path, recall_path, digest_payload, recall_payload,
             staged_data, observed_cutoff, _atomic_write_json)
