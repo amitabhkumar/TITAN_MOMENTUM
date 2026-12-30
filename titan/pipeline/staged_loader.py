@@ -262,10 +262,12 @@ class StagedSessionData:
             amount = reported.get(key)
             if entry.exchange == "NSE" and amount is not None:
                 listing = self.universe.get_exchange_record(entry.isin, "NSE")
-                dated = (self.price_basis or {}).get((entry.exchange, entry.ticker, entry.series,
-                                                       entry.signal_bar.session_date))
-                if ((not listing or (listing.security.ticker, listing.security.series) != (entry.ticker, entry.series))
-                        and (dated is None or dated.isin != entry.isin)):
+                dated = (getattr(self, "price_basis", None) or {}).get(
+                    (entry.exchange, entry.ticker, entry.series, entry.signal_bar.session_date))
+                if listing and listing.security.series != entry.series:
+                    amount = None
+                elif ((not listing or listing.security.ticker != entry.ticker)
+                      and (dated is None or dated.isin != entry.isin)):
                     amount = None
             candidates.append(
                 PreCutoffBaselineCandidate(
