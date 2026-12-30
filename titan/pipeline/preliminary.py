@@ -1,13 +1,15 @@
 """Private daily evidence exchange. Keep original holds and full-release rules intact."""
 from datetime import datetime
 from hashlib import sha256
+from functools import lru_cache
+from pathlib import Path
 import json
 import re
 import os
 
 from titan.pipeline.review_contract import IST, digest, parse, require, warning_rows
 
-VERSION = 'TITAN_PRIVATE_EVIDENCE_1'
+VERSION = 'TITAN_PRIVATE_EVIDENCE_2'
 FLAGS = dict(research_only=True, complete=False, watermark_advance=False, trade_clearance=False,
              forecast_credit=False, continuity_credit=False, issuance_verified=False,
              decision_verified=False, pdf_delivery_verified=False)
@@ -24,6 +26,26 @@ def encode(value):
 
 def sha(data):
     return sha256(data).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def producer_source_sha256():
+    """Match the reviewed producer Python sources, independently of data revision.
+
+    The portable reader carries the hash from the checkout used to build it.
+    This is a compatibility check, never evidence of a specific execution image.
+    """
+    from zipimport import zipimporter
+    if isinstance(__loader__, zipimporter):
+        from pkgutil import get_data
+        approved = get_data('titan.pipeline', 'approved_source.sha256').decode('ascii')
+        require(re.fullmatch('[a-f0-9]{64}', approved))
+        return approved
+    root = Path(__file__).resolve().parents[1]
+    sources = {path.relative_to(root).as_posix(): sha(path.read_bytes())
+               for path in root.rglob('*.py')}
+    require('cli.py' in sources and 'pipeline/preliminary.py' in sources)
+    return digest(sources)
 
 
 def put_once(client, parent, name, body):
@@ -172,6 +194,7 @@ def commit(client, body, *, clock):
     ready = clock()
     require(stamp <= ready <= datetime.fromisoformat(slot['cutoff']))
     receipt = dict(schema=VERSION, slot=slot, status='PRELIMINARY', data_id=ident,
+                   producer_source_sha256=producer_source_sha256(),
                    data_sha256=sha(data), data_bytes=len(data), checked_at=ready.isoformat(),
                    archive_sha256=body['archive_sha256'], **FLAGS)
     raw = encode(receipt)
@@ -201,13 +224,12 @@ def checkpointed_commit(client, body, *, clock, ledger_path=None, with_index=Fal
     """Seal the selected delivery as one stage. Never resubmit an interrupted write."""
     if not ledger_path:
         return _deliver(client, body, clock, with_index)['reference']
-    from pathlib import Path
     from titan.pipeline.stage_ledger import StageLedger, stage_key
     from titan.pipeline.reviewer_input import read_preliminary, read_indexed_slot
     ledger = StageLedger(ledger_path, clock=clock)
     slot = body['slot']
     key = stage_key(stage='preliminary_delivery', session=slot['session'], mode=slot['mode'],
-                    scope=slot['run'], code_sha256=sha(Path(__file__).read_bytes()), schema=VERSION,
+                    scope=slot['run'], code_sha256=producer_source_sha256(), schema=VERSION,
                     inputs=dict(packet=digest(body), hold=body['archive_sha256'], index=digest(with_index)),
                     start=datetime.fromisoformat(slot['observed']), cutoff=datetime.fromisoformat(slot['cutoff']))
     prior = ledger.read(key)

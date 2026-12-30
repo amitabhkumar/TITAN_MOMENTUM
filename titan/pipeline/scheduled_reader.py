@@ -8,8 +8,16 @@ from hashlib import sha256
 from pathlib import Path
 import re
 
-from titan.pipeline.preliminary import FLAGS, sha
+from titan.pipeline.preliminary import FLAGS, sha, producer_source_sha256
 from titan.pipeline.review_contract import IST, parse, require
+from titan.pipeline.worker_status import worker_status
+
+
+def _pickup_claims(*, preliminary=False):
+    # These are input-time states only. Downstream evidence must establish each
+    # outcome independently. A research receipt cannot verify a decision or PDF.
+    return dict(research_completeness='PRELIMINARY' if preliminary else 'UNASSESSED',
+                original_forecast_record='Unverified', pdf_delivery='Pending')
 
 
 def read_preliminary(fetch, *, reference, expected, as_of, withdrawn=()):
@@ -20,8 +28,8 @@ def read_preliminary(fetch, *, reference, expected, as_of, withdrawn=()):
     """
     from titan.pipeline.preliminary import FLAGS, VERSION, sha, validate_body
     from titan.pipeline.review_contract import parse
-    missing = dict(status='MISSING_OR_UNCONFIRMED', evidence=None, **FLAGS)
-    rejected = dict(status='REJECTED', evidence=None, **FLAGS)
+    missing = dict(status='MISSING_OR_UNCONFIRMED', evidence=None, claims=_pickup_claims(), **FLAGS)
+    rejected = dict(missing, status='REJECTED')
     if not reference:
         return missing
     try:
@@ -35,6 +43,8 @@ def read_preliminary(fetch, *, reference, expected, as_of, withdrawn=()):
         require(sha(receipt_bytes) == reference['receipt_sha256'])
         proof = parse(receipt_bytes)
         require(proof['schema'] == VERSION and proof['status'] == 'PRELIMINARY'
+                and proof['producer_source_sha256'] == producer_source_sha256()
+                and proof['producer_source_sha256'] not in withdrawn
                 and proof['slot'] == expected and all(proof[k] is v for k,v in FLAGS.items()))
         cutoff = datetime.fromisoformat(expected['cutoff'])
         checked = datetime.fromisoformat(proof['checked_at'])
@@ -45,7 +55,7 @@ def read_preliminary(fetch, *, reference, expected, as_of, withdrawn=()):
         body = parse(data)
         validate_body(body, expected)
         require(body['archive_sha256'] == proof['archive_sha256'])
-        return dict(status='PRELIMINARY', evidence=body, **FLAGS)
+        return dict(status='PRELIMINARY', evidence=body, claims=_pickup_claims(preliminary=True), **FLAGS)
     except FileNotFoundError:
         return missing
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
@@ -58,7 +68,7 @@ def read_preliminary(fetch, *, reference, expected, as_of, withdrawn=()):
 def read_private_slot(client, folder_id, *, reference, expected, as_of, withdrawn=()):
     """Select by an independent current run pin within the designated private folder."""
     from titan.pipeline.preliminary import FLAGS
-    missing = dict(status='MISSING_OR_UNCONFIRMED', evidence=None, **FLAGS)
+    missing = dict(status='MISSING_OR_UNCONFIRMED', evidence=None, claims=_pickup_claims(), **FLAGS)
     rejected = dict(missing, status='REJECTED')
     if not reference:
         return missing
@@ -101,10 +111,11 @@ def research_summary(result):
     """Give the reviewer a bounded first read. Keep full questions and numeric evidence in Python."""
     from titan.pipeline.preliminary import FLAGS
     if result['status'] != 'PRELIMINARY':
-        return dict(status=result['status'], **FLAGS)
+        return dict(status=result['status'], claims=_pickup_claims(), **FLAGS)
     body = result['evidence']
     q, obs = body['queue'], body['observations']
-    return dict(status='PRELIMINARY', slot=body['slot'], signal_or_reference_session=body['price_session'],
+    return dict(status='PRELIMINARY', slot=body['slot'], claims=_pickup_claims(preliminary=True),
+                signal_or_reference_session=body['price_session'],
                 original=body['original'], gaps=body['gaps'], metrics=body['metrics'],
                 route_status={r['route_id']: r['status'] for r in body['routes']},
                 recorded_active=q['recorded_active_count'], retained_morning=len(q['retained_only']),
@@ -119,7 +130,7 @@ def read_indexed_slot(client, index_folder, evidence_folder, *, index_sha256, ex
     """Require the independent release pin, never trust the folder as its own authority."""
     from titan.pipeline.review_contract import parse
     from titan.pipeline.preliminary import FLAGS
-    missing = dict(status='MISSING_OR_UNCONFIRMED', evidence=None, **FLAGS)
+    missing = dict(status='MISSING_OR_UNCONFIRMED', evidence=None, claims=_pickup_claims(), **FLAGS)
     if not index_sha256:
         return missing
     try:
@@ -169,7 +180,8 @@ def read_snapshot(folder, *, control, control_sha256, mode, target, as_of):
     trusted selection channel. The caller checks source folders, unique Drive IDs,
     calendar, approved SOP and history. No implicit lookup or publication here.
     """
-    stopped = dict(status='MISSING_OR_UNCONFIRMED', **FLAGS)
+    stopped = dict(status='MISSING_OR_UNCONFIRMED', claims=_pickup_claims(),
+                   worker=dict(status='NOT_CHECKED'), **FLAGS)
     try:
         if not control or not control_sha256:
             return stopped
@@ -231,7 +243,9 @@ def read_snapshot(folder, *, control, control_sha256, mode, target, as_of):
         require(all(m['reason'].strip() and (m['verified_count'] > 0 or m['availability'] == 'N/A')
                     for m in body['metrics'].values()))
         summary = research_summary(result)
+        summary['worker'] = worker_status(root, trust, body, as_of, blocked)
         summary.update(ordinary_receipt=state, unaccounted_observed=obs['unaccounted'],
+                       producer_source_sha256=proof['producer_source_sha256'],
                        coverage_complete=False, active_queue_present=q['active'] is not None,
                        provisional_values_usable_as_verified=False,
                        scoped_links=obs.get('scoped_links', 0), packet_sha256=proof['data_sha256'])
