@@ -16,7 +16,9 @@ from titan.pipeline.review_contract import IST, parse
 _UI = "https://www.bseindia.com/corporates/ann.html"
 _ENDPOINT = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
 _CROSSOVER = "ValueError: Unbounded or unverified announcement ROWCNT"
+_RETURN_ONLY = "ValueError: Return crossed original announcement page boundary"
 _ERRORS = {
+    _RETURN_ONLY,
     _CROSSOVER,
     "ValueError: Unobserved announcement position",
     "ValueError: Unconfirmed announcement pivot or final total",
@@ -56,6 +58,16 @@ def _shape(group, error):
     requests, total = group["requests"], group["expected_rows"]
     _check(type(total) is int and 0 < total <= 50_000)
     pages = (total + 49) // 50
+    if error == _RETURN_ONLY:
+        split = group["return_boundary_at"]
+        counts = [r["official_rows"] for r in requests]
+        _check(type(split) is int and pages >= 3 and pages <= split < len(counts) == 2 * pages - 1
+               and group["first_page_rows"] == 50
+               and all(type(c) is int and 0 < c <= 50_000 for c in counts)
+               and all((c + 49) // 50 == pages + int(i >= split) for i, c in enumerate(counts))
+               and max(counts[:split]) == total and max(counts) == group["return_boundary_high"]
+               and max(counts) - min(counts) < 50)
+        return pages, max(counts)
     if error != _CROSSOVER:
         _check(pages >= 2 and len(requests) == 2 * pages - 1)
         return pages, total
@@ -117,7 +129,9 @@ def _read(folder, day, cutoff):
         data = parse(_bytes(folder / (name + ".json"), rec))
         [counter] = data["Table1"]
         count = rec["official_rows"]
-        expected_pages = pages + int(m["error"] == _CROSSOVER and i == len(requests) - 1)
+        changed = ((m["error"] == _CROSSOVER and i == len(requests) - 1)
+                   or (m["error"] == _RETURN_ONLY and i >= group["return_boundary_at"]))
+        expected_pages = pages + int(changed)
         _check(type(count) is int and 0 < count <= total and (count + 49) // 50 == expected_pages
                and str(counter["ROWCNT"]) == str(count) and isinstance(data["Table"], list)
                and len(data["Table"]) == min(50, count - 50 * (n - 1)))

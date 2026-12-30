@@ -618,15 +618,31 @@ def _defer_count_decision(result, n, backward, count, expected):
             or not 1 <= n <= pages or (backward and n == pages)):
         raise ValueError("Invalid announcement ROWCNT traversal")
     counts = []
+    crossed = None
     for i, rec in enumerate(receipts):
         number = i+1 if i < pages else 2*pages-i-1
         total = rec.get("official_rows")
         if (rec.get("page_number") != number or rec.get("backward") is not (i >= pages)
                 or rec.get("http_status") != 200 or not rec.get("retrieved_at")
                 or not rec.get("file") or not re.fullmatch(r"[a-f0-9]{64}", str(rec.get("sha256")))
-                or type(total) is not int or not 0 < total <= 50000 or (total + 49)//50 != pages):
+                or type(total) is not int or not 0 < total <= 50000):
+            raise ValueError("Unbounded or unverified announcement ROWCNT")
+        # An upward crossing on the return cannot move the original turn.
+        # Finish only the already planned pages and keep this result ineligible.
+        width = (total + 49) // 50
+        if i >= pages and width == pages + 1:
+            if crossed is None:
+                crossed = i
+        elif width != pages or crossed is not None:
             raise ValueError("Unbounded or unverified announcement ROWCNT")
         counts.append(total)
+    if crossed is not None:
+        if (not backward or counts[-1] != count or max(counts[:crossed]) != expected
+                or max(counts) - min(counts) >= 50
+                or result.get("return_boundary_at", len(receipts) - 1) != crossed):
+            raise ValueError("Unbounded or unverified announcement ROWCNT")
+        result.update(return_boundary_at=crossed, return_boundary_high=max(counts))
+        return
     if counts[-1] != count or max(counts[:-1]) != expected or max(counts)-min(counts) >= 50:
         raise ValueError("Inconsistent announcement ROWCNT evidence")
     result.setdefault("deferred_count_at", len(receipts))
@@ -635,6 +651,8 @@ def _defer_count_decision(result, n, backward, count, expected):
 
 def observe_announcement_count(result, n, backward, count, expected):
     """Keep the highest official total until all displaced pages can be checked."""
+    if "return_boundary_at" in result:
+        return _defer_count_decision(result, n, backward, count, expected)
     if count == expected:
         return
     if "deferred_count_at" in result:
@@ -1223,6 +1241,9 @@ def announcement_day(page: Any, target: str, dest: Path, result: dict[str, Any])
     for n in range(pages - 1, 0, -1):
         check = fetch(n, "ann_recheck_%03d" % n)
         returning.append((result["expected_rows"], check["Table"]))
+    if "return_boundary_at" in result:
+        # The additional page was never visited. No export or coverage claim.
+        raise ValueError("Return crossed original announcement page boundary")
     lower = result.get("lower_count")
     late = result.get("return_increase_at")
     if "deferred_count_at" in result:
