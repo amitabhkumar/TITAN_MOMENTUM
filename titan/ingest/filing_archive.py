@@ -300,6 +300,10 @@ class RelistingConflict(ValueError):
     """Keep a changed filing pending. Integrity errors still stop processing."""
 
 
+class SupplementConflict(RelistingConflict):
+    """A private recovery cannot independently substantiate this particular notice."""
+
+
 def _same_capture_or_relisted(old, item):
     # A page is a batch, not the identifier of a document. Preserve both page receipts.
     if old["page_hash"] == item["page_hash"]:
@@ -619,8 +623,13 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
             counts["same_unreadable_url"] += 1
             continue
         try:
-            recovered = (archive.recovered.read(item)
-                         if hasattr(archive, "recovered") and item["url"] not in visited else None)
+            try:
+                recovered = (archive.recovered.read(item)
+                             if hasattr(archive, "recovered") and item["url"] not in visited else None)
+            except SupplementConflict:
+                # Leave this key pending. No browser fallback, no successful-collection credit.
+                counts["supplement_conflict"] += 1
+                continue
             if recovered is not None:
                 raw, trace = recovered
                 item = dict(item, original_recovery=trace)
