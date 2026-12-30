@@ -1,0 +1,65 @@
+"""PR-only pytest plugin. Require the original P0 inventory and all added tests."""
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+
+# Sorted UTF-8 pytest node IDs, joined by one newline with no final newline.
+BASELINE = "ba4232b043294f12a6df96af87f7d1dfa63fbbe90a6808706db0d9e6ecf9616c"
+
+
+def _required():
+    nodes = []
+    for group in Path(__file__).with_name("p0_required.txt").read_text(encoding="utf-8").split("\n\n"):
+        prefix, *names = group.splitlines()
+        nodes.extend(prefix + "::" + name.strip() for name in names)
+    if (len(nodes) != len(set(nodes)) or len(nodes) != 1660
+            or sha256("\n".join(sorted(nodes)).encode()).hexdigest() != BASELINE):
+        raise pytest.UsageError("Changed P0 baseline inventory")
+    return set(nodes)
+
+
+class Inventory:
+    def __init__(self):
+        self.required = _required()
+        self.passed = Counter()
+        self.incomplete = set()
+
+    def pytest_collectreport(self, report):
+        if report.skipped:
+            self.incomplete.add(report.nodeid)
+
+    def pytest_deselected(self, items):
+        self.incomplete.update(item.nodeid for item in items)
+
+    def pytest_collection_finish(self, session):
+        names = [item.nodeid for item in session.items]
+        self.selected = set(names)
+        missing = self.required - self.selected
+        if missing or len(names) != len(self.selected):
+            raise pytest.UsageError(
+                f"P0 inventory missing {len(missing)} and duplicated {len(names) - len(self.selected)}. "
+                f"First missing IDs {sorted(missing)[:5]}"
+            )
+
+    def pytest_runtest_logreport(self, report):
+        if not report.passed or hasattr(report, "wasxfail"):
+            self.incomplete.add(report.nodeid)
+        elif report.when == "call":
+            self.passed[report.nodeid] += 1
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        if exitstatus != 0:
+            return
+        if self.incomplete or self.passed != Counter(self.selected):
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+            bad = self.incomplete | {node for node in self.selected if self.passed[node] != 1}
+            session.config.get_terminal_writer().line(
+                f"P0 requires each test to pass exactly once. First incomplete IDs {sorted(bad)[:5]}"
+            )
+
+
+def pytest_configure(config):
+    config.pluginmanager.register(Inventory(), "p0-inventory")

@@ -93,3 +93,64 @@ def commit(client, parent, raw, baseline):
             raise ValueError("Unconfirmed publication revision")
     return written
 
+
+
+def preliminary_capture(doc, staging):
+    """Supply only a fully authenticated partial inventory. Never infer missing rows."""
+    from titan.pipeline.partial_review import _review, _JOBS
+    run = doc['run_metadata']
+    if doc['incoming_evidence']['bse_announcements']['acquisition']['status'] != 'UNAVAILABLE':
+        return None
+    job, group = _JOBS[run['mode']]
+    folder = staging / job / run['session_date']
+    manifest = folder / group / 'announcements' / 'manifest.json'
+    if 'partial_announcement_review' not in doc:
+        if not manifest.is_file():
+            return None
+        if json.loads(manifest.read_bytes(), object_pairs_hook=object_pairs).get('error') != (
+                'ValueError: Unobserved announcement position'):
+            return None
+    return _review(doc, folder, inventory=True)
+
+
+def publish_preliminary(sync, staged, job, staging, day, started, held, stage, *, clock=None):
+    """Bounded producer for a distinct research receipt. The original hold is immutable."""
+    from titan.pipeline import preliminary as private
+    from titan.pipeline.review_contract import parse, require
+    from titan.pipeline.withheld_review import pack
+    from titan.common.calendar_gate import IST
+    clock = clock or (lambda: datetime.now(IST))
+    require(private.enabled() and staged and held and job in ('run-morning','run-evening','run-postmarket'))
+    raw = staged[1]
+    mode = MODES[job.split('-',1)[1]]
+    _, body = pack(raw, NAMES, mode, day, started, stage)
+    require(private.sha(body) == held)
+    doc, receipt = (parse(raw[k]) for k in NAMES[1:])
+    run = doc['run_metadata']
+    stem = run['artifact_basename']
+    require(stem == f"TITAN_V3.0_{day}_{mode}_{run['run_id']}" and Path(stem).name == stem)
+    # Bind unchanged local bytes to the original immutable freeze and the staged revision.
+    folder = staging.parent / 'processed'
+    require(all((folder / k).read_bytes() == raw[k] for k in NAMES))
+    frozen = (sync.frozen_dir/(stem+'.json')).read_bytes()
+    if mode != 'POST_MARKET_REVIEW':
+        require(parse(frozen)['momentum_scan'] == doc['momentum_scan'])
+    checked = validate(folder, report=frozen,
+        freeze=(sync.frozen_dir/(stem+'.freeze_receipt.json')).read_bytes(),
+        session=day, mode=mode, expected_run=run['run_id'], revision=receipt['revision_sha256'], as_of=clock())
+    require(all((folder / k).read_bytes() == raw[k] for k in NAMES))
+    current = preliminary_capture(doc, staging)
+    earlier = prior = evidence = None
+    if current and mode == 'EVENING_DISCOVERY':
+        from titan.pipeline.review_parents import resolve
+        earlier, prior, evidence = resolve(sync, doc, current, checked['revision'])
+    packet = private.prepare(doc, parse(raw[NAMES[0]]), checked, archive_sha256=held,
+                             stage=stage, current=current, earlier=earlier, prior=prior)
+    if evidence:
+        packet['evidence_parents'] = evidence
+        if evidence['status'] == 'PRIOR_UNVERIFIED':
+            packet['gaps'].append('Prior scoped answers unverified. Questions remain open.')
+        elif evidence['status'] != 'VERIFIED':
+            packet['gaps'].append('Earlier BSE capture unverified. Only current observations are included.')
+    return private.checkpointed_commit(sync.client, packet, clock=clock, with_index=True,
+                                       ledger_path=getattr(sync, "private_review_ledger", None))

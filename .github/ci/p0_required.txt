@@ -1,0 +1,2037 @@
+tests/test_access_review.py::TestAccess
+    test_admitted_dated_review_preserves_actual_source
+    test_cross_section_and_restrictions
+    test_missing_conflicting_and_late_review
+    test_no_clearing_another_hold
+    test_source_and_clock_failures
+
+tests/test_announcement_growth.py
+    test_corrupt_or_unbounded_never_exports[ambiguous]
+    test_corrupt_or_unbounded_never_exports[date]
+    test_corrupt_or_unbounded_never_exports[decrease]
+    test_corrupt_or_unbounded_never_exports[duplicate]
+    test_corrupt_or_unbounded_never_exports[edit]
+    test_corrupt_or_unbounded_never_exports[elapsed]
+    test_corrupt_or_unbounded_never_exports[new_page]
+    test_corrupt_or_unbounded_never_exports[reorder]
+    test_corrupt_or_unbounded_never_exports[return_change]
+    test_corrupt_or_unbounded_never_exports[size]
+    test_corrupt_or_unbounded_never_exports[unparseable]
+    test_only_newer_prefix_exported_once
+    test_partial_return_does_not_verify
+
+tests/test_announcement_late_prefix.py
+    test_late_invalid[double]
+    test_late_invalid[duplicate]
+    test_late_invalid[edit]
+    test_late_invalid[edited_earlier_page]
+    test_late_invalid[extra_page]
+    test_late_invalid[first_only]
+    test_late_invalid[missing]
+    test_late_invalid[shrink]
+    test_late_invalid[tie]
+    test_late_invalid[wrong_date]
+    test_late_invalid[wrong_order]
+    test_late_prefix_uses_normal_navigation[101-2-49]
+    test_late_prefix_uses_normal_navigation[149-2-1]
+    test_late_prefix_uses_normal_navigation[172-3-7]
+    test_late_prefix_uses_normal_navigation[772-2-1]
+    test_page_one_is_required
+
+tests/test_archive_job_wiring.py
+    test_bounded_weekly_distinguishes_unknown_delivery_and_confirmed_carry_forward[failed]
+    test_bounded_weekly_distinguishes_unknown_delivery_and_confirmed_carry_forward[local]
+    test_bounded_weekly_distinguishes_unknown_delivery_and_confirmed_carry_forward[shared]
+    test_cli_sync_uses_job_and_bounded_ist_cutoff[ingest-eod-None-2026-12-09-2026-12-09T07:25:00+05:30-True]
+    test_cli_sync_uses_job_and_bounded_ist_cutoff[pipeline-evening-2026-12-08-2026-12-08-2026-12-08T22:00:00+05:30-True]
+    test_cli_sync_uses_job_and_bounded_ist_cutoff[pipeline-morning-2026-12-05-2026-12-05-2026-12-05T08:30:00+05:30-False]
+    test_cli_sync_uses_job_and_bounded_ist_cutoff[pipeline-weekly-2026-12-05-2026-12-05-2026-12-05T08:00:00+05:30-False]
+    test_cli_sync_uses_job_and_bounded_ist_cutoff[run-evening-2026-12-08-2026-12-08-2026-12-08T22:00:00+05:30-True]
+    test_cli_sync_uses_job_and_bounded_ist_cutoff[run-morning-None-2026-12-09-2026-12-09T07:25:00+05:30-True]
+    test_cli_sync_uses_job_and_bounded_ist_cutoff[run-postmarket-2026-12-08-2026-12-08-2026-12-08T16:30:00+05:30-True]
+    test_incomplete_sidecar_prevents_success
+    test_incomplete_target_cohort_withholds_recall_and_labels_archive_restore
+    test_ingest_session_and_exchange_date_selection[ingest-eod-2026-12-09T21:00-2026-12-07-2026-12-07-2026-12-07-2026-12-07-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_ingest_session_and_exchange_date_selection[ingest-morning-2026-12-09T07:22-2026-12-09-2026-12-09-2026-12-09-2026-12-09-PENDING_PUBLICATION_WINDOW]
+    test_ingest_session_and_exchange_date_selection[ingest-morning-2026-12-09T07:22-None-2026-12-08-2026-12-09-2026-12-08-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_ingest_session_and_exchange_date_selection[ingest-morning-2026-12-14T07:22-None-2026-12-11-2026-12-14-2026-12-11-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_ingest_session_and_exchange_date_selection[ingest-postmarket-2026-12-09T16:03-None-2026-12-08-2026-12-09-2026-12-08-None]
+    test_ingest_session_and_exchange_date_selection[ingest-weekly-2026-12-12T07:00-None-2026-12-11-2026-12-12-2026-12-11-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+
+tests/test_assessment_workflow.py::RouteTests
+    test_floors
+    test_independent_close
+    test_no_debut_reference
+    test_no_stale_close
+
+tests/test_assessment_workflow.py::TechnicalTests
+    test_duplicate_and_missing
+    test_independent_guards
+    test_preserve_original_and_show_extension
+    test_wrong_index_day
+    test_wrong_peer
+
+tests/test_bse_announcement_identity.py
+    test_compact_digest_exports_the_same_exact_identities
+    test_discovery_uses_exact_listing_price_and_keeps_known_unpriced_names_pending
+    test_morning_uses_only_an_earlier_eod_security_master
+    test_results_and_orders_keep_their_own_filing_identity_despite_routine_wording
+
+tests/test_bse_announcement_inputs.py
+    test_current_dataset_status_overrides_stale_success_on_disk[current0]
+    test_current_dataset_status_overrides_stale_success_on_disk[current1]
+    test_failed_step_overrides_stale_manifests
+    test_legacy_export_excludes_checkpoints_and_unlisted_files
+    test_only_matching_complete_manifest_parts_reach_discovery
+
+tests/test_bse_capture_clocks.py::CaptureClockTests
+    test_body_completion_follows_observation
+    test_read_failure_has_no_completion_or_file
+
+tests/test_bse_consecutive_lag.py::ConsecutiveLag
+    test_ambiguous_boundary_and_duplicate_identity_are_held
+    test_bounded_forward_plateaus_require_complete_return
+    test_incomplete_trajectory_retains_facts_without_approval
+    test_source_edits_and_missing_positions_never_pass
+    test_unverified_pivot_unequal_drops_or_late_count_never_pass
+
+tests/test_bse_dated_reports.py::Reports
+    test_asm_one_stale_list_keeps_other_partial
+    test_blocked_single_request
+    test_delivery_ancillary_script
+    test_gsm_ancillary_script
+    test_gsm_api_only
+    test_gsm_rejects_duplicate_codes
+    test_html_instead_of_zip
+    test_invalid_report_body
+    test_invalid_report_raises
+    test_invalid_zip_member
+    test_missing_stage_is_not_valid_gsm
+    test_native_download_aborts_normal_navigation
+    test_no_synthesized_file
+    test_unrelated_download_redirect
+    test_wrong_day
+    test_wrong_delivery_content_date
+    test_wrong_host_or_path
+
+tests/test_bse_deal_binding.py::BoundDeals
+    test_bound_original_either_explicit_empty_or_records
+    test_each_row_requires_a_valid_party_side_quantity_and_price
+    test_null_missing_altered_stale_or_denied_data
+    test_unscoped_or_ambiguous_response_cannot_establish_zero
+
+tests/test_bse_delivery_recovery.py::TestDeliveryRecovery
+    test_bad_archive_or_manifest_holds
+    test_cutoff_before_recovery
+    test_date_scope_hash_and_time
+    test_export_keeps_recovery_time
+    test_incomplete_live_is_not_absent
+    test_live_beats_packaged
+    test_no_venue_mix
+    test_partial_never_cached_or_overwritten
+    test_prior_error_not_absent
+    test_seed_or_recent_always_wins
+    test_symlink_refused
+
+tests/test_bse_delivery_recovery.py::TestHistoryIsolation
+    test_dated_delivery_cannot_mutate_nse_manifest_tree
+
+tests/test_bse_download_reconciliation.py
+    test_asm_uses_dated_browser_links_and_checks_saved_bytes[False]
+    test_asm_uses_dated_browser_links_and_checks_saved_bytes[True]
+    test_failed_second_day_does_not_publish_first_day
+    test_multiday_reconciles_each_day_including_a_closed_day
+    test_scheduled_window_uses_ui_and_rechecks_first_page
+    test_single_page_with_no_pagination_controls
+    test_unreconciled_pages_never_produce_final_exports[pages0-missing Table]
+    test_unreconciled_pages_never_produce_final_exports[pages1-Missing official announcement ROWCNT]
+    test_unreconciled_pages_never_produce_final_exports[pages2-inconsistent]
+    test_unreconciled_pages_never_produce_final_exports[pages3-inconsistent]
+    test_unreconciled_pages_never_produce_final_exports[pages4-ROWCNT changed]
+    test_unreconciled_pages_never_produce_final_exports[pages5-ROWCNT changed]
+    test_unreconciled_pages_never_produce_final_exports[pages6-count mismatch]
+    test_unreconciled_pages_never_produce_final_exports[pages7-stability]
+    test_zero_requires_a_second_explicit_empty_response
+
+tests/test_bse_mixed_counts.py::MixedCounts
+    test_display_only_changes_keep_facts_and_do_not_mask_edits
+    test_every_returned_fact_must_match
+    test_late_growth_needs_two_interior_pages
+    test_missing_dates_ambiguity_order_identity_and_shift
+    test_persistent_or_unverified_change_still_held
+    test_retain_raw_count_including_when_withheld
+    test_same_navigation_and_complete_positional_proof
+    test_same_total_does_not_hide_new_fields
+
+tests/test_bse_notice_metadata.py
+    test_classify_bse_notice[notice0-True-False]
+    test_classify_bse_notice[notice1-True-False]
+    test_classify_bse_notice[notice10-False-True]
+    test_classify_bse_notice[notice11-False-False]
+    test_classify_bse_notice[notice2-False-True]
+    test_classify_bse_notice[notice3-False-True]
+    test_classify_bse_notice[notice4-False-True]
+    test_classify_bse_notice[notice5-False-True]
+    test_classify_bse_notice[notice6-True-False]
+    test_classify_bse_notice[notice7-False-True]
+    test_classify_bse_notice[notice8-False-True]
+    test_classify_bse_notice[notice9-False-False]
+
+tests/test_bse_position_evidence.py::PositionEvidence
+    test_bad_byte_binding_permission_clock_or_location_never_passes
+    test_identity_time_and_original_source_content
+    test_no_unseen_positions_uncorroborated_counts_or_extra_pages
+    test_single_traversal_after_dip_then_growth_and_shifting_return
+    test_truncated_growth_keeps_partial_checkpoint_only
+
+tests/test_bse_regulatory_archive.py
+    test_bad_member[../test.txt-extra]
+    test_bad_member[BSE_EQ_SCRIP_17122026.csv-FinInstrmId,ISIN,ISIN\n500113,x,x\n]
+    test_bad_member[BSE_EQ_SCRIP_17122026.csv-FinInstrmId,ISIN\n500113\n]
+    test_bad_member[BannedSecurities_17122026.csv-Date,ISIN,Scrip Code\n15-12-2026,INE114A01011,500113]
+    test_bad_member[BannedSecurities_17122026.csv-Date,ISIN\n]
+    test_bad_member[REG1_IND161226.csv-ScripCode,GSM,ESM,Status\n500113,100,100,A\n]
+    test_bad_member[REG1_IND171226.csv-ScripCode,GSM,ESM,Status\n500113,100,100,A\n500113,100,100,A\n]
+    test_bad_member[REG_IND171226.csv-ScripCode,GSM,ESM,Status,Effective_Date\n500113,100,100,A,2026-12-18]
+    test_bad_member[REG_IND171226.csv-ScripCode,GSM,ESM,Status\n500113,100,,A\n]
+    test_bad_member[REG_IND171226.csv-ScripCode,GSM,ESM,Status]
+    test_bad_member[sub/REG_IND171226.csv-ScripCode,GSM,ESM,Status\n500113,100,100,A\n]
+    test_error_drops_call_log
+    test_header_only_ban_list
+    test_incomplete_archive[BSE_EQ_SCRIP_17122026.csv]
+    test_incomplete_archive[BannedSecurities_17122026.csv]
+    test_incomplete_archive[REG1_IND171226.csv]
+    test_incomplete_archive[REG_IND171226.csv]
+    test_invalid_transport[<html>denied]
+    test_invalid_transport[PKnot-a-zip]
+    test_invalid_transport[]
+    test_no_fallback[options0]
+    test_no_fallback[options1]
+    test_one_native_download_and_dated_rows
+    test_prior_evening_pattern
+    test_published_link_required[urls0]
+    test_published_link_required[urls1]
+    test_published_link_required[urls2]
+    test_wrong_edition[BSE_EQ_SCRIP_17122026.csv]
+    test_wrong_edition[BannedSecurities_17122026.csv]
+    test_wrong_edition[REG1_IND171226.csv]
+    test_wrong_edition[REG_IND171226.csv]
+
+tests/test_bse_repeated_reversals.py::RepeatedReversals
+    test_complete_sequence_exact_visits_and_pacing
+    test_duplicate_id_date_time_and_code_at_pivot_are_held
+    test_equal_position_gap_across_both_directions_is_held
+    test_five_saved_pages_cannot_establish_coverage
+    test_missing_pages_and_conflicting_facts_never_pass
+    test_unsafe_shifts_and_incomplete_turn_are_held
+
+tests/test_bse_return_lag.py::ReturnLag
+    test_exact_lag_with_independent_witnesses
+    test_missing_anchor_multiple_shifts_or_inconsistent_clocks_hold
+    test_no_access_error_edit_or_missing_witness_can_pass
+
+tests/test_bse_rolling_prefix.py::ChangingPrefix
+    test_each_observation_requires_its_own_valid_receipt
+    test_exact_source_and_position_required_in_both_directions
+    test_identity_time_order_and_boundary_ties_held
+    test_intact_forward_and_return_all_facts_with_original_pacing
+    test_uncorroborated_or_truncated_movement_cannot_certify_a_day
+
+tests/test_bse_stable_traversal.py::StableTraversal
+    test_duplicate_id_case_alias_held
+    test_missing_replaced_and_reordered_interior_rows_are_held
+    test_nonmaterial_display_changes_and_zero_use_existing_traversal
+    test_same_first_page_ids_cannot_conceal_material_edits
+
+tests/test_cli_ingest_wiring.py
+    test_cli_ingest_holiday_collects_disclosures_and_leaves_price_watermarks_clean
+    test_cli_ingest_postmarket_handoff_to_preliminary_pipeline
+    test_single_source_of_truth_calendar_agreement_across_all_modules
+
+tests/test_cli_pipeline_e2e.py
+    test_pipeline_postmarket_and_manual_audit_use_staged_eod_files[16:20:00-True]
+    test_pipeline_postmarket_and_manual_audit_use_staged_eod_files[20:45:00-False]
+
+tests/test_closed_session_ingest.py
+    test_chromium_bootstrap_failure_records_every_attempted_feed
+    test_closed_corporate_actions_require_current_checked_snapshot_and_reach_digest[None]
+    test_closed_corporate_actions_require_current_checked_snapshot_and_reach_digest[after_cutoff]
+    test_closed_corporate_actions_require_current_checked_snapshot_and_reach_digest[later_day]
+    test_closed_corporate_actions_require_current_checked_snapshot_and_reach_digest[stale_file]
+    test_closed_corporate_actions_require_current_checked_snapshot_and_reach_digest[tampered]
+    test_closed_postmarket_skips_price_collection_and_eod_watermarks
+    test_closed_scan_collects_only_disclosures[ingest-eod-12-2026-12-11]
+    test_closed_scan_collects_only_disclosures[ingest-eod-13-2026-12-11]
+    test_closed_scan_collects_only_disclosures[ingest-morning-25-2026-12-24]
+    test_closed_session_access_denial_cannot_claim_zero_or_advance
+    test_closure_mode_cannot_enable_prices_or_later_snapshots[2026-12-06-datasets2-dated disclosures]
+    test_closure_mode_cannot_enable_prices_or_later_snapshots[2026-12-06-datasets3-dated disclosures]
+    test_closure_mode_cannot_enable_prices_or_later_snapshots[2026-12-09-datasets0-non-trading]
+    test_closure_mode_cannot_enable_prices_or_later_snapshots[2026-12-12-datasets1-Future]
+    test_current_saturday_weekly_preserves_live_plan_and_last_eligible_dates[2026-12-12]
+    test_current_saturday_weekly_preserves_live_plan_and_last_eligible_dates[None]
+    test_explicit_historical_weekly_skips_live_snapshots
+    test_historical_closure_clamps_end_and_retains_live_watermark
+    test_open_day_bse_disclosures_recover_gaps_but_never_advance_on_replay[2026-12-04-2026-12-02T09:00:00+05:30-2026-12-04-Partial]
+    test_open_day_bse_disclosures_recover_gaps_but_never_advance_on_replay[None-2025-12-03T08:15:00+05:30-2026-01-01-Partial]
+    test_open_day_bse_disclosures_recover_gaps_but_never_advance_on_replay[None-2026-12-02T00:15:00+05:30-2026-12-01-Done]
+
+tests/test_closed_session_prices.py
+    test_closed_scan_withholds_future_or_corrupt_inputs_and_never_substitutes_older_prices
+    test_cold_closed_scan_restores_adjacent_sessions_and_current_disclosures[pipeline-morning-ingest-morning-2026-12-25-2026-12-24]
+    test_cold_closed_scan_restores_adjacent_sessions_and_current_disclosures[run-evening-ingest-eod-2026-12-06-2026-12-04]
+    test_index_download_failure_keeps_other_verified_prices_and_rejects_warm_index
+    test_special_session_close_never_uses_older_normal_bars
+
+tests/test_closure_digest.py
+    test_closed_announcements_separate_unknown_zero_untimed_and_late_filings
+    test_closed_digest_dates_evidence_and_keeps_only_earlier_outcomes[EVENING_DISCOVERY]
+    test_closed_digest_dates_evidence_and_keeps_only_earlier_outcomes[POST_MARKET_REVIEW]
+
+tests/test_collection_windows.py
+    test_access_denial_is_a_real_gap_and_keeps_other_sources_usable
+    test_current_day_eod_collection_boundaries[18-59-False-False]
+    test_current_day_eod_collection_boundaries[19-0-False-True]
+    test_current_day_eod_collection_boundaries[20-34-False-True]
+    test_current_day_eod_collection_boundaries[20-35-True-True]
+    test_current_day_eod_collection_boundaries[7-20-False-False]
+    test_early_eod_replay_does_not_load_evening_bytes_left_in_staging
+    test_morning_repairs_only_missing_file_once_and_preserves_valid_siblings
+    test_morning_reuses_all_validated_files_without_exchange_call[2026-12-14-2026-12-11]
+    test_morning_reuses_all_validated_files_without_exchange_call[2026-12-28-2026-12-24]
+
+tests/test_consolidation.py::Consolidate
+    test_altered_metadata
+    test_ambiguous_and_wrong_dates
+    test_changed_body_and_duplicate_notice
+    test_conflict_hold
+    test_new_and_deferred_pdf_readback
+    test_no_future_or_partial_credit
+    test_ownership_read_only
+    test_rekey_only_on_same_evidence
+    test_repeat_preserves_inputs
+    test_seed_and_dated_sidecar
+
+tests/test_context_evidence.py
+    test_close_is_not_membership
+    test_evening_morning_snapshot[before_freeze]
+    test_evening_morning_snapshot[change]
+    test_evening_morning_snapshot[corrupt]
+    test_evening_morning_snapshot[different_exchange]
+    test_evening_morning_snapshot[future]
+    test_evening_morning_snapshot[new]
+    test_evening_morning_snapshot[prior_missing]
+    test_evening_morning_snapshot[same]
+    test_evening_morning_snapshot[unintegrated]
+    test_evening_morning_snapshot[wrong_parent]
+    test_hold_wrong_membership[date]
+    test_hold_wrong_membership[duplicate]
+    test_hold_wrong_membership[isin]
+    test_hold_wrong_membership[source]
+    test_invalid_rows[date]
+    test_invalid_rows[duplicate]
+    test_invalid_rows[malformed]
+    test_invalid_rows[master]
+    test_invalid_rows[mixed]
+    test_invalid_rows[series]
+    test_invalid_rows[wrong]
+    test_membership_overlap_and_integrity
+    test_reference_is_read_only_and_asof[duplicate]
+    test_reference_is_read_only_and_asof[empty]
+    test_reference_is_read_only_and_asof[foreign]
+    test_reference_is_read_only_and_asof[future]
+    test_reference_is_read_only_and_asof[gzip]
+    test_reference_is_read_only_and_asof[hash]
+    test_reference_is_read_only_and_asof[late]
+    test_reference_is_read_only_and_asof[none]
+
+tests/test_continuity_r77.py::Continuity
+    test_duplicate_reference
+    test_missing_unclassified_reference
+    test_parent_as_quote_blocked
+    test_parent_only_no_quotes
+    test_wrong_pending
+
+tests/test_continuity_r77.py::Editions
+    test_date_preserved
+    test_holiday_and_weekend
+    test_missing_calendar
+    test_other_runs
+    test_prior_filename
+    test_stale_or_future_rejected
+    test_today
+
+tests/test_continuity_r77.py::Filings
+    test_archive_integrity_is_mandatory
+    test_batch_moves
+    test_changed_metadata_held
+    test_changed_time
+    test_conflict_retained_without_aborting_other_work
+
+tests/test_continuity_r77.py::Levels
+    test_changed_price
+    test_code_conflict
+    test_duplicate
+    test_exact_four
+    test_invalid_bytes
+    test_not_yet_available
+    test_reference_mismatch
+    test_same_symbol_other_isin
+    test_two_exchanges
+    test_unavailable_does_not_forge_context
+    test_wrong_series
+
+tests/test_corrected_notices.py::TestCorrectedNotices
+    test_canonical_exchange_redirect_only
+    test_download_limits_and_original_bytes
+    test_no_backdating_and_explicit_previous_session
+    test_no_wrong_scope_origin_date_identity_or_substituted_member
+    test_partial_observations_never_imply_coverage
+    test_positions_reject_equal_count_permutation
+    test_receipts_bind_live_comparison_without_release
+    test_revision_chain_as_of_and_forks
+
+tests/test_data_integrity_and_routes.py
+    test_canonical_bse_route_alignment
+    test_corrupt_non_empty_deal_csv_fails_loudly
+    test_coverage_builder_merges_multiple_sources_without_overwriting
+    test_header_only_deal_csv_loads_zero_without_error
+    test_monday_morning_loads_friday_nse_deals_into_discovery
+
+tests/test_dated_continuity.py::Continuity
+    test_automatic_quarantine_only_with_sink
+    test_full_reader_across_rename_uses_both_dates_and_original_labels
+    test_morning_hold_uses_bar_date
+    test_mover_uses_checked_dated_isin_and_deduplicates_other_venue
+    test_no_cross_exchange_series_isin_reuse_gap_split_or_price_inference
+    test_signal_plus_two_prior_dates_with_independent_arithmetic
+
+tests/test_dated_sme_snapshot.py
+    test_additional_series_requires_own_exact_key
+    test_fails_closed_on_source_gaps[altered]
+    test_fails_closed_on_source_gaps[bad_date]
+    test_fails_closed_on_source_gaps[deleted]
+    test_fails_closed_on_source_gaps[duplicate]
+    test_fails_closed_on_source_gaps[failed]
+    test_fails_closed_on_source_gaps[malformed]
+    test_fails_closed_on_source_gaps[missing]
+    test_fails_closed_on_source_gaps[stale]
+    test_fails_closed_on_source_gaps[unofficial]
+    test_fails_closed_on_source_gaps[wrong_name]
+    test_matches_only_dated_snapshot
+    test_never_infer_by_symbol_only[conflict]
+    test_never_infer_by_symbol_only[date]
+    test_never_infer_by_symbol_only[duplicate_key]
+    test_never_infer_by_symbol_only[duplicate_source]
+    test_never_infer_by_symbol_only[invalid]
+    test_never_infer_by_symbol_only[other_series]
+    test_never_infer_by_symbol_only[reg_date]
+
+tests/test_delivery_r78.py::TestDelivery
+    test_conflicting_sources
+    test_exact_day_and_venue
+    test_future_and_corruption
+    test_invalid_seed
+    test_missing_does_not_become_zero
+    test_roll_forward_and_mismatch
+    test_seed_arriving_after_cutoff
+    test_wrong_volume
+
+tests/test_delivery_r78.py::TestProof
+    test_both_proofs
+    test_missing_proof
+    test_tampering
+    test_unexplained_leg
+
+tests/test_digest_exporter.py
+    test_evening_pipeline_runs_sop17_recall_and_populates_market_movers
+    test_morning_pipeline_exports_complete_compact_digest_and_preserves_recall
+
+tests/test_disclosure_capture.py::Announcements
+    test_incomplete_capture_never_reaches_publication
+    test_no_inferred_records
+    test_persistent_or_repeated_change
+    test_single_observation_with_complete_return
+    test_unchanged_growth_path
+    test_unsupported_boundary
+
+tests/test_disclosure_capture.py::DealSelection
+    test_select_before_dates
+
+tests/test_discovery_triage.py
+    test_discovery_triage_dedup_routine_and_pipeline_evening_freeze
+
+tests/test_eod_archive_pipeline.py
+    test_bse_archive_with_live_nse_uses_independent_exchange_receipts
+    test_cold_drive_archive_reaches_frozen_report_and_next_morning_digest
+    test_live_and_archived_versions_are_indivisible[conflict at same time-None]
+    test_live_and_archived_versions_are_indivisible[corrupt-4000]
+    test_live_and_archived_versions_are_indivisible[late-4000]
+    test_live_and_archived_versions_are_indivisible[newer-9000]
+    test_live_and_archived_versions_are_indivisible[older-4000]
+    test_live_and_archived_versions_are_indivisible[split receipts-None]
+    test_remote_equal_time_conflict_cannot_be_hidden_by_a_valid_local_copy
+
+tests/test_eod_history.py
+    test_bundle_is_reproducible_and_preserves_original_files_and_availability
+    test_calendar_window_stops_at_provisional_year
+    test_calendar_window_uses_confirmed_normal_sessions
+    test_nse_failure_does_not_disqualify_verified_bse_or_prior_good_revision
+    test_rejects_corrupt_unknown_or_out_of_cutoff_identity_without_replacing_cache
+
+tests/test_eod_lookback.py::DeliveryPairTest
+    test_duplicate_file
+    test_manifest_last_and_other_days_ignored
+    test_multiple_folders
+    test_no_receipt
+    test_wrong_date
+
+tests/test_eod_lookback.py::EodLookbackTest
+    test_calendar_boundary_incomplete
+    test_duplicate_folders_must_not_overwrite_each_other
+    test_explicit_special_overrides_closure
+    test_holiday_folder_cannot_displace_an_open_session
+    test_indices_only_bypass
+    test_missing_session_is_visible_and_never_backfilled
+    test_missing_year_is_not_assumed_closed
+    test_provisional_year_preserves_unverified_source
+    test_special_session_is_preserved
+    test_undated_bypass
+    test_zero_lookback
+
+tests/test_eod_sync.py
+    test_ambiguous_bse_revision_is_a_gap_while_nse_stays_readable
+    test_archive_index_outage_clears_stale_shadow_and_reports_zero_verified
+    test_backdated_cutoff_replaces_later_revision_and_clears_ineligible_shadow
+    test_complete_sixty_session_window_restored_on_empty_worker
+    test_failed_legacy_media_read_is_an_explicit_exchange_gap
+    test_late_local_revision_does_not_hide_an_eligible_legacy_copy
+    test_partial_legacy_session_keeps_only_the_exchange_with_matching_receipts
+    test_publish_attempts_other_exchange_and_reports_failure_before_pruning
+    test_sixtieth_session_is_seeded_and_older_drive_folder_is_never_opened
+    test_truncated_remote_bundle_drops_previous_shadow_and_keeps_other_exchange
+    test_unreadable_newest_version_recovers_from_an_independent_copy[matching_legacy-corrupt]
+    test_unreadable_newest_version_recovers_from_an_independent_copy[matching_legacy-missing_media]
+    test_unreadable_newest_version_recovers_from_an_independent_copy[older_archive-corrupt]
+    test_unreadable_newest_version_recovers_from_an_independent_copy[older_archive-missing_media]
+    test_verified_legacy_sources_seed_both_exchanges_without_five_day_pull
+
+tests/test_equity_calendar_2027.py
+    test_all_equity_dates_and_rolling_history
+    test_announced_muhurat_requires_separate_verification
+    test_cross_year_and_consecutive_holidays
+    test_early_morning_uses_previous_completed_regular_session
+    test_exchange_publications_and_weekends
+
+tests/test_etf_audit.py::ExclusionTest
+    test_duplicate_symbol
+    test_equity_conflict
+    test_late_receipt
+    test_mismatched_master
+    test_missing_master
+    test_other_day_is_unverified
+    test_prior_day_morning_reuses_dated_pair
+    test_requires_agreement_and_exact_series
+    test_stale_future_invalid_and_conflicting_receipts
+
+tests/test_evening_baseline_date.py
+    test_baseline_guard_rejects_post_outcome_backfill
+    test_evening_pipeline_writes_next_session_baseline_only_with_measured_rvol[3.8-False]
+    test_evening_pipeline_writes_next_session_baseline_only_with_measured_rvol[None-False]
+    test_evening_pipeline_writes_next_session_baseline_only_with_measured_rvol[None-True]
+
+tests/test_evening_evidence_hold.py::VerifiedWindow
+    test_only_evidence_no_publication_no_prior_alias
+    test_other_failures_do_not_qualify
+    test_stable_and_mixed_stay_retrospective
+    test_tamper_and_mixed_morning_hold
+
+tests/test_evidence_intake.py::Intake
+    test_changed_attachment
+    test_corrupt_manifest
+    test_expired_notice_is_still_a_lead
+    test_later_document
+    test_legacy_plan
+    test_mapped_isin_changed
+    test_no_duplicate_copy
+    test_no_trust_without_capture
+    test_reuse_only_identical_receipt
+    test_versioned_question
+
+tests/test_evidence_intake.py::Supplement
+    test_early_cutoff
+    test_exact_sme
+    test_no_splicing
+    test_protect_existing
+    test_wrong_contents
+
+tests/test_evidence_tasks.py
+    test_changed_leg_is_not_reused[client_name-OTHER]
+    test_changed_leg_is_not_reused[deal_type-block_deals]
+    test_changed_leg_is_not_reused[quantity-12]
+    test_changed_leg_is_not_reused[side-SELL]
+    test_changed_leg_is_not_reused[symbol-OTHER]
+    test_incomplete_source_does_not_partially_publish[cutoff]
+    test_incomplete_source_does_not_partially_publish[duplicate]
+    test_incomplete_source_does_not_partially_publish[permission]
+    test_incomplete_source_does_not_partially_publish[register]
+    test_incomplete_source_does_not_partially_publish[session]
+    test_incomplete_source_does_not_partially_publish[sha]
+    test_incomplete_source_does_not_partially_publish[signal]
+    test_links_do_not_grant_access_or_issue_decisions
+    test_missing_identity
+    test_no_series_or_venue_transfer[BSE-XT]
+    test_no_series_or_venue_transfer[NSE-BE]
+    test_unreliable_leads_are_held[code]
+    test_unreliable_leads_are_held[duplicate]
+    test_unreliable_leads_are_held[late]
+    test_unreliable_leads_are_held[missing]
+    test_unreliable_leads_are_held[name]
+    test_unreliable_leads_are_held[other]
+    test_unreliable_leads_are_held[routine]
+    test_unreliable_leads_are_held[stale]
+
+tests/test_execution_identity.py::ExecutionIdentityTests
+    test_daily_only_and_allowlist
+    test_deployment_export_and_ambiguous_container_rejected
+    test_export_can_supply_missing_digest_but_not_override_a_conflict
+    test_export_required_even_with_a_declaration
+    test_foreign_or_out_of_window_export
+    test_missing_or_wrong_metadata
+
+tests/test_filing_archive.py
+    test_bad_prior_copy_is_not_trusted
+    test_capture_precedes_large_file_text
+    test_corrupt_held_independently
+    test_deferred_source_for_shared_link
+    test_deny_without_retry
+    test_duplicate_and_conflict
+    test_html_stops
+    test_http_failure_in_capture_does_not_reopen_site
+    test_large_original_hash_before_text
+    test_large_original_survives_interrupted_extraction
+    test_match_versioned_file_by_both_content_hashes
+    test_metadata_cache_is_bound_to_object
+    test_missing_links_remain_and_resolve
+    test_never_invent_or_follow_unobserved_links[http://www.bseindia.com/xml-data/corpfiling/AttachLive/x.pdf]
+    test_never_invent_or_follow_unobserved_links[https://invalid.example/a.pdf]
+    test_never_invent_or_follow_unobserved_links[https://www.bseindia.com.invalid/xml-data/corpfiling/AttachLive/x.pdf]
+    test_never_invent_or_follow_unobserved_links[https://www.bseindia.com/xml-data/corpfiling/AttachLive/../x.pdf]
+    test_never_invent_or_follow_unobserved_links[https://www.bseindia.com/xml-data/corpfiling/AttachLive/wrong.pdf]
+    test_never_invent_or_follow_unobserved_links[https://www.bseindia.com/xml-data/corpfiling/AttachLive/x.pdf?redirect=1]
+    test_no_archive_on_direct_untrusted_url
+    test_no_pdf
+    test_observed_link_and_verified_readback
+    test_partial_count_receipt_kept_partial
+    test_partial_upload_is_reconciled_on_next_job
+    test_resume_skips_shared_source_and_reports_actual_download_work
+    test_retrieval_is_isolated_and_bounded
+    test_shared_link_downloaded_only_once
+    test_stale_or_changed_file
+    test_timeout_persists_work_before_calls
+    test_unrelated_earlier_rows_not_recollected
+    test_visible_control_is_clicked_once
+    test_worker_receives_only_remaining_time_after_a_long_sync[run-evening]
+    test_worker_receives_only_remaining_time_after_a_long_sync[run-morning]
+
+tests/test_filing_publication.py::TestFilingPublication
+    test_cannot_release_staged_input_twice
+    test_commit_is_last_and_queue_unchanged
+    test_deferred_pair
+    test_deferred_without_text
+    test_dispatch_failed
+    test_evening_budget
+    test_foreign_receipt
+    test_held_key_stays_blocked_even_with_archive
+    test_missing_despite_success
+    test_missing_original_is_blocked
+    test_mixed_local_snapshot
+    test_no_implicit_success
+    test_no_session
+    test_no_worker_receipt
+    test_one_inline_item_is_not_a_missing_pdf
+    test_orphan_text
+    test_pipeline_cannot_bypass_worker
+    test_postmarket_cannot_clear_missing_attachment
+    test_postmarket_missing_parent
+    test_postmarket_reuses_proofs_without_collection
+    test_prior_missing
+    test_rejected_worker_with_no_pending_downloads
+    test_same_count_different_attachment
+    test_stale_run
+    test_tamper
+    test_unverified_export
+    test_worker_failure_retains_audit_and_forbids_any_writes
+
+tests/test_filing_review_topics.py::FilingReviewTopics
+    test_authority_and_company_action
+    test_critical_window_and_mixed_result_preserved
+    test_guidance_revision_requires_comparison
+    test_late_questions_do_not_mutate_source_or_imply_approval
+    test_letter_and_price_enquiry
+    test_management_is_not_a_generic_update
+    test_mixed_events_remain_visible
+    test_no_automatic_approval
+    test_window_does_not_announce_results
+
+tests/test_filing_reviews.py
+    test_formal_morning_freezes_only_cutoff_eligible_original_review[review_change0-True]
+    test_formal_morning_freezes_only_cutoff_eligible_original_review[review_change1-False]
+    test_formal_morning_freezes_only_cutoff_eligible_original_review[review_change2-False]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes0]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes1]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes2]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes3]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes4]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes5]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes6]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes7]
+    test_invalid_or_conflicting_entry_blocks_only_its_filing[changes8]
+    test_missing_or_malformed_file_supplies_no_reviews
+    test_original_attachment_review_matched_through_cutoff
+    test_sync_up_preserves_reviewer_owned_file
+    test_unmatched_or_out_of_window_review_is_ineligible[changes0]
+    test_unmatched_or_out_of_window_review_is_ineligible[changes1]
+    test_unmatched_or_out_of_window_review_is_ineligible[changes2]
+    test_unmatched_or_out_of_window_review_is_ineligible[changes3]
+    test_unmatched_or_out_of_window_review_is_ineligible[changes4]
+    test_unmatched_or_out_of_window_review_is_ineligible[changes5]
+    test_unmatched_or_out_of_window_review_is_ineligible[changes6]
+    test_unmatched_or_out_of_window_review_is_ineligible[changes7]
+    test_unmatched_or_out_of_window_review_is_ineligible[changes8]
+
+tests/test_frozen_history.py
+    test_bounded_cold_bootstrap_preserves_parent_and_reports_overflow
+    test_final_record_bound_to_source_revision_and_stale_parent_cache
+    test_latest_intervening_evening_is_the_same_parent_on_drive_and_disk
+    test_morning_cutoff_checks_verified_receipt_time_and_bytes_on_drive_and_disk
+    test_previous_trading_evening_discloses_gap_if_no_closure_evening_exists
+    test_receipts_unsafe_names_and_malformed_legacy_cannot_become_valid_history
+    test_target_decisions_survive_zero_full_file_budget_and_old_cards_stay_on_drive
+    test_unavailable_full_report_and_index_cards_preserve_other_cohorts_within_cap
+    test_unreadable_latest_closure_cannot_promote_older_cache_to_parent
+
+tests/test_gdrive_storage.py
+    test_gdrive_artifact_pdf_and_state_sync
+    test_sequential_jobs_registered_and_env_config
+
+tests/test_handoff_phases.py::PhaseTests
+    test_failure_never_releases_or_repeats
+    test_staging_failure_cannot_start_publication
+    test_sync_and_publication_are_distinct
+
+tests/test_held_filings.py::TestAdministrativeEvidence
+    test_content_only
+    test_reject_conflicting_wording
+    test_reject_extra_object
+    test_reject_signature_claim
+    test_reject_unrelated_announcement
+
+tests/test_held_filings.py::TestHeldFilings
+    test_ambiguous_review
+    test_append_after_eof
+    test_corruption_after_verification
+    test_failed_review_preserves_other_work
+    test_hold_without_independent_review
+    test_independent_readers_cannot_substitute_content
+    test_interrupted_hold
+    test_missing_original_after_normalization_does_not_fall_back_to_zip
+    test_new_subject_not_covered
+    test_reader_page_inflation
+    test_rejection_keeps_bytes
+    test_relisted_alias_does_not_trigger_another_download
+    test_resolved_without_changing_original_or_issuing_a_decision
+    test_second_reader_needs_credentials
+    test_truncation_not_eligible
+    test_unacceptable_verifications
+    test_unconfirmed_text
+    test_unexplained_suffix_not_accepted_even_with_matching_hash
+    test_withdrawn_attestation
+
+tests/test_historical_follow_up.py::TestHistoricalFollowUp
+    test_answer_does_not_hide_surviving_warning
+    test_current_question_is_never_replaced
+    test_independent_of_missing_live_queue
+    test_omission_and_unsupported_resolution_are_held
+    test_other_event_ticker_collision_and_changed_source
+    test_unknown_identity_and_duplicate_never_match
+
+tests/test_historical_nse_identity.py
+    test_archive_ui_receipt_binds_click_response_and_session[change0-True]
+    test_archive_ui_receipt_binds_click_response_and_session[change1-False]
+    test_archive_ui_receipt_binds_click_response_and_session[change2-False]
+    test_archive_ui_receipt_binds_click_response_and_session[change3-False]
+    test_archive_ui_receipt_binds_click_response_and_session[change4-False]
+    test_archive_ui_receipt_binds_click_response_and_session[change5-False]
+    test_archive_ui_receipt_binds_click_response_and_session[change6-False]
+    test_conflicting_isin_stays_a_gap
+    test_later_source_cannot_be_backdated
+    test_missing_or_contradictory_evidence_stays_an_archive_gap[2026-12-07,CM,NSE,STK,ISSUER,EQ,INE123A01018,Issuer,101,100]
+    test_missing_or_contradictory_evidence_stays_an_archive_gap[2026-12-08,CM,BSE,STK,ISSUER,EQ,INE123A01018,Issuer,101,100]
+    test_missing_or_contradictory_evidence_stays_an_archive_gap[2026-12-08,CM,NSE,STK,DIFFERENT,EQ,INE123A01018,Issuer,101,100]
+    test_missing_or_contradictory_evidence_stays_an_archive_gap[2026-12-08,CM,NSE,STK,ISSUER,EQ,INE123A01018,Issuer,101,999]
+    test_offline_import_is_repeatable_and_reports_missing_dates
+    test_one_off_archive_roundtrip_and_cutoff
+    test_source_or_checksum_mismatch_stays_a_gap[sha256-0000000000000000000000000000000000000000000000000000000000000000]
+    test_source_or_checksum_mismatch_stays_a_gap[url-https://example.com/price.csv]
+
+tests/test_history_summary.py::HistorySummary
+    test_distinguish_zero_current_from_frozen_and_reviewed
+    test_evening_overlapping_histories_remain_separate
+    test_held_or_missing_history_does_not_erase_fallback
+    test_reject_unbound_or_late_display
+    test_size_limit_never_truncates_existing_questions
+
+tests/test_independent_filing_capture.py::HeldText
+    test_font_warning_is_not_a_verified_readback
+
+tests/test_independent_filing_capture.py::RestrictedCapture
+    test_dom_modified_or_missing
+    test_exact_hold_only
+    test_first_denial_stops_once
+    test_hold_never_publishes
+    test_no_bse_denials
+    test_no_publication_even_on_successful_transport
+    test_no_retry_or_research_on_old_key
+    test_worker_saves_one_original_without_research_or_release
+
+tests/test_independent_filing_capture.py::ReturnTraversal
+    test_boundary_or_second_change_is_still_denied
+    test_only_existing_traversal
+
+tests/test_ingest_orchestrator.py
+    test_ingest_eod_isolated_failure_does_not_abort_remaining_feeds
+    test_ingest_morning_and_weekly_complete[ingest-morning-expected_steps0]
+    test_ingest_morning_and_weekly_complete[ingest-weekly-expected_steps1]
+    test_ingest_postmarket_stays_preliminary_and_keeps_eod_watermarks_fail_closed
+    test_session_date_selectors_use_the_job_start_clock
+
+tests/test_late_bse.py
+    test_interruption
+    test_join[code]
+    test_join[conflict]
+    test_join[duplicate]
+    test_join[future]
+    test_join[hash]
+    test_join[identity]
+    test_join[series]
+    test_join[status]
+    test_skip[absent]
+    test_skip[access]
+    test_skip[calendar]
+    test_skip[current]
+    test_skip[denied]
+    test_skip[duplicate]
+    test_skip[verified]
+    test_skip[wrong]
+    test_skip[wrong_date]
+    test_stale_only_once
+
+tests/test_late_checkpoint.py::TestLateCheckpoint
+    test_descendant_allowed_rollback_held
+    test_no_credit_or_publication
+    test_required_even_if_all_data_disappears
+    test_wrong_parent_or_file
+
+tests/test_late_research.py::TestLateResearch
+    test_append_only
+    test_changed_or_future
+    test_no_fork
+    test_no_misattribution
+    test_no_unverified_promotion
+    test_read_only
+    test_unrelated_file
+
+tests/test_listing_history.py::TestListingHistory
+    test_ambiguous_price
+    test_as_of_date
+    test_each_record_required
+    test_exact_match_and_unchanged_inputs
+    test_inconsistent_receipt
+    test_invalid_evidence_even_when_repinned
+    test_invalid_or_duplicate_key
+    test_no_mapped_or_reused_symbol
+    test_optional_or_changed
+
+tests/test_listing_runtime.py::TestListingRuntime
+    test_announcement_requires_dated_bse_link
+    test_missing_inputs_and_calendar_roll
+    test_no_ticker_only_or_other_venue
+    test_only_bound_revision_read_once
+    test_pinned_conflict_does_not_substitute
+    test_row_flag_cannot_replace_independent_review_or_override_hold
+    test_session_block_and_stale_release
+    test_terminal_event_and_reappearance
+    test_two_drive_failures_stop_package
+
+tests/test_listing_scope.py::ListingTests
+    test_active_does_not_approve
+    test_bse_suspension_not_nse_suspension
+    test_code_conflict
+    test_compulsory
+    test_corrupt_master
+    test_later_security_master_conflict
+    test_master_after_cutoff
+    test_merger_never_transfers_position
+    test_no_code_reuse
+    test_nonunique_bse
+    test_not_an_exchange
+    test_post_event_filing
+    test_reject_evidence_observed_later
+    test_ticker_change_not_merged
+    test_unavailable_bse
+    test_unconfirmed_missing
+    test_unknown_reason
+    test_unrecognised_flag
+    test_wrong_ownership_header
+
+tests/test_market_clicks.py::ArchiveReceiptTests
+    test_alternate_host_date_checked_and_receipted
+    test_domain_path_and_query_variants_denied
+    test_http_denials_distinct_from_navigation
+    test_index_archive_in
+    test_page_status_no_claim_of_file_request
+    test_visible_in_exact_host
+    test_wrong_suggested_name_held
+
+tests/test_market_clicks.py::VisibleMarketTests
+    test_ambiguous_card
+    test_ambiguous_download
+    test_exact_visible
+    test_hidden_and_missing
+    test_html
+    test_interstitial
+    test_invalid_equity_schema
+    test_no_tab_switch_when_visible
+    test_old_filename
+    test_page_denied
+    test_partial
+    test_redirect
+    test_same_filename_wrong_page
+    test_stale_inside_file
+    test_transport
+
+tests/test_momentum_history.py
+    test_bse_requires_explicit_stock_type_and_group
+    test_complex_capital_action_has_no_ordinary_share_factor[Consolidation of equity shares]
+    test_complex_capital_action_has_no_ordinary_share_factor[Demerger of the undertaking]
+    test_complex_capital_action_has_no_ordinary_share_factor[Scheme Of Arrangement - Bonus NCRPS 46:1]
+    test_missing_ca_and_real_zero_volume_are_visible
+    test_missing_receipts_late_sources_and_changed_series_identity
+    test_morning_never_substitutes_todays_master_for_signal_date
+    test_split_adjustment_reconciles_ex_date_and_deliverable_shares
+    test_unverified_discontinuities_stop_history[-previous-close basis mismatch]
+    test_unverified_discontinuities_stop_history[ISSUER,INE123A01018,2026-12-08,,rights,True,Rights issue\n-unverified corporate action]
+    test_unverified_discontinuities_stop_history[ISSUER,INE123A01018,2026-12-08,0.5,bonus,False,Scheme of Arrangement - Bonus NCRPS 1:1\n-unverified corporate action]
+
+tests/test_momentum_pipeline.py
+    test_empty_archive_reports_coverage_without_signal_or_direction
+    test_news_free_momentum_is_frozen_and_reused_by_next_morning
+    test_signal_day_alone_does_not_confirm_a_breakout
+
+tests/test_momentum_signals.py
+    test_adjusted_breakdown_and_ma_use_comparable_prices_and_volume
+    test_close_at_prior_high_is_an_ma_cross_but_not_a_range_breakout
+    test_short_and_unverified_histories_do_not_claim_verified_leads
+    test_structural_signals_group_into_one_pending_event_despite_low_volume[12-flags0]
+    test_structural_signals_group_into_one_pending_event_despite_low_volume[8-flags1]
+    test_volume_lead_is_price_independent_and_all_rvol_values_are_exposed
+
+tests/test_morning_coverage.py
+    test_bad_daily_receipt[bad0]
+    test_bad_daily_receipt[bad1]
+    test_bad_daily_receipt[bad2]
+    test_bad_daily_receipt[bad3]
+    test_bad_daily_receipt[bad4]
+    test_bad_daily_receipt[bad5]
+    test_bad_daily_receipt[bad6]
+    test_bad_daily_receipt[bad7]
+    test_conflict_and_disappearing_notices
+    test_cutoff_inclusive_and_immutable
+    test_failed_page_has_clear_reason_without_exposing_raw_error[ValueError: Announcement ROWCNT changed from 125 to 126 on page 2-Announcement ROWCNT changed from 125 to 126 on page 2]
+    test_failed_page_has_clear_reason_without_exposing_raw_error[miscellaneous exception-Incomplete dated announcement receipt]
+    test_late_prefix_never_backdates_the_cutoff
+    test_missing_morning_is_unpaired
+    test_no_guessing_across_days_or_formats
+    test_no_silent_gaps[data0]
+    test_no_silent_gaps[data1]
+    test_no_silent_gaps[data2]
+    test_no_silent_gaps[data3]
+    test_no_silent_gaps[data4]
+    test_scope
+
+tests/test_morning_evidence_hold.py::MorningEvidence
+    test_evidence_only
+    test_expiry_tampering_and_incomplete_readback
+    test_inconsistent_holds_and_wrong_dates_rejected
+
+tests/test_notice_handoff.py::TestNoticeHandoff
+    test_carry_new_without_changing_native_counts
+    test_match_does_not_perpetually_block_later_review
+    test_missing_input_and_comparison
+    test_no_override_or_duplicate
+
+tests/test_notice_lineage.py::LinkedEvidence
+    test_complete_report_may_confirm_identical_inventory
+    test_exact_addition_and_original_time
+    test_missing_or_changed_prior_item_holds
+    test_pointer_identity_and_date
+    test_reused_capture_or_regression
+
+tests/test_nse_dated_history.py::DatedRecovery
+    test_complete_reader_with_absent_archive
+    test_exact_missing_ticker_preserved_in_gaps_and_never_mapped
+    test_inventory_corruption_and_missing_members
+    test_never_apply_to_frozen_cutoff_or_contradict_local_file
+    test_never_quarantine_a_mismatched_series_or_deleted_listing
+    test_prior_only_no_competing_or_conflicting_sources
+    test_quarantine_does_not_waive_source_or_cutoff
+    test_quarantine_must_be_exact_and_explicit
+    test_real_validators_and_existing_bar_parser_both_archive_domains
+    test_reject_cross_session_ambiguous_deleted_or_forged_sources
+    test_special_session_never_becomes_a_normal_bar_or_silent_build_omission
+
+tests/test_nse_deals.py
+    test_date_case_insensitive_and_mixed_date_rejected
+    test_empty_csv_and_table_confirmation
+    test_pending_publication_window_fail_closed_watermark
+    test_schema_and_decimal_mutations_rejected[Buy / Sell-OTHER]
+    test_schema_and_decimal_mutations_rejected[Client Name-]
+    test_schema_and_decimal_mutations_rejected[Quantity Traded-0]
+    test_schema_and_decimal_mutations_rejected[Quantity Traded-1.5]
+    test_schema_and_decimal_mutations_rejected[Symbol-]
+    test_schema_and_decimal_mutations_rejected[Trade Price / Wght. Avg. Price--5]
+    test_schema_and_decimal_mutations_rejected[Trade Price / Wght. Avg. Price-NaN]
+    test_sessions_and_publication_gates[2026-11-02T08:30:00-2026-10-30-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_sessions_and_publication_gates[2026-11-06T08:30:00-2026-11-05-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_sessions_and_publication_gates[2026-11-06T16:30:00-2026-11-06-PENDING_PUBLICATION_WINDOW]
+    test_sessions_and_publication_gates[2026-11-06T22:00:00-2026-11-06-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_sessions_and_publication_gates[2026-11-07T08:00:00-2026-11-06-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_sessions_and_publication_gates[2026-11-08T08:30:00-2026-11-06-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_sessions_and_publication_gates[2026-11-08T22:00:00-2026-11-08-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_sessions_and_publication_gates[2026-11-09T08:30:00-2026-11-08-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_sessions_and_publication_gates[2026-11-10T22:00:00-2026-11-09-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_sessions_and_publication_gates[2026-12-01T08:30:00-2026-11-30-ELIGIBLE_FOR_SINGLE_ATTEMPT]
+    test_unknown_calendar_and_bad_explicit_dates
+
+tests/test_nse_download_denials.py
+    test_deal_csv_denial_is_terminal[401]
+    test_deal_csv_denial_is_terminal[403]
+    test_deal_csv_denial_is_terminal[429]
+    test_deals_recognizes_denied_page_with_zero_controls
+    test_only_publish_deal_csv_after_validation
+    test_reg1_recognizes_denial_before_waiting_for_card[200-Access Denied]
+    test_reg1_recognizes_denial_before_waiting_for_card[403-Forbidden]
+
+tests/test_nse_market_receipts.py
+    test_denial_cannot_certify_unmatched_or_unproven_csv[missing_evidence]
+    test_denial_cannot_certify_unmatched_or_unproven_csv[price]
+    test_denial_cannot_certify_unmatched_or_unproven_csv[receipt]
+    test_fresh_worker_recovers_validated_csv_after_separate_denied_attempt
+
+tests/test_nse_stop.py::TestNseStop
+    test_denial_exception_and_weekly_reference_stop
+    test_eod_file_and_page_denials
+    test_mid_sector_denial_preserves_previous_rows
+    test_morning_one_denial_held_even_across_independent_steps
+    test_no_download_event_preserves_denial_observation
+    test_reference_first_denial_stops_sector_etf_actions
+    test_reports_and_deals_can_be_first_refusal
+    test_reuse_exact_prior_prices_only_then_stop_at_first_refusal
+    test_unrelated_errors_and_bse_denial_do_not_propagate
+    test_visible_http_200_challenge_is_a_denial
+
+tests/test_observation_register.py::RegisterTests
+    test_earlier_only_keeps_its_clock
+    test_export_requires_one_question_per_id
+    test_partial_requires_binding_and_exact_accounting
+    test_prior_answer_does_not_close_pending
+    test_unknown_is_not_success
+
+tests/test_overlap_r77.py::Overlap
+    test_collision_or_change
+    test_duplicate
+    test_new_and_missing
+    test_reordered_rows
+    test_unknown
+
+tests/test_ownership_reuse.py::TestWeeklyReuse
+    test_listing_context_rechecks_modified_reference
+
+tests/test_ownership_review.py::TestDatedEvidence
+    test_bad_totals
+    test_conflicting_revision
+    test_current_report_distinct_from_event
+    test_duplicate_code_even_same_isin
+    test_later_restructure
+    test_missing_companion
+    test_no_missing_identity_waiver
+    test_older_quarter
+    test_period_not_position
+    test_post_cutoff
+    test_reject_lookahead_reference
+    test_reject_repeated_link
+    test_same_event_tables
+    test_second_security_different_code
+    test_two_periods_same_minute
+    test_unknown_purpose
+    test_wrong_identity
+    test_wrong_member
+    test_wrong_pin
+    test_wrong_requested_date
+
+tests/test_parent_research.py
+    test_access_label_strict
+    test_access_review_remains_independent
+    test_action_under_old_isin_still_reopens
+    test_bad_entry_never_partially_applied[close-5]
+    test_bad_entry_never_partially_applied[countercase-]
+    test_bad_entry_never_partially_applied[disposition-BUY]
+    test_bad_entry_never_partially_applied[forecast_credit-True]
+    test_bad_entry_never_partially_applied[holding_confirmed-True]
+    test_bad_entry_never_partially_applied[lineage_id-other]
+    test_bad_entry_never_partially_applied[original_isin-other]
+    test_bad_entry_never_partially_applied[parent_decision_id-bad]
+    test_bad_entry_never_partially_applied[parent_pending_id-bad]
+    test_bad_entry_never_partially_applied[placement-Headline]
+    test_bad_entry_never_partially_applied[question-other]
+    test_bad_entry_never_partially_applied[record_id-other]
+    test_bad_entry_never_partially_applied[reviewed_ist-2026-01-05T23:00:00+05:30]
+    test_bad_entry_never_partially_applied[reviewed_ist-2026-01-05]
+    test_bad_entry_never_partially_applied[route-Event]
+    test_bad_entry_never_partially_applied[series-BE]
+    test_bad_entry_never_partially_applied[signal_date-2025-06-01]
+    test_bad_entry_never_partially_applied[source_sha256-]
+    test_bad_entry_never_partially_applied[symbol-other]
+    test_bad_entry_never_partially_applied[triggers-other]
+    test_bad_filing_cannot_authorize_reuse[finding-]
+    test_bad_filing_cannot_authorize_reuse[forecast_credit-True]
+    test_bad_filing_cannot_authorize_reuse[pending_ids-value0]
+    test_bad_filing_cannot_authorize_reuse[pending_ids-value1]
+    test_bad_filing_cannot_authorize_reuse[pending_ids-value2]
+    test_bad_filing_cannot_authorize_reuse[published_ist-2026-01-05T21:00:00+05:30]
+    test_bad_filing_cannot_authorize_reuse[sha256-x]
+    test_bad_filing_cannot_authorize_reuse[source-local]
+    test_changes_reopen_research[access]
+    test_changes_reopen_research[action]
+    test_changes_reopen_research[deal]
+    test_changes_reopen_research[evidence]
+    test_changes_reopen_research[filing]
+    test_changes_reopen_research[missing]
+    test_changes_reopen_research[partial]
+    test_changes_reopen_research[price]
+    test_drive_error_does_not_retry
+    test_incomplete_filing_array_rejected
+    test_known_and_unknown_together
+    test_malformed_rows_keep_global_hold[-notice]
+    test_malformed_rows_keep_global_hold[123456-]
+    test_malformed_rows_keep_global_hold[bad-notice]
+    test_parent_only_when_current_signal_absent
+    test_partial_export_keeps_global_hold
+    test_pending_not_closed_even_with_matching_signal
+    test_recovered_filing_survives_empty_morning
+    test_reject_document[duplicate]
+    test_reject_document[forecast]
+    test_reject_document[incomplete]
+    test_reject_document[order]
+    test_reject_document[wrong target]
+    test_research_scoped_and_non_mutating
+    test_same_disclosure_two_identities
+    test_unlinked_filing_is_held_separately
+    test_unlinked_same_name_reopens_for_identity
+    test_untrusted_input[args0-NO_REVIEW]
+    test_untrusted_input[args1-REJECTED]
+    test_untrusted_input[args2-REJECTED]
+    test_untrusted_input[args3-REJECTED]
+    test_untrusted_input[args4-REJECTED]
+
+tests/test_partial_announcements.py::PartialAnnouncements
+    test_contradictory_facts_cannot_participate
+    test_crossing_does_not_promote_changed_facts
+    test_invalid_receipt_or_denial
+    test_missing_page_or_count_disagreement
+    test_no_early_or_naive_cutoff
+    test_preserve_observations_and_explicit_gaps
+    test_return_crossing_requires_exact_receipts_and_bound
+    test_return_crossing_retains_individual_rows_only
+    test_tampered_source_or_dom
+
+tests/test_partial_attachment_recovery.py::PartialAttachmentRecovery
+    test_ambiguous_denied_or_uncategorized_failure
+    test_changed_publication_page_summary_or_dom
+    test_day_gap_and_wrong_daily_count
+    test_incomplete_current_day_even_with_prior_success
+    test_missing_sibling_stale_manifest_or_extra_steps
+    test_partial_only_one_attempt_and_same_deadline
+    test_partial_without_budget_or_valid_preflight
+    test_receipt_start_is_exact_job_clock
+    test_sync_failure_cannot_publish_or_retry
+    test_unavailable_digest_and_changed_identity
+    test_verified_attachment_capture_without_release
+
+tests/test_partial_notice_union.py::ComplementTests
+    test_disjoint_and_overlap_preserve_evidence_and_pending_only
+    test_no_duplicate_or_material_change
+    test_no_regression_on_fork_or_implicit_merge
+    test_original_and_fresh_receipts_are_both_required
+    test_reject_attestation_drift_and_unverified_links
+
+tests/test_partial_review.py::PartialReview
+    test_conflict_or_clearance_held
+    test_future_undated_or_late_data_held
+    test_no_attachment_for_accepted_or_closed_run
+    test_preserve_records_and_decisions_across_daily_modes
+    test_reject_changed_summary_or_child_or_mismatched_page
+    test_size_guard_keeps_manifest_reference_and_no_truncated_rows
+
+tests/test_pdf_delivery_state.py
+    test_ambiguous_drive_pdf_name_is_never_overwritten
+    test_ambiguous_name_after_save_withholds_handoff
+    test_bad_sharing_link_preserves_saved_file[]
+    test_bad_sharing_link_preserves_saved_file[file:///home/me/report.pdf]
+    test_bad_sharing_link_preserves_saved_file[https://[]
+    test_bad_sharing_link_preserves_saved_file[https://drive.google.com.evil.example/file/d/native-id/view]
+    test_bad_sharing_link_preserves_saved_file[https://drive.google.com/file/d/other/view]
+    test_lost_save_response_recovers_existing_bytes_without_second_write
+    test_pdf_failure_keeps_original_freeze_intact[byte mismatch]
+    test_pdf_failure_keeps_original_freeze_intact[generation]
+    test_pdf_failure_keeps_original_freeze_intact[readback]
+    test_pdf_failure_keeps_original_freeze_intact[verification]
+    test_ready_link_remains_saved_until_user_response
+    test_refreshes_missing_link_for_exact_saved_id
+    test_repeated_delivery_reuses_verified_original_without_changing_pdf
+    test_uncertain_save_and_lookup_never_repeat_upload
+    test_uncertain_save_with_no_receipt_is_carried_forward_without_retry
+
+tests/test_pdf_publication_cli.py
+    test_cli_receipt_reads_export_and_reconciles_the_saved_original
+    test_excludes_incomplete_hidden_or_nonassistant_messages[patch0]
+    test_excludes_incomplete_hidden_or_nonassistant_messages[patch1]
+    test_excludes_incomplete_hidden_or_nonassistant_messages[patch2]
+    test_excludes_incomplete_hidden_or_nonassistant_messages[patch3]
+    test_excludes_incomplete_hidden_or_nonassistant_messages[patch4]
+    test_excludes_incomplete_hidden_or_nonassistant_messages[patch5]
+    test_excludes_incomplete_hidden_or_nonassistant_messages[patch6]
+    test_excludes_incomplete_hidden_or_nonassistant_messages[patch7]
+    test_uses_selected_branch_and_visible_link_targets
+
+tests/test_pdf_publication_receipt.py
+    test_receipt_requires_actual_response_preserves_source_and_is_idempotent
+    test_unproven_publication_cannot_promote_or_modify_archive[ambiguous_folder]
+    test_unproven_publication_cannot_promote_or_modify_archive[before_freeze]
+    test_unproven_publication_cannot_promote_or_modify_archive[different_link]
+    test_unproven_publication_cannot_promote_or_modify_archive[different_response]
+    test_unproven_publication_cannot_promote_or_modify_archive[future_post]
+    test_unproven_publication_cannot_promote_or_modify_archive[later_pdf]
+    test_unproven_publication_cannot_promote_or_modify_archive[missing_response]
+    test_unproven_publication_cannot_promote_or_modify_archive[missing_saved]
+    test_unproven_publication_cannot_promote_or_modify_archive[source_replaced]
+    test_unproven_publication_cannot_promote_or_modify_archive[wrong_basename]
+    test_unproven_publication_cannot_promote_or_modify_archive[wrong_hash]
+    test_unproven_publication_cannot_promote_or_modify_archive[wrong_pdf]
+    test_unproven_raw_and_v4_compact_link_claims_remain_open
+    test_verified_legacy_template_and_freeze_receipt_can_establish_actual_post
+
+tests/test_pdf_recovery.py
+    test_existing_pdf_is_preserved_when_handoff_is_incomplete[ambiguous pdf]
+    test_existing_pdf_is_preserved_when_handoff_is_incomplete[borrowed pdf]
+    test_existing_pdf_is_preserved_when_handoff_is_incomplete[missing link]
+    test_existing_pdf_is_preserved_when_handoff_is_incomplete[unreadable pdf]
+    test_index_failure_never_reports_recovery_as_persisted_and_next_run_reuses_pdf
+    test_missing_pdf_uses_original_once_and_preserves_archive_cap
+    test_unverified_source_never_writes_pdf_or_index[missing cache]
+    test_unverified_source_never_writes_pdf_or_index[wrong index]
+    test_unverified_source_never_writes_pdf_or_index[wrong original]
+    test_unverified_source_never_writes_pdf_or_index[wrong receipt]
+    test_verified_existing_pdf_reused_without_changing_historical_bytes[False]
+    test_verified_existing_pdf_reused_without_changing_historical_bytes[True]
+
+tests/test_pdf_recovery_budget.py
+    test_carried_link_with_replaced_drive_bytes_is_withheld_until_reverified
+    test_receipted_pdf_recovery_shares_budget_with_parent_and_rotates_on_cold_runs
+
+tests/test_pdf_render_regressions.py
+    test_corrupt_page_readback_returns_a_delivery_error
+    test_large_pdf_keeps_entire_carry_forward_and_report_after_page_breaks
+    test_legacy_pdf_reuse_requires_matching_original_content_and_cannot_bypass_source_hash
+    test_readback_rejects_same_run_with_changed_frozen_content[bucket]
+    test_readback_rejects_same_run_with_changed_frozen_content[direction]
+    test_readback_rejects_same_run_with_changed_frozen_content[freeze status]
+    test_readback_rejects_same_run_with_changed_frozen_content[parent status]
+    test_readback_rejects_same_run_with_changed_frozen_content[parent warning]
+    test_readback_rejects_same_run_with_changed_frozen_content[pending question]
+    test_readback_rejects_same_run_with_changed_frozen_content[version]
+    test_readback_rejects_same_run_with_changed_frozen_content[warning]
+    test_rupee_amount_and_indian_issuer_survive_pdf_readback
+
+tests/test_pinned_originals.py::TestPinnedOriginals
+    test_different_live_subject_or_question_never_accepted
+    test_live_declaration_or_dom_conflict_invalidates_scope
+    test_missing_pins_altered_archive_and_incomplete_pass
+    test_only_explicit_null_size_and_single_http_success
+    test_verified_bytes_must_pass_ordinary_archive_and_readback
+
+tests/test_planned_return.py::PlannedReturn
+    test_excess_growth_outward_growth_denial_and_unproved_page_stop
+    test_first_turn_never_grows_and_all_flags_stay_negative
+    test_incomplete_or_edited_return_stays_ineligible
+
+tests/test_postmarket_filings.py::TestMissingOnly
+    test_boundaries
+    test_budget_before_request
+    test_full_capture_and_changed_dom
+    test_hold_on_worker_failure
+    test_manual_and_closed_skip
+    test_no_double_child
+    test_no_retry
+    test_no_write_twice
+    test_once_per_url
+    test_prior_parent_still_required
+    test_response_audit_and_denial
+    test_response_must_match
+    test_skip_every_prior_store
+    test_today_only
+
+tests/test_postmarket_observed.py::ObservedCapture
+    test_changed_dom_or_page_is_held
+    test_different_input_pin_cannot_open_store
+    test_position_gap_independent_of_morning_and_publication
+    test_producer_reads_verified_staged_pages_without_any_new_request
+    test_same_token_and_budget_no_second_dispatch
+    test_unlinked_and_ambiguous_names_never_inferred
+    test_wrong_scope_denial_and_stale_input_rejected
+    test_zero_work_writes_a_private_verified_result
+
+tests/test_postmarket_overlap.py::TestOriginalReuse
+    test_bad_bytes_do_not_get_a_second_attempt
+    test_complete_deferred_pair_stays_with_inventory_gate
+    test_deadline_before_read_or_write
+    test_deferred_receipt_cannot_replace_existing_bytes
+    test_different_link_remains_unresolved
+    test_exact_stored_chain
+    test_invalid_original_remains_pending
+    test_ordinary_hold_and_previous_files_not_replaced
+    test_orphaned_text_is_never_proof
+    test_other_sources_and_no_matching_candidate
+    test_storage_error_stops_without_duplicate
+
+tests/test_postmarket_overlap.py::TestPostmarketOverlap
+    test_capture_failure_preserves_staged
+    test_change_holds
+    test_closed_and_manual_not_parallel
+    test_invalid_preflight_prevents_browser
+    test_no_snapshot_no_release
+    test_overlap_and_both_barriers
+    test_sync_failure_never_publishes
+    test_upstream_failure_never_starts_worker
+
+tests/test_postmarket_snapshot.py::SnapshotTests
+    test_clock_contract_and_failure_isolation
+    test_closed_missing_and_too_early
+    test_duplicates_and_integrity_failure_do_not_erase_independent_sections
+    test_legacy_observation_is_not_body_completion
+    test_named_provisional_fields_and_no_credit
+    test_zero_extremes_and_bad_rows_stay_separate
+
+tests/test_postmarket_worker_pin.py::MorningPin
+    test_exact_publication_only
+    test_foreign_or_incomplete_receipt_held
+    test_unpinned_is_held_even_with_one_archive
+    test_wrong_parent_never_uses_pin
+
+tests/test_preliminary.py
+    test_bad_readback_never_writes_receipt
+    test_changed_coverage_or_omitted_id_is_blocked
+    test_distinct_evidence_then_missing_receipt
+    test_exit_zero_cannot_override_corrupt_payload
+    test_identical_stage_reuses_only_verified_readback
+    test_index_requires_independent_current_pin
+    test_never_read_from_held_or_missing_ref
+    test_observation_task_independent_of_publication_validation
+    test_partial_worker_does_not_delay_offer
+    test_presence_without_separate_reference_never_consumed
+    test_production_default_retains_old_hold
+    test_receipt_readback_after_cutoff_never_returns_a_pin
+    test_replacing_both_members_does_not_replace_pin
+    test_withdrawal_and_stale_slot
+
+tests/test_price_basis_r79.py::TestPrior
+    test_ambiguous_or_empty
+    test_before_discovery
+    test_bse
+    test_first_session_does_not_reenter_lists_or_baselines
+    test_held_basis
+    test_listing_reference_never_becomes_a_prior_close
+    test_never_borrow
+    test_uses_adjusted_close
+
+tests/test_prior_originals.py::TestPriorOriginals
+    test_alias_and_alternate_id_never_supply_a_body
+    test_budget_rejects_denial_and_non_prefix_attempts
+    test_conflict_kept_without_retry_while_unrelated_item_passes
+    test_denied_request_path_traversal_size_and_expiry
+    test_drive_denial_stops_worker
+    test_last_attempt_can_finish_across_verified_budget_in_utc
+    test_no_receipt_or_changed_zip_or_plan
+    test_old_folder_cold_then_verified_once
+    test_partial_receipt_individual_original_only
+    test_relisting_requires_matching_subject_context_and_time
+    test_tampered_page_and_alias_reject_with_no_zip_read
+    test_unrelated_older_format_is_not_interpreted
+
+tests/test_private_holds.py::TestPrivateHolds
+    test_conflict_and_earlier_alias_are_local_only
+    test_dynamic_proxy_cannot_fabricate_an_index
+    test_invalid_plan_holds_exact_key_only
+    test_network_denial_still_stops
+    test_ordinary_validation_retains_precedence
+    test_other_errors_still_stop_worker
+    test_pin_alone_blocks_but_cannot_authorize_reuse
+    test_postmarket_workers
+    test_private_key_and_alias_stay_open
+    test_shared_url_cannot_override_recovered_conflict
+
+tests/test_production_recovery.py
+    test_all_ownership_legs_and_dates_required
+    test_master_is_supplemental_and_must_match_receipt
+    test_question_retired_only_with_matching_separate_receipt[]
+    test_question_retired_only_with_matching_separate_receipt[changed]
+    test_question_retired_only_with_matching_separate_receipt[duplicate]
+    test_question_retired_only_with_matching_separate_receipt[late]
+    test_question_retired_only_with_matching_separate_receipt[missing]
+    test_question_retired_only_with_matching_separate_receipt[sale_only]
+    test_question_retired_only_with_matching_separate_receipt[seller]
+    test_response_must_be_page_scoped_and_dated
+    test_spooling_budget_and_queue
+    test_stale_scrip_does_not_clear_access
+
+tests/test_publication_window.py::TestPublication
+    test_changed_listing_requires_original_ids_and_checksums
+    test_changed_listing_wrong_bytes_rejected
+    test_changed_version_requires_full_duplicate_readback
+    test_duplicate
+    test_incomplete_local
+    test_missing_ack_absent_file
+    test_mixed_final
+    test_only_missing_receipt_written
+    test_partial_and_unpinned_baseline_blocked
+    test_read_after_uncertain_write
+    test_readback_disagrees
+    test_stale_writer
+    test_update_during_duplicate_readback_rejected
+    test_version_change_never_allows_new_writes
+
+tests/test_publication_window.py::TestWindow
+    test_short_calendar
+    test_special_cannot_replace_normal
+
+tests/test_question_continuity.py::TestQuestionContinuity
+    test_immutable_parent_and_independent_inventory
+    test_inventory_cannot_imply_an_answer
+    test_missing_late_and_ambiguous_archive_by_notice_and_question
+    test_missing_worker_preserves_verified_morning_only
+    test_source_failure_does_not_drop_verified_inventory
+    test_tampered_order_dates_and_truncation_rejected
+    test_verified_questions_are_once_only_in_all_modes
+    test_weekly_and_missing_morning_export_reopen_with_separate_inventory
+
+tests/test_question_scope.py::TestScope
+    test_carry_is_not_closure
+    test_match_in_any_group_or_signal_reopens
+    test_missing_or_mismatched_parent_and_count
+    test_no_duplicate_or_foreign_resolution
+    test_unknown_identity_missing_receipts_and_holds
+
+tests/test_r100_windows.py::Windows
+    test_adjustment_quarantine
+    test_annual_requires_separate_proof
+    test_boundaries
+    test_corruption_or_stale_population
+    test_first_session
+    test_held_never_counted
+    test_invalid_number_and_count
+    test_no_promotion_on_partial_match
+    test_no_turnover_fabricated
+    test_prior_excludes_signal_and_ma_includes_it
+    test_saved_record_and_missing_detail
+    test_short_never_equates_to_annual
+
+tests/test_r44_restore.py::ArchiveTests
+    test_bad_hash_blocks_sibling
+    test_cutoff_prevents_later_copy
+    test_reserved_capacity
+    test_twins_and_morning_metrics
+    test_two_valid_but_different_receipts_remain_a_conflict
+    test_wrong_host_or_path
+
+tests/test_r44_restore.py::MoverTests
+    test_ambiguous_delivery_or_wrong_series
+    test_exact_ranking_before_rounding
+    test_missing_or_ambiguous_identity
+    test_rights_and_non_equity
+    test_source_and_mover_access_are_distinct
+
+tests/test_r45_continuity.py::ActionCoverage
+    test_action_inside_window_only
+    test_bad_coverage_never_confers_verification
+
+tests/test_r45_continuity.py::ChangedIdentity
+    test_changed_security_cannot_borrow_unproven_factor
+    test_old_ordinary_bonus
+    test_same_isin_never_duplicated
+
+tests/test_r45_continuity.py::Continuity
+    test_after_cutoff
+    test_final_close
+    test_first_close
+    test_full_price_chain
+    test_hash
+    test_identity
+    test_missing
+    test_ordinary
+    test_packaged_evidence
+
+tests/test_r46_validation.py::Validation
+    test_all_signal_paths_are_guarded
+    test_coverage_only_uses_earlier_available_same_mode
+    test_frozen_counts_require_same_verified_bytes
+    test_missing_and_duplicate_do_not_cancel
+    test_mover_cannot_reintroduce_failed_stock
+    test_no_reference_cannot_release_candidates
+    test_ratio_uses_declared_terms
+    test_source_action_calculation_detects_omitted_bonus
+    test_two_modes
+    test_unexpected_history_dates_are_blocked
+    test_unmapped_series_has_visible_gap
+
+tests/test_r49_close_coverage.py
+    test_absent_or_unverified_file_has_no_credit
+    test_prior_session_reuse_reports_sources_only
+
+tests/test_r49_deal_evidence.py
+    test_explicit_status_and_known_constraints
+    test_incomplete_access_cannot_clear[band_effective_date-None]
+    test_incomplete_access_cannot_clear[band_effective_status-UNKNOWN]
+    test_incomplete_access_cannot_clear[band_percent_raw-]
+    test_incomplete_access_cannot_clear[band_snapshot_status-UNKNOWN]
+    test_incomplete_access_cannot_clear[master_snapshot-None]
+    test_incomplete_access_cannot_clear[pending_checks-None]
+    test_incomplete_access_cannot_clear[pending_checks-value1]
+    test_incomplete_access_cannot_clear[reg1_effective_date-2026-01-30]
+    test_incomplete_access_cannot_clear[target_date-None]
+    test_incomplete_access_cannot_clear[trading_access-Unknown]
+    test_never_pool_days_or_symbols
+    test_one_side_is_not_direction[BUY]
+    test_one_side_is_not_direction[SELL]
+    test_opposite_sides_do_not_consume_ten_slots
+    test_overlap_is_retained_without_summing
+    test_sme_requires_exact_master_date_and_one_identity[2026-01-30-False-UNKNOWN]
+    test_sme_requires_exact_master_date_and_one_identity[2026-02-02-False-ST]
+    test_sme_requires_exact_master_date_and_one_identity[2026-02-02-True-UNKNOWN]
+
+tests/test_r91_integrity.py::Actions
+    test_combined_event
+    test_duplicate_or_wrong_event
+    test_joint_identity_and_independent_book
+    test_missing_adjacent_session
+    test_multiple_bse_classes
+    test_obsolete_notice_is_never_the_price_key
+    test_reject_discontinuity
+    test_restatement_only_once
+    test_similar_code_is_not_proof
+    test_verified_split_and_volume
+
+tests/test_r91_integrity.py::Classifications
+    test_asof_version
+    test_checksum_failure_never_falls_back
+    test_predecessor_is_historical_only_and_dated
+    test_tie
+
+tests/test_r91_integrity.py::Handoff
+    test_bad_receipt_even_when_caller_has_correct_external_pin
+    test_changed_report
+    test_invalid_selection
+    test_legacy
+    test_missing_or_duplicate_route
+    test_mover_with_raw_pre_bonus_close
+    test_no_silent_holiday_fallback
+    test_positive_and_stale
+    test_torn_pair
+    test_unbalanced
+    test_unsupported_completion
+    test_unsupported_source
+
+tests/test_r91_integrity.py::Ownership
+    test_event_id_issuer_document_and_order
+    test_header_vs_issuer
+    test_missing_checksum_vs_conflict
+    test_no_late_or_cross_code
+    test_ties_are_not_guessed
+    test_two_clocks_and_no_duplicate
+
+tests/test_r97_benchmark.py::Benchmark
+    test_different_volumes_no_turnover_required
+    test_identifier_after_equal_turnover
+    test_late_benchmark_rejected
+    test_missing_turnover_blocks_only_affected_side
+    test_negative_return_cannot_break_tie
+    test_no_computed_proxy
+    test_no_invalid_turnover
+    test_no_unstamped_turnover
+    test_positive_return_cannot_break_tie
+    test_series_mismatch
+    test_tie_below_budget_no_effect
+    test_tie_for_fifth_no_substitute
+    test_units
+    test_wrong_session_and_duplicate
+
+tests/test_r97_scope.py::Measurements
+    test_adjustment_hold
+    test_bad_delivery_is_local
+    test_bad_volume_history_is_local
+    test_count_only_cannot_clear
+    test_duplicate_identifier_held
+    test_held_issuer_cannot_become_price
+    test_mismatched_arithmetic_rejected
+    test_population_includes_unmeasured
+    test_quarantine_underlying_close
+    test_research_reader_requires_external_pin
+    test_separate_case_and_coverage
+    test_short_history_never_annual
+    test_structure_is_independent
+    test_wrong_session
+
+tests/test_r98_queue.py::Queue
+    test_archive_pins_and_content
+    test_blank_identity
+    test_count_loss_and_reordering
+    test_duplicate_keys
+    test_explicit_only
+    test_full_by_default
+    test_receipt_removal_and_corruption
+
+tests/test_recall_evidence_retention.py::TestRecallEvidenceRetention
+    test_calendar_reference_never_supplies_performance
+    test_conflicting_disk_input_cannot_replace_prior
+    test_damaged_or_misdated_staged_input_is_held
+    test_latest_only_and_missing_today
+    test_malformed_prior_remains_unchanged
+    test_same_day_is_preserved_without_awarding_credit
+    test_standalone_or_legacy_report_never_confers_credit
+    test_zero_is_preserved_when_available
+
+tests/test_recall_publication.py::RecallPublication
+    test_flagged_only_uses_matching_direction
+    test_issuance_required_for_performance_but_not_the_independent_leaderboard
+    test_other_session_excluded_late_information_preserved_both_venue_orders
+    test_pending_developing_and_unissued_do_not_get_recall_credit
+    test_weekly_does_not_pool_held_or_repeated_reports
+    test_wrong_direction_is_a_forecast_failure_not_an_omission
+
+tests/test_recovered_originals.py::RecoveryTests
+    test_corrupt_original_blocked
+    test_denial_or_future_cannot_be_a_verified_original
+    test_exact_source_is_cached_but_changed_record_never_matches
+    test_feed_uses_normal_validation_without_new_exchange_visit
+    test_single_isolated_root_lookup
+    test_unfinished_archive_never_counts
+
+tests/test_reference_c.py
+    test_ref_c_01_control_plane_calendar_and_watermarks
+    test_ref_c_02_nine_route_coverage_and_preliminary_gate
+    test_ref_c_03_universe_preservation_and_unique_item_accounting
+    test_ref_c_04_triage_extension_review_and_scheduled_events
+    test_ref_c_05_access_and_restriction_rules
+    test_ref_c_06_placement_caps_and_id_separation
+    test_ref_c_07_morning_continuity_and_warning_inheritance
+    test_ref_c_08_freeze_readback_and_mandatory_pdf_delivery
+    test_ref_c_09_cohort_isolation_reference_a_and_append_only_ledger
+    test_ref_c_10_recall_failures_weekly_governance_and_cli
+
+tests/test_reference_data_playwright.py
+    test_reference_data_uses_playwright_session_and_preserves_native_ua
+
+tests/test_reference_refresh.py::TestDatedReference
+    test_automatic_both_receipts_and_duplicate_elimination
+    test_changed_leaf_never_overwrites_reference
+    test_dated_list_validation
+    test_disclosure_does_not_grant_a_price_or_permission
+    test_exact_hierarchy_and_unmapped_leaf
+    test_invalid_isin_and_other_instruments
+    test_no_substitution_for_suspension_and_group_switch
+    test_route_gaps_survive_a_complete_looking_label
+    test_single_written_version_and_immutable_readback
+    test_weekly_revision_tamper_and_cutoff
+
+tests/test_research_register.py
+    test_assessed_overflow_keeps_the_same_top_five
+    test_attachment_cannot_be_closed_from_procedural_metadata[False-False]
+    test_attachment_cannot_be_closed_from_procedural_metadata[True-True]
+    test_bse_only_rejects_collision_with_nse_access_map
+    test_conflicting_permissions_make_the_record_ineligible
+    test_read_body_beats_procedural_label
+    test_research_does_not_fill_slots_or_create_rejections
+    test_review_alone_never_clears_unknown_access
+    test_text_only_procedural_notice_stays_routine
+    test_untyped_publication_flag_is_invalid[0]
+    test_untyped_publication_flag_is_invalid[1]
+    test_untyped_publication_flag_is_invalid[None]
+    test_untyped_publication_flag_is_invalid[True]
+    test_untyped_publication_flag_is_invalid[false]
+
+tests/test_research_workflow.py::ArchiveTests
+    test_receipt_only
+    test_short_or_partial
+
+tests/test_research_workflow.py::LedgerTests
+    test_ambiguous_records
+    test_bounded_routine
+    test_missing_evidence
+    test_no_trading
+    test_stale_source
+
+tests/test_research_workflow.py::PriceCoverageTests
+    test_counter_is_not_a_measurement
+    test_missing_baseline
+    test_one_sided_source
+    test_price_can_advance_alone
+    test_unmatched_primary
+
+tests/test_review_contract.py::TestReviewContract
+    test_binding_is_mandatory
+    test_conflicting_identity
+    test_empty_history_sync_can_never_publish_a_partial_set
+    test_market_holiday_followed_by_weekend
+    test_preserve_every_warning_and_event
+    test_publisher_to_portable_reader
+    test_reject_duplicate_field
+    test_truncated_source_fails_without_original
+    test_weekend_is_only_price_context
+    test_wrong_version_or_substitution
+
+tests/test_review_followup.py::FollowUpTest
+    test_absent_price_and_duplicate
+    test_adjustment_and_bar_must_match
+    test_cross_listing_no_double_count_or_grant
+    test_cross_venue_and_mixed_date_holds
+    test_independent_holds_and_prior_dispositions
+    test_leads_are_only_new_exact_unique_and_observed
+    test_reject_conflict
+    test_reject_digest
+    test_reject_duplicate
+    test_reject_late
+    test_reject_naive
+    test_reject_quantity
+    test_reject_scope
+    test_same_name_is_not_settlement_evidence
+
+tests/test_review_recovery.py::ReviewTests
+    test_ambiguous_write_with_commit
+    test_bad_hash_stops_handoff
+    test_conflicting_revision_or_run_same_slot
+    test_dependency_preflight
+    test_duplicate_workers_and_restart
+    test_forbidden_no_retry
+    test_interrupted_reasoning_holds_on_restart
+    test_one_extra_read_across_restarts_and_no_timeout_parameter
+    test_only_render_recovers
+    test_persistent_render_failure
+    test_readback_mismatch_stops_pdf
+    test_remote_conflict_before_review
+    test_reservation_is_bound_and_unique
+    test_reserved_drive_slot
+    test_session_validation_adapter
+    test_transient_service_error
+    test_unknown_upload_no_second_write
+
+tests/test_review_register.py
+    test_alias_cannot_suppress_another_notice
+    test_corrupt_parent_cannot_carry
+    test_link_does_not_erase_or_merge_events
+    test_missing_or_duplicate_holds_register
+    test_missing_or_rejected_carries_only_verified_parent[args0]
+    test_missing_or_rejected_carries_only_verified_parent[args1]
+    test_missing_or_rejected_carries_only_verified_parent[args2]
+    test_only_generated_observation_time_may_differ
+    test_same_pending_number_changed_source_stays_distinct[attachment]
+    test_same_pending_number_changed_source_stays_distinct[event_summary]
+    test_same_pending_number_changed_source_stays_distinct[lineage_id]
+    test_same_pending_number_changed_source_stays_distinct[public_time]
+    test_same_pending_number_changed_source_stays_distinct[source_record_id]
+    test_unchanged_signals_share_only_one_question
+    test_unchanged_snapshot_is_never_permission[different]
+    test_unchanged_snapshot_is_never_permission[ok]
+    test_unchanged_snapshot_is_never_permission[unknown]
+    test_unresolved_deal_requires_exact_dated_reference
+    test_unresolved_label_does_not_link
+    test_wrong_session_cannot_carry
+
+tests/test_review_storage.py::ArchiveTests
+    test_absent
+    test_ambiguous
+    test_changed_metadata
+    test_read_exact_write_once
+    test_wrong_readback
+
+tests/test_review_storage.py::AuthTests
+    test_refresh_connections_are_independent
+
+tests/test_review_storage.py::DeliveryTests
+    test_after_holiday
+    test_postmarket_continuity
+
+tests/test_review_storage.py::MatchTests
+    test_changed_attachment
+    test_changed_question_needs_original
+    test_different_issuer
+    test_exact_match
+    test_future
+    test_missing_hash
+    test_missing_isin
+    test_pending_or_linked
+
+tests/test_reviewer_input.py::ReviewInputTests
+    test_four_modes_preserve_pending
+    test_mixed_recall
+    test_reject_wrong_mode_revision_date_or_parent
+
+tests/test_route_evidence_windows.py
+    test_bse_receipt_describes_observation_without_certifying_cutoff[2026-12-09T20:56:32+05:30]
+    test_bse_receipt_describes_observation_without_certifying_cutoff[2026-12-10T09:00:00+05:30]
+    test_invalid_later_row_does_not_publish_partial_receipt
+    test_legacy_receipt_without_evidence_cannot_claim_scheduled_window
+    test_preserves_measured_window_and_scope_through_staging
+
+tests/test_route_proofs.py
+    test_after_cutoff_and_unrelated_notice
+    test_complete_routes_and_prior_high
+    test_counts_do_not_override_mismatches
+    test_incomplete_evidence_stays_open[Ownership-1-delivered]
+    test_incomplete_evidence_stays_open[Settlement-0-sale_disclosed]
+    test_incomplete_evidence_stays_open[Settlement-1-delivered]
+    test_independent_gaps
+    test_independent_receipt_closes_only_its_question[Issuer]
+    test_independent_receipt_closes_only_its_question[Ownership]
+    test_independent_receipt_closes_only_its_question[Settlement]
+    test_independent_source_bytes_are_rechecked
+    test_no_market_wide_pass_without_both_venues_and_sources
+    test_real_notice_rows_are_used_even_when_unresolved
+
+tests/test_sector_download_coverage.py
+    test_sector_downloads_count_actual_constituents[200-Symbol,ISIN Code\n-False]
+    test_sector_downloads_count_actual_constituents[200-Symbol,ISIN Code\nALPHA,INEXAMPLE001\n-True]
+    test_sector_downloads_count_actual_constituents[404--False]
+    test_two_sector_files_use_published_index_constituent_links
+
+tests/test_sme_access.py
+    test_bse_classification_intact
+    test_nse_series_legend[BE]
+    test_nse_series_legend[BZ]
+    test_nse_series_legend[EQ]
+    test_nse_series_legend[SM]
+    test_nse_series_legend[ST]
+    test_nse_series_legend[SZ]
+    test_sm_specific_rule_and_suspension_preserved[False]
+    test_sm_specific_rule_and_suspension_preserved[True]
+    test_sm_stage_alone_is_not_gross
+
+tests/test_sme_archive_history.py::ArchiveTests
+    test_ambiguous_file_and_receipt
+    test_bad_hash_is_held_once
+    test_deleted_is_not_evidence
+    test_exact_day_only_once_and_no_staging_writes
+    test_price_exactly_once_and_no_series_join
+    test_provider_failure_budget
+
+tests/test_smoke_adversarial.py
+    test_smoke_quarantined_ohlcv_and_malformed_announcements_fail_closed
+    test_smoke_weekend_and_holiday_fail_closed_in_pipeline_evening
+    test_sunday_filing_reaches_evening_report_without_a_sunday_price_signal
+    test_unassessed_trades_preserve_restrictions_and_do_not_fill_capacity
+
+tests/test_sop_compliance_fixes.py
+    test_2027_official_and_uncovered_year_disclosure
+    test_archive_eod_imports_only_selected_dates_and_reports_partial_dates
+    test_archive_failure_preserves_raw_staging_and_saves_other_run_outputs
+    test_previous_trading_day_skips_weekend_and_holiday
+    test_provisional_calendar_disclosure
+    test_sync_up_preserves_sixty_normal_eod_sessions_and_prunes_other_staging
+
+tests/test_sop_review_continuity.py::TestReview
+    test_held_revision
+    test_loss_or_edited_question_rejected
+    test_no_inherited_clearance
+    test_parent_preserved_even_without_new_items
+    test_partial_on_missing_parent
+    test_price_unverified
+    test_reconcile_distinct_events
+    test_worker_link
+
+tests/test_sop_review_continuity.py::TestSync
+    test_corrupt
+    test_denied
+    test_duplicate
+    test_preflight_and_recovery
+
+tests/test_sop_review_continuity.py::TestTransport
+    test_bound_source_before_text
+    test_preserved_reviews_never_clear_failed_transport
+
+tests/test_stage_ledger.py::StageTests
+    test_clock_and_inflight_supersession
+    test_corruption_and_mismatched_hash_are_rejected
+    test_interruption_and_denial_stop_work
+    test_new_parent_invalidates_entire_chain_even_if_bytes_unchanged
+    test_reopen_and_reuse_exact_only
+
+tests/test_staged_loader.py
+    test_load_staged_session_data_hydrates_universe_context_recall_and_access
+    test_verified_split_basis_reaches_return_and_rvol_baseline
+
+tests/test_staged_loader_morning_union.py
+    test_evening_loader_does_not_union_prior_eod
+    test_morning_loader_unions_prior_evening_eod_and_ignores_future_eod
+    test_morning_loader_with_no_prior_eod_returns_gracefully
+
+tests/test_staging_inventory.py::InventoryTests
+    test_ambiguity_precedes_any_write
+    test_read_failure_never_advances_phase
+    test_reused_object_id_is_not_two_receipts
+    test_sparse_folders_reuse_exact_id_and_hash_only
+
+tests/test_staging_window.py::StagingWindowTests
+    test_corrupt_receipt_blocks_manifests
+    test_denial_stops_before_large_file_and_manifests
+    test_refill_while_slow_write_active_and_hold_barriers
+    test_shared_id_is_not_independent_proof
+    test_uncertain_commit_verified_once_no_second_write
+
+tests/test_stored_pack_order.py::StoredPackOrder
+    test_held_legacy_and_shared_sources_stay_in_place
+    test_live_slots_fixed_and_plan_unchanged
+    test_no_crossing_priorities
+
+tests/test_sync_down_pulls_prior_eod.py
+    test_sync_down_handles_missing_and_partial_eod_gracefully
+    test_sync_down_pulls_only_the_nested_bse_security_master
+    test_sync_down_pulls_prior_eod_files_for_morning
+    test_sync_down_retries_and_raises_fail_closed_on_drive_api_error
+    test_sync_down_skips_eod_pull_when_lookback_is_zero
+
+tests/test_timing_evidence.py
+    test_both_deadlines[run-evening-start2-at2-570]
+    test_both_deadlines[run-evening-start3-at3-870]
+    test_both_deadlines[run-evening-start6-at6-0]
+    test_both_deadlines[run-morning-start0-at0-1770]
+    test_both_deadlines[run-morning-start1-at1-870]
+    test_both_deadlines[run-morning-start4-at4-0]
+    test_both_deadlines[run-morning-start5-at5-0]
+    test_both_deadlines[run-morning-start8-at8-0]
+    test_both_deadlines[run-morning-start9-at9-3510]
+    test_both_deadlines[run-weekly-start7-at7-0]
+    test_manifests_never_outrun_staging[False]
+    test_manifests_never_outrun_staging[True]
+    test_no_worker_after_deadline
+    test_page_warning_never_admits_text
+    test_verified_holiday_parent_preserves_open_only
+
+tests/test_trading_session_price_selection.py
+    test_matching_filename_with_mixed_source_dates_isolated_by_dataset[BSE-ingest-eod-2026-12-11]
+    test_matching_filename_with_mixed_source_dates_isolated_by_dataset[BSE-ingest-morning-2026-12-14]
+    test_matching_filename_with_mixed_source_dates_isolated_by_dataset[NSE-ingest-eod-2026-12-11]
+    test_matching_filename_with_mixed_source_dates_isolated_by_dataset[NSE-ingest-morning-2026-12-14]
+    test_matching_filename_with_mixed_source_dates_isolated_by_dataset[indices-ingest-eod-2026-12-11]
+    test_matching_filename_with_mixed_source_dates_isolated_by_dataset[indices-ingest-morning-2026-12-14]
+    test_monday_digest_uses_calendar_even_when_only_thursday_is_staged[2026-12-14-2026-12-10-2026-12-11-False]
+    test_monday_digest_uses_calendar_even_when_only_thursday_is_staged[2026-12-28-2026-12-24-2026-12-24-True]
+
+tests/test_udiff_row_isolation.py::TestUDiffIsolation
+    test_archive_keeps_originals_and_checks_both_digests
+    test_no_partial_success_for_bad_input_or_empty_intersection
+    test_original_receipts_remain_mandatory
+    test_reject_by_default_and_isolate_only_with_a_sink
+
+tests/test_upstox.py
+    test_ambiguous_directory
+    test_ambiguous_quote[quotes0]
+    test_ambiguous_quote[quotes1]
+    test_bounded_get_and_checkpoint
+    test_evening_signal_comparison
+    test_no_io[bad_checkpoint]
+    test_no_io[held]
+    test_no_io[missing]
+    test_no_io[modified]
+    test_no_io[past]
+    test_quotes[patch0-INVALID_QUOTE]
+    test_quotes[patch1-INVALID_QUOTE]
+    test_quotes[patch2-NO_CURRENT_PRINT]
+    test_quotes[patch3-OUTSIDE_RANGE]
+    test_quotes[patch4-INVALID_QUOTE]
+    test_quotes[patch5-INVALID_QUOTE]
+    test_quotes[patch6-NO_CURRENT_PRINT]
+    test_quotes[patch7-TARGET_PRINT]
+    test_rejected_requests
+    test_stale_quote
+    test_stop_once[error0]
+    test_stop_once[error1]
+    test_stop_once[error2]
+    test_stop_once[error3]
+    test_stop_once[error4]
+    test_stop_once[error5]
+    test_suspended
+    test_unexpected_key
+    test_wrong_listing[exchange_token-999-TOKEN_MISMATCH]
+    test_wrong_listing[instrument_type-ZZ-LISTING_MISMATCH]
+    test_wrong_listing[trading_symbol-OTHER-LISTING_MISMATCH]
+
+tests/test_visible_sources.py
+    test_calendar_does_not_toggle_open_input[False]
+    test_calendar_does_not_toggle_open_input[True]
+    test_funds_are_validated_against_visible_breadth[]
+    test_funds_are_validated_against_visible_breadth[count]
+    test_funds_are_validated_against_visible_breadth[date]
+    test_funds_are_validated_against_visible_breadth[duplicate]
+    test_funds_are_validated_against_visible_breadth[empty]
+    test_funds_are_validated_against_visible_breadth[header]
+    test_funds_are_validated_against_visible_breadth[page]
+    test_isolated_bytes_must_match_watch_and_recorded_receipt
+
+tests/test_weekly_bse_var.py::WeeklyVarTest
+    test_corrupted_member_untrusted_origin_and_failed_download_cannot_advance
+    test_partial_stale_future_mixed_duplicate_or_invalid_groups_cannot_pass
+    test_weekend_uses_last_session_and_tracks_each_original_archive
+
+tests/test_weekly_input_availability.py
+    test_weekly_distinguishes_unavailable_input_from_verified_empty[False-False]
+    test_weekly_distinguishes_unavailable_input_from_verified_empty[False-True]
+    test_weekly_distinguishes_unavailable_input_from_verified_empty[True-False]
+    test_weekly_distinguishes_unavailable_input_from_verified_empty[True-True]
+
+tests/test_weekly_ownership.py
+    test_archive_resume_and_identity
+    test_changed_checkpoint_contents_never_reused
+    test_corruption_and_privacy
+    test_denial_invalid_body_and_time_budget
+    test_memory_guard_commits_partial_and_stops
+    test_missing_weekly_storage_fails_closed
+    test_reserve_stops_new_work_and_keeps_partial_batch
+    test_uncertain_write_does_not_receive_credit_or_duplicate
+    test_wrong_source_and_future_checkpoint
+
+tests/test_weekly_release.py::WeeklyEvidence
+    test_outcome_lacks_original_labels
+    test_timing_not_issuance
+
+tests/test_weekly_release.py::WeeklyPublication
+    test_dated_replay_cannot_replace_a_newer_snapshot
+    test_incomplete_cloud_commit_is_preserved
+    test_weekly_current_handoff_once
+    test_weekly_failed_upstream_preserves_only
+    test_weekly_wrong_date_run_clock_questions
+
+tests/test_withheld_review.py::TestHeld
+    test_exact_archive
+    test_fault_preserved
+    test_invalid
+    test_no_release
+    test_readback

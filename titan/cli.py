@@ -963,6 +963,15 @@ def dispatch(
 
     # Keep the report session fixed. Only a caller-supplied --date overrides exchange date selection.
     session_date = target_date or start_ist.date().isoformat()
+    # Reserve before storage sync, ingestion or any other scheduled work.
+    from titan.pipeline.preliminary import enabled
+    if target_date is None and job in ("run-morning", "run-postmarket", "run-evening") and enabled():
+        from titan.pipeline.stage_ledger import reserve_daily
+        try:
+            reserve_daily(job, start_ist)
+        except Exception as exc:
+            logger.error("TITAN_DAILY_RESERVATION_HELD job=%s reason=%s", job, type(exc).__name__)
+            return 1
     drive_sync: GoogleDriveStateSync | None = None
     gdrive_cfg = GDriveConfig.from_env()
     if gdrive_cfg is not None:
@@ -972,11 +981,24 @@ def dispatch(
         )
         service = build_drive_service(gdrive_cfg)
         drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
+        from titan.pipeline.preliminary import put_once
+        if target_date is None and enabled():
+            from titan.pipeline.execution_identity import startup_record
+            try:
+                record = startup_record(job)
+                if record:
+                    put_once(drive_client, drive_client.ensure_folder("execution_identity"), *record)
+            except Exception as exc:
+                logger.warning("TITAN_EXECUTION_UNVERIFIED reason=%s", type(exc).__name__)
         drive_sync = GoogleDriveStateSync(
             drive_client,
             frozen_dir=DEFAULT_FROZEN_DIR,
             staging_dir=staging_dir,
         )
+        if enabled() and target_date is None:
+            from os import environ
+            # No implicit local ledger on ephemeral Cloud Run filesystems.
+            drive_sync.private_review_ledger = environ.get("TITAN_P0_DURABLE_STAGE_LEDGER")
         pipeline_job = SEQUENTIAL_JOBS[job][1] if job in SEQUENTIAL_JOBS else job
         gate = evaluate_calendar_gate(JOB_TO_MODE[pipeline_job], session_date)
         drive_sync.sync_down(
@@ -1025,7 +1047,7 @@ def dispatch(
                 )
             if ingest_rc != 0:
                 logger.warning(
-                    "Sequential Run '%s': '%s' returned rc=%d; proceeding to '%s' so PRELIMINARY JSON & PDF are still delivered (SOP-04/15).",
+                    "Sequential Run '%s' saw '%s' return rc=%d. Continuing to '%s'. Evidence and delivery remain unconfirmed.",
                     job,
                     ingest_job,
                     ingest_rc,

@@ -479,6 +479,27 @@ def _stage(sync, job, staging, day, started, concurrent_capture, partial=None):
     return before, task
 
 
+def _offer(sync, staged, job, staging, day, started, scheduled, held, stage):
+    from titan.pipeline.preliminary import enabled
+    if not (enabled() and scheduled is True and held and staged and staging is not None
+            and job in ("run-morning","run-evening","run-postmarket")):
+        return
+    log = logging.getLogger(__name__)
+    try:
+        from titan.pipeline.publication_sync import publish_preliminary
+        ref = publish_preliminary(sync, staged, job, staging, day, started, held, stage)
+        # The reference is returned only after index readback. Its hash needs separate delivery.
+        from titan.pipeline.preliminary import encode, sha
+        pin = encode(ref)
+        sync.private_review_reference = ref
+        log.info("TITAN_PRIVATE_PRELIMINARY run=%s pin_sha256=%s",
+                 ref["slot"]["run"], sha(pin))
+        return ref
+    except Exception as exc:
+        # Preserve the original error. Refusing a subset must never convert it to success.
+        log.warning("TITAN_PRIVATE_WITHHELD stage=%s reason=%s",stage,type(exc).__name__)
+
+
 def release(sync, job, staging, day, started, scheduled, ok, trading):
     """The CLI stages once, runs at most one worker, then explicitly releases the review."""
     pm = job == "run-postmarket" and scheduled and trading is True and staging is not None
@@ -488,12 +509,34 @@ def release(sync, job, staging, day, started, scheduled, ok, trading):
         partial = partial_receipt(staging, day, started)
     concurrent_capture = bool((ok or partial) and pm and (staging / "ingest-postmarket" / day /
                               "bse_postmarket_snapshots" / "announcements" / "manifest.json").is_file())
+    from titan.pipeline.preliminary import enabled
+    if pm and scheduled is True and ok is False and partial is None and enabled():
+        # This child has its own one-shot reservation, verified pages and Drive client.
+        # A missing morning publication cannot suppress work on current observations.
+        from concurrent.futures import ThreadPoolExecutor
+        from titan.ingest.postmarket_filings import scheduled_observations
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            observed_task = pool.submit(scheduled_observations, staging, day, started)
+            try:
+                overlap = _stage(sync, job, staging, day, started, False, None)
+                return _finish_release(sync, job, staging, day, started, scheduled, ok, trading, pm, overlap)
+            finally:
+                try:
+                    status = observed_task.result()
+                    logging.getLogger(__name__).info("TITAN_PM_OBSERVED status=%s", status)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("TITAN_PM_OBSERVED_HELD reason=%s", type(exc).__name__)
     overlap = _stage(sync, job, staging, day, started, concurrent_capture, partial)
+    return _finish_release(sync, job, staging, day, started, scheduled, ok, trading, pm, overlap)
+
+
+def _finish_release(sync, job, staging, day, started, scheduled, ok, trading, pm, overlap):
     from titan.pipeline.withheld_review import preserve
     staged = getattr(sync, "_daily_snapshot", None)
     if not ok:
         with _phase(job, "preserve_upstream"):
             held = preserve(sync, staged, job, day, started, scheduled, "UPSTREAM")
+        _offer(sync, staged, job, staging, day, started, scheduled, held, "UPSTREAM")
         if overlap is not None:
             # Recovery can retain original bytes only. The dispatch still returns failure.
             before, task = overlap
@@ -535,7 +578,9 @@ def release(sync, job, staging, day, started, scheduled, ok, trading):
             sync.publish_daily((started, scheduled, ok))
     except Exception:
         with _phase(job, "preserve_failure"):
-            preserve(sync, staged, job, day, started, scheduled, stage)
+            held = preserve(sync, staged, job, day, started, scheduled, stage)
+        if stage == "FILING":
+            _offer(sync, staged, job, staging, day, started, scheduled, held, stage)
         raise
 
 

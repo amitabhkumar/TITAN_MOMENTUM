@@ -29,7 +29,7 @@ def _time(value):
     return when.astimezone(IST)
 
 
-def _review(doc, folder):
+def _review(doc, folder, *, inventory=False):
     from titan.ingest.partial_announcements import read_partial
 
     run = doc["run_metadata"]
@@ -103,6 +103,26 @@ def _review(doc, folder):
                   unobserved_positions=result["unobserved_positions"],
                   columns=["NEWSID", "SCRIP_CD", "DissemDT_IST", "source_index", "question_index"],
                   sources=list(sources.values()), questions=list(questions), rows=rows)
+    if inventory:
+        # Reuse the exact verified pages. No truncation and no second exchange request.
+        require(not result["quarantined"])
+        records = []
+        for values, original in zip(rows, result["rows"], strict=True):
+            nid, code, public, index, question = values
+            when = datetime.fromisoformat(public)
+            if when.utcoffset() is None:
+                when = when.replace(tzinfo=IST)
+            records.append(dict(news_id=nid.lower(), code=code, issuer=original["SLONGNAME"],
+                                public_ist=when.astimezone(IST).isoformat(),
+                                subject_sha256=sha256(original["NEWSSUB"].strip().encode()).hexdigest(),
+                                file_name=original.get("ATTACHMENTNAME") or "", source_index=index,
+                                question=detail["questions"][question]))
+        return dict(session=day, mode=mode, target=doc["handoff"]["target"], run_id=run["run_id"],
+                    observed=detail["observed_at"], cutoff=run["cutoff_time_ist"],
+                    manifest_sha256=child_hash, peak=detail["reported_peak"],
+                    positions_unobserved=detail["unobserved_positions"], sources=detail["sources"],
+                    rows=records, current_frozen_count=len(doc["triage_summary"]["pending_items"]),
+                    queue_sha256=doc["handoff"]["queue_sha256"])
     if len(json.dumps(detail, indent=2, ensure_ascii=True).encode()) > _LIMIT:
         return dict(item, detail="MANIFEST_ONLY", reason="Full list exceeds review size limit")
     return detail

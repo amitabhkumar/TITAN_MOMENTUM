@@ -7,6 +7,9 @@ from pathlib import Path
 from titan.common.calendar_gate import IST, MODE_CUTOFF_TIMES, next_trading_day
 from titan.pipeline.handoff import DISCOVERY, VERSION, checks, fingerprint
 from titan.pipeline.queue_integrity import inventory, object_pairs, reconcile_saved
+from titan.pipeline.scheduled_reader import (
+    read_indexed_slot, read_preliminary, read_private_slot, research_summary,
+)
 from titan.schemas.sop_v3_models import RunMode, SOP_VERSION_LOCK
 
 
