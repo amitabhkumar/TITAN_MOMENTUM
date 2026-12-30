@@ -311,3 +311,87 @@ def load(client, cutoff, *, prior_folder=None, current=()):
     except Exception as exc:
         return dict(status="HELD", reason=type(exc).__name__, forecast_credit=False,
                     trade_clearance=False, scope=SCOPE)
+
+
+def _book_summary(item, position, observed):
+    """Reference an already verified book. Never reclassify an item here."""
+    check(item["scope"] == SCOPE and item["published_parent"] is item["trade_clearance"]
+          is item["forecast_credit"] is False)
+    check(stamp(item["recorded"]) <= stamp(item["available"]) <= observed)
+    check(all(re.fullmatch(HASH, item[k]) for k in ("parent_sha256", "queue_sha256", "sha256")))
+    counts = item["counts"]
+    check(isinstance(counts, dict) and set(counts) <= {"Routine", "Assessed", "Pending"}
+          and all(type(n) is int and n >= 0 for n in counts.values()))
+    questions = item["open_items"]
+    check(isinstance(questions, list) and counts.get("Pending", 0) == len(questions)
+          == len({q["decision_id"] for q in questions}))
+    follow = item["follow_up"]
+    check(follow["scope"] == SCOPE and follow["trade_clearance"] is follow["forecast_credit"]
+          is follow["updates_original"] is False)
+    path = f"/late_research/records/{position}"
+    return dict(parent=item["parent"], frozen_pending=sum(counts.values()),
+                assessed=counts.get("Assessed", 0), routine=counts.get("Routine", 0),
+                still_pending=len(questions), recorded=item["recorded"], available=item["available"],
+                book_sha256=item["sha256"], parent_sha256=item["parent_sha256"],
+                queue_sha256=item["queue_sha256"], open_questions=path + "/open_items",
+                warnings=path + "/follow_up/reviewed_with_warnings",
+                legacy=path + "/follow_up/legacy_open", legacy_open=len(follow["legacy_open"]))
+
+
+def attach_history_summary(doc):
+    """Bounded navigation aid in the sealed digest. It is never a publication receipt."""
+    late = doc.get("late_research")
+    prior = doc.get("postmarket_continuity") or {}
+    if late is None and "frozen_only_pending" not in prior:
+        return
+    key = "historical_research_summary"
+    base = dict(scope=SCOPE, trade_clearance=False, forecast_credit=False, decisions_issued=0,
+                grants_publication=False, coverage_complete=False,
+                current_questions="/triage_summary/pending_items", history="/late_research/records",
+                instruction="Use the dated books separately. Counts overlap and can change. "
+                            "Zero current questions does not clear history or prove source coverage. "
+                            "Recheck pending items, warnings, amendments and access against original evidence.")
+    try:
+        run = doc["run_metadata"]
+        current = doc["triage_summary"]
+        size = current["accounting"]["pending_items"]
+        check(type(size) is int and size == len(current["pending_items"]))
+        result = dict(base, current_pending=size, run_id=run["run_id"], books=[])
+        if prior:
+            result["morning_parent"] = prior["status"]
+            result["morning_worker"] = prior["worker"]["status"]
+        if "frozen_only_pending" in prior:
+            rows = prior["frozen_only_pending"]
+            check(run["mode"] == "POST_MARKET_REVIEW" and prior["status"] == "PARENT_UNVERIFIED"
+                  and isinstance(rows, list) and re.fullmatch(HASH, prior["frozen_only_sha256"]))
+            result["separate_morning_inventory"] = dict(
+                path="/postmarket_continuity/frozen_only_pending", count=len(rows),
+                parent_sha256=prior["frozen_only_sha256"], queue_sha256=binding(rows),
+                included_in_current=False, matched_book=None)
+        if late is None:
+            result["status"] = "NO_HISTORY_LOADED"
+        else:
+            check(late["scope"] == SCOPE and late["trade_clearance"] is late["forecast_credit"] is False)
+            result["status"] = late["status"]
+            check(late["status"] in ("HELD", "VERIFIED_HISTORY_ONLY"))
+            if late["status"] == "VERIFIED_HISTORY_ONLY":
+                observed = stamp(run["source_coverage"]["observed_at"])
+                check(observed <= stamp(run["cutoff_time_ist"]))
+                result["observed_at"] = observed.isoformat()
+                books = late["records"]
+                check(isinstance(books, list) and books and len({v["parent"] for v in books}) == len(books))
+                anchor = result.get("separate_morning_inventory")
+                for pos, item in enumerate(books):
+                    book = _book_summary(item, pos, observed)
+                    if anchor and book["parent_sha256"] == anchor["parent_sha256"]:
+                        check(book["queue_sha256"] == anchor["queue_sha256"]
+                              and book["frozen_pending"] == anchor["count"] and anchor["matched_book"] is None)
+                        anchor["matched_book"] = f"/late_research/records/{pos}"
+                    result["books"].append(book)
+        # Never truncate a book to fit this optional display. The full records
+        # and the publication checks retain their existing independent limits.
+        if len(json.dumps(result, ensure_ascii=False).encode()) > 6144:
+            result = dict(base, status="SEE_FULL_RECORDS")
+        doc[key] = result
+    except (AttributeError, KeyError, ValueError, TypeError, OverflowError, RecursionError):
+        doc[key] = dict(base, status="SUMMARY_HELD")

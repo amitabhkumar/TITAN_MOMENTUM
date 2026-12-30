@@ -496,16 +496,54 @@ def attention(directory, day):
     return Watch({k: next(iter(v)) for k, v in seen.items() if len(v) == 1}, history)
 
 
+def _watch_class(item, watch):
+    if not watch or item["code"] not in watch:
+        return 2
+    relevant = re.search(r"29\s*\(2\)|sast|acquisition|disposal|settlement|clarif|"
+                         r"corrigendum|transcript|revis|insider trading", item.get("subject", ""), re.I)
+    return 0 if relevant else 1
+
+
 def prioritized(items, watch):
     """Only change retrieval order, retaining all pending tasks and their original tiers."""
-    def order(item):
-        if item["code"] not in watch:
-            return 2
-        relevant = re.search(r"29\s*\(2\)|sast|acquisition|disposal|settlement|clarif|"
-                             r"corrigendum|transcript|revis|insider trading", item.get("subject", ""), re.I)
-        return 0 if relevant else 1
-    return sorted(items, key=order)
+    return sorted(items, key=lambda item: _watch_class(item, watch))
 
+
+def _group_stored(items, watch, originals, reused):
+    """Keep every live request in its slot. Group stored originals inside equal priorities.
+
+    The index only supplies a locality hint. The regular reader still authenticates
+    each archive, source page and original before use. Never move a shared URL,
+    unresolved entry, conflicting key or discovery awaiting a later lookup.
+    """
+    index = getattr(originals, "by_key", None)
+    supplement = getattr(originals, "supplement", None)
+    if not isinstance(index, dict) or supplement is None:
+        return items
+    count = Counter(item["url"] for item in items)
+    groups = defaultdict(list)
+    for position, item in enumerate(items):
+        key = request_key(item)
+        entry = index.get(key)
+        if (not isinstance(entry, tuple) or len(entry) != 4 or key in supplement.bad
+                or key in supplement.legacy or item["url"] in reused or count[item["url"]] != 1):
+            continue
+        link, file, proof, _ = entry
+        if (not link["details"]["prior"] or link["row"]["url"] != item["url"]
+                or file["id"] != proof["id"] or supplement.urls.get(item["url"]) != key):
+            continue
+        group = (_watch_class(item, watch), item["tier"])
+        groups[group].append((position, file["id"]))
+    ordered = list(items)
+    for slots in groups.values():
+        # First pack encountered wins. Preserve original order within that pack.
+        sequence = {}
+        for _, fid in slots:
+            sequence.setdefault(fid, len(sequence))
+        grouped = sorted(slots, key=lambda slot: sequence[slot[1]])
+        for (dst, _), (src, _) in zip(slots, grouped):
+            ordered[dst] = items[src]
+    return ordered
 
 
 def _reserve(worst, real):
@@ -613,7 +651,7 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
     timers = Counter()
     outstanding = {request_key(r):r["news"] for r in eligible}
     worst = 0
-    for item in eligible:
+    for item in _group_stored(eligible, watch, getattr(archive, "recovered", None), reusable_urls):
         tick = time.monotonic()
         if collect is None or tick + _reserve(worst, isinstance(archive, Archive)) >= deadline:
             failure = "Budget"
