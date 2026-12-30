@@ -1,4 +1,4 @@
-"""Read-only evidence from a completed traversal with unresolved count changes.
+"""Read-only evidence from an observed traversal with unresolved count changes.
 
 A failed capture can establish individual observations. It can never establish
 the absence of a filing, advance a watermark or authorize a publication.
@@ -15,7 +15,9 @@ from titan.pipeline.review_contract import IST, parse
 
 _UI = "https://www.bseindia.com/corporates/ann.html"
 _ENDPOINT = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+_CROSSOVER = "ValueError: Unbounded or unverified announcement ROWCNT"
 _ERRORS = {
+    _CROSSOVER,
     "ValueError: Unobserved announcement position",
     "ValueError: Unconfirmed announcement pivot or final total",
     "ValueError: Uncorroborated announcement return",
@@ -45,6 +47,28 @@ def _bytes(path, ref=None):
     return b
 
 
+def _shape(group, error):
+    """Accept an interrupted return only at a verified one-page upward crossing.
+
+    Keep the original turn and sequence. The last count sizes diagnostics only.
+    Each receipt and its underlying body are checked independently below.
+    """
+    requests, total = group["requests"], group["expected_rows"]
+    _check(type(total) is int and 0 < total <= 50_000)
+    pages = (total + 49) // 50
+    if error != _CROSSOVER:
+        _check(pages >= 2 and len(requests) == 2 * pages - 1)
+        return pages, total
+    _check(pages >= 3 and pages < len(requests) <= 2 * pages - 1
+           and group["first_page_rows"] == 50)
+    counts = [r["official_rows"] for r in requests]
+    _check(all(type(n) is int and 0 < n <= 50_000 for n in counts)
+           and all((n + 49) // 50 == pages for n in counts[:-1])
+           and max(counts[:-1]) == total and (counts[-1] + 49) // 50 == pages + 1
+           and counts[-1] - min(counts) < 50)
+    return pages, counts[-1]
+
+
 def _read(folder, day, cutoff):
     _check(not folder.is_symlink() and day == date.fromisoformat(day).isoformat())
     raw = _bytes(folder / "manifest.json")
@@ -61,10 +85,8 @@ def _read(folder, day, cutoff):
     _check(daily[-1]["date"] == day and len({d["date"] for d in daily}) == len(daily)
            and all(d["date"] < day and d["status"] == "VALIDATED_DATED_RECORDS" for d in daily[:-1]))
     group = daily[-1]
-    requests, total = group["requests"], group["expected_rows"]
-    _check(type(total) is int and 0 < total <= 50_000)
-    pages = (total + 49) // 50
-    _check(pages >= 2 and len(requests) == 2 * pages - 1)
+    requests = group["requests"]
+    pages, total = _shape(group, m["error"])
     responses = defaultdict(list)
     for response in m["responses"]:
         _check(response["http_status"] == 200)
@@ -95,7 +117,8 @@ def _read(folder, day, cutoff):
         data = parse(_bytes(folder / (name + ".json"), rec))
         [counter] = data["Table1"]
         count = rec["official_rows"]
-        _check(type(count) is int and 0 < count <= total and (count + 49) // 50 == pages
+        expected_pages = pages + int(m["error"] == _CROSSOVER and i == len(requests) - 1)
+        _check(type(count) is int and 0 < count <= total and (count + 49) // 50 == expected_pages
                and str(counter["ROWCNT"]) == str(count) and isinstance(data["Table"], list)
                and len(data["Table"]) == min(50, count - 50 * (n - 1)))
         counts.append(count)
@@ -132,7 +155,8 @@ def _read(folder, day, cutoff):
                 quarantined=held, rows=[rows[k] for k in accepted],
                 retrieved_at={rows[k]["NEWSID"]: first[k] for k in accepted},
                 page_hash={rows[k]["NEWSID"]: hashes[k] for k in accepted},
-                publishable=False, forecast_credit=False, trade_clearance=False, watermark_advance=False)
+                publishable=False, forecast_credit=False, trade_clearance=False, watermark_advance=False,
+                coverage_complete=False)
 
 
 def read_partial(folder: Path, day: str, cutoff: datetime) -> dict:

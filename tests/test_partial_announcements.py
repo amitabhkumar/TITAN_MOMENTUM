@@ -119,3 +119,72 @@ class PartialAnnouncements(TestCase):
         self.requests.pop()
         with self.assertRaises(ValueError):
             self.read()
+
+    def crossing(self):
+        self.requests.clear()
+        self.m["responses"].clear()
+        self.m["error"] = "ValueError: Unbounded or unverified announcement ROWCNT"
+        self.m["daily_reconciliation"][0].update(expected_rows=149, first_page_rows=50)
+        for i, (n, count) in enumerate(((1, 148), (2, 149), (3, 149), (2, 151))):
+            backward = i == 3
+            name = DAY + ("_ann_recheck_" if backward else "_ann_page_") + f"{n:03d}"
+            lo = 50 * (n - 1) + 151 - count
+            rows = [dict(NEWSID=f"notice-{j}", SCRIP_CD=123456, NEWSSUB=f"Subject {j}",
+                         NEWS_DT=DAY, DissemDT=(START - timedelta(seconds=j)).replace(tzinfo=None).isoformat())
+                    for j in range(lo + 1, min(lo + 50, 151) + 1)]
+            url = ("https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+                   f"?pageno={n}&strCat=-1&strPrevDate=20250923&strScrip=&strSearch=P"
+                   "&strToDate=20250923&strType=C&subcategory=-1")
+            when = START + timedelta(minutes=i+1)
+            self.requests.append(dict(page_number=n, official_rows=count, backward=backward,
+                                      http_status=200, url=url, retrieved_at=when.isoformat(),
+                                      after_dom=self.save(name + "_after_dom.json", dict(url=UI, text="Observed"))))
+            self.m["responses"].append(dict(url=url, http_status=200, method="GET", content_type="application/json",
+                                            response_observed_at=(when-timedelta(seconds=2)).isoformat(),
+                                            retrieved_at=(when-timedelta(seconds=1)).isoformat()))
+            self.page(i, name + ".json", dict(Table=rows, Table1=[dict(ROWCNT=count)]))
+
+    def test_return_crossing_retains_individual_rows_only(self):
+        self.crossing()
+        out = self.read()
+        self.assertEqual(out["status"], "PARTIAL")
+        self.assertEqual(out["page_counts"], [148, 149, 149, 151])
+        self.assertEqual(out["unobserved_positions"], [1, 2, 3])
+        self.assertEqual(len(out["rows"]), 148)
+        self.assertFalse(any(out[k] for k in ("coverage_complete", "publishable", "forecast_credit",
+                                               "trade_clearance", "watermark_advance")))
+
+    def test_return_crossing_requires_exact_receipts_and_bound(self):
+        self.crossing()
+        group = self.m["daily_reconciliation"][0]
+        last = self.requests[-1]
+        for obj, field, v in (
+            (self.m, "error", "ValueError: Unobserved announcement position"),
+            (group, "expected_rows", 151), (group, "first_page_rows", 49),
+            (last, "official_rows", 149), (last, "official_rows", 152),
+            (last, "official_rows", 199), (last, "official_rows", 201),
+            (last, "page_number", 1), (last, "backward", False),
+            (self.requests[2], "official_rows", 151),
+            (self.m["responses"][-1], "sha256", "a" * 64),
+            (self.m["responses"][-1], "http_status", 429),
+            (last["after_dom"], "bytes", 1),
+        ):
+            old = obj[field]
+            obj[field] = v
+            with self.subTest(field=field, v=v), self.assertRaises(ValueError):
+                self.read()
+            obj[field] = old
+        self.requests.pop()
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_crossing_does_not_promote_changed_facts(self):
+        self.crossing()
+        name = self.requests[-1]["file"]
+        data = json.loads((self.root / name).read_bytes())
+        data["Table"][0]["ATTACHMENTNAME"] = "changed.pdf"
+        self.page(3, name, data)
+        out = self.read()
+        self.assertEqual(out["quarantined"], {"notice-51": "contradictory disclosure"})
+        self.assertNotIn("notice-51", out["retrieved_at"])
+        self.assertEqual(len(out["rows"]), 147)
