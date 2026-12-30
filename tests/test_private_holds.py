@@ -29,7 +29,9 @@ def inventory(item, malformed=False):
     drive = SimpleNamespace(list_files=lambda _: files, download_bytes=lambda _: body)
     folder = dict(name="TITAN_R135_20260703_PRIVATE_MISSING_ONLY_VERIFIED", id="a")
     from titan.ingest.private_holds import Holds
-    return Holds(drive, [folder])
+    # Keep this fixture independent of the deployment's private evidence.
+    with patch("titan.ingest.private_holds.pins", return_value={}):
+        return Holds(drive, [folder])
 
 
 def store():
@@ -72,6 +74,16 @@ class TestPrivateHolds(unittest.TestCase):
         proxy.private_holds = inventory(self.a)
         self.assertTrue(fa._private_hold(proxy, self.a))
         self.assertFalse(fa._private_hold(proxy, self.b))
+
+    def test_pin_alone_blocks_but_cannot_authorize_reuse(self):
+        from titan.ingest.private_holds import Holds
+        trusted = {"originals": {fa.request_key(self.a): {}}}
+        with patch("titan.ingest.private_holds.pins", return_value=trusted):
+            index = Holds(Mock(), [])
+        self.assertTrue(index.blocks(self.a))
+        self.assertFalse(index.permits(self.a))
+        self.assertFalse(index.blocks(self.b))
+        self.assertEqual(index.ready, {})
 
     def test_postmarket_workers(self):
         self.store.private_holds = inventory(self.a)
