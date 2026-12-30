@@ -40,8 +40,13 @@ def _source_matches(day: date, name: str, receipt: dict) -> bool:
     )
 
 
-def identity_master(day: date, archive: bytes, prices: bytes, receipt: dict, completed: datetime) -> bytes:
-    """Join only instruments evidenced independently by both official reports."""
+def identity_master(day: date, archive: bytes, prices: bytes, receipt: dict, completed: datetime,
+                    *, quarantined: dict[tuple[str, str], str] | None = None) -> bytes:
+    """Return exact matches only. Row isolation requires an explicit audit sink.
+
+    File integrity, schema, session, venue, numeric parsing and a nonempty
+    intersection are mandatory even when the caller supports partial coverage.
+    """
     captured = datetime.fromisoformat(receipt["received_at"])
     if captured.utcoffset() is None or not datetime.combine(day, time(15, 30), IST) <= captured <= completed:
         raise ValueError("Invalid historical NSE identity acquisition time")
@@ -58,9 +63,15 @@ def identity_master(day: date, archive: bytes, prices: bytes, receipt: dict, com
             raise ValueError("Invalid NSE identity ZIP member size or encryption")
         raw = z.read(info)
 
-    def rows(data):
-        for record in csv.DictReader(io.StringIO(data.decode("utf-8-sig"))):
-            yield {k.strip(): (v or "").strip() for k, v in record.items() if k is not None}
+    def rows(data, required):
+        reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")), strict=True)
+        fields = [k.strip() for k in reader.fieldnames or ()]
+        if not required.issubset(fields) or len(set(fields)) != len(fields):
+            raise ValueError("Invalid historical NSE CSV header")
+        for record in reader:
+            if None in record or None in record.values():
+                raise ValueError("Malformed historical NSE CSV row")
+            yield {k.strip(): v.strip() for k, v in record.items()}
 
     def number(value):
         try:
@@ -71,9 +82,18 @@ def identity_master(day: date, archive: bytes, prices: bytes, receipt: dict, com
             pass
         raise ValueError("Invalid comparable close or volume")
 
+    held = {}
+
+    def hold(key, reason):
+        if quarantined is None or not all(key):
+            raise ValueError(reason)
+        held.setdefault(key, reason)
+
     identity = {}
     observed = {}
-    for row in rows(raw):
+    by_security = {}
+    for row in rows(raw, {"TradDt", "Sgmt", "Src", "TckrSymb", "SctySrs", "ISIN",
+                          "FinInstrmTp", "FinInstrmNm", "ClsPric", "TtlTradgVol"}):
         if (row["TradDt"], row["Sgmt"], row["Src"]) != (str(day), "CM", "NSE"):
             raise ValueError("Wrong trading date, market or exchange in NSE identity file")
         key = row["TckrSymb"], row["SctySrs"]
@@ -81,25 +101,36 @@ def identity_master(day: date, archive: bytes, prices: bytes, receipt: dict, com
             raise ValueError("Incomplete NSE instrument identity")
         fingerprint = (row["ISIN"], row["FinInstrmTp"])
         if key in observed and observed[key] != fingerprint:
-            raise ValueError(f"Ambiguous NSE identity for {key}")
+            hold(key, f"Ambiguous NSE identity for {key}")
         observed[key] = fingerprint
         if row["FinInstrmTp"] != "STK" or not is_ordinary_equity(exchange="NSE", series=key[1], isin=row["ISIN"]):
             continue
         entry = (row["ISIN"], row["FinInstrmNm"], number(row["ClsPric"]), number(row["TtlTradgVol"]))
         if key in identity and identity[key] != entry:
-            raise ValueError(f"Ambiguous NSE listing {key}")
+            hold(key, f"Ambiguous NSE listing {key}")
+        other = by_security.setdefault((entry[0], key[1]), key)
+        if other != key:
+            for conflict in (other, key):
+                hold(conflict, f"Multiple NSE symbols for one ISIN and series: {conflict}")
         identity[key] = entry
 
     matched = set()
-    for row in rows(prices):
+    for row in rows(prices, {"SYMBOL", "SERIES", "CLOSE_PRICE", "TTL_TRD_QNTY"}):
+        if "DATE1" in row and datetime.strptime(row["DATE1"], "%d-%b-%Y").date() != day:
+            raise ValueError("Wrong trading date in NSE equity-delivery file")
         key = row["SYMBOL"], row["SERIES"]
         if key[1] in NSE_ORDINARY_SERIES and key not in observed:
-            raise ValueError(f"Historical identity file omitted {key}")
+            hold(key, f"Historical identity file omitted {key}")
         if key in identity:
             if identity[key][2:] != (number(row["CLOSE_PRICE"]), number(row["TTL_TRD_QNTY"])):
-                raise ValueError(f"Conflicting close or traded volume for {key}")
+                hold(key, f"Conflicting close or traded volume for {key}")
+            if key in matched:
+                hold(key, f"Duplicate NSE equity-delivery key {key}")
             matched.add(key)
-    if not matched or matched != identity.keys():
+    for key in sorted(identity.keys() - matched):
+        hold(key, f"Missing or incomplete equity-delivery matches for NSE identity file: {key}")
+    matched.difference_update(held)
+    if not matched:
         raise ValueError("Missing or incomplete equity-delivery matches for NSE identity file")
     result = io.StringIO(newline="")
     writer = csv.writer(result)
@@ -107,4 +138,6 @@ def identity_master(day: date, archive: bytes, prices: bytes, receipt: dict, com
     for symbol, series in sorted(matched):
         isin, issuer, _, _ = identity[symbol, series]
         writer.writerow([symbol, series, isin, issuer])
+    if quarantined is not None:
+        quarantined.update(held)
     return result.getvalue().encode()

@@ -136,7 +136,13 @@ def _verified_time(day: date, exchange: str, members: dict[str, bytes]) -> datet
     identity_path = "nse_market_data/" + udiff_name(day)
     if identity_path in members:
         receipt = price_manifest["historical_identity"]
-        identity_master(day, members[identity_path], prices, receipt, price_time)
+        # Preserve the original evidence, including the rejected rows. The
+        # history reader independently repeats this join at its own cutoff.
+        held = {}
+        identity_master(day, members[identity_path], prices, receipt, price_time, quarantined=held)
+        if held:
+            logger.warning("Partial NSE historical identity coverage on %s: %d listing keys held: %s",
+                           day, len(held), sorted(held))
         return price_time
     master_name, ref_name, ingest_name = required[2:]
     reference = _receipt(members[ref_name])

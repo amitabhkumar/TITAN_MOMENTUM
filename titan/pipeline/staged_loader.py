@@ -171,6 +171,17 @@ class StagedSessionData:
             if sym in self.etf_symbols or ("NSE", sym, row.series) in (self.momentum_holds or ()):
                 continue
             isin, issuer_name = sym_to_isin.get(sym, (f"NSE:{sym}", sym))
+            if self.price_basis is not None:
+                checked = self.price_basis.get(("NSE", sym, row.series, row.bar.session_date))
+                if (checked is None or not re.fullmatch(r"INE[A-Z0-9]{8}[0-9]", checked.isin or "")
+                        or checked.isin in seen_isins or (sym in sym_to_isin and checked.isin != isin)):
+                    continue
+                # Dated identity wins over an absent label, never a conflict.
+                # prior() also requires the exact dated close and volume.
+                isin = checked.isin
+                name = self.universe.get_exchange_record(isin, "NSE")
+                if name:
+                    issuer_name = name.security.issuer_name
             if isin.startswith("INF"):
                 continue
             evidence = self.momentum_by_listing.get(("NSE", row.symbol, row.series, isin, row.bar.session_date))
@@ -251,7 +262,12 @@ class StagedSessionData:
             amount = reported.get(key)
             if entry.exchange == "NSE" and amount is not None:
                 listing = self.universe.get_exchange_record(entry.isin, "NSE")
-                if not listing or (listing.security.ticker, listing.security.series) != (entry.ticker, entry.series):
+                dated = (getattr(self, "price_basis", None) or {}).get(
+                    (entry.exchange, entry.ticker, entry.series, entry.signal_bar.session_date))
+                if listing and listing.security.series != entry.series:
+                    amount = None
+                elif ((not listing or listing.security.ticker != entry.ticker)
+                      and (dated is None or dated.isin != entry.isin)):
                     amount = None
             candidates.append(
                 PreCutoffBaselineCandidate(
