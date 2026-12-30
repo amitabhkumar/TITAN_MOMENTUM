@@ -40,9 +40,14 @@ def _lookup(client, folder, name):
     row = client.find_file(folder, name, require_unique=True)
     if row is None:
         return None
-    require(row['name'] == name and row['id'] and row['version']
-            and re.fullmatch('[a-f0-9]{64}', row['sha256Checksum']))
-    return (row['id'], row['sha256Checksum'], str(row['version']), row.get('modifiedTime'))
+    if 'contentRevision' in row:
+        require('version' not in row and row['contentRevision'])
+        marker = ('content-revision', row['contentRevision'], row['size'])
+    else:
+        require(row['version'])
+        marker = ('version', str(row['version']))
+    require(row['name'] == name and row['id'] and re.fullmatch('[a-f0-9]{64}', row['sha256Checksum']))
+    return (row['id'], row['sha256Checksum'], marker, row.get('modifiedTime'))
 
 
 class _Snapshot:

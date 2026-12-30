@@ -17,10 +17,12 @@ LEDGER = 'gs://fixture-sandbox/test/private'
 
 @pytest.fixture
 def env():
-    pin = identity.isolated_scope_sha256(PROJECT, ACCOUNT, ROOT, CONTROL, LEDGER)
+    user, withdrawals = 'fixture-user', 'fixture-withdrawals'
+    pin = identity.isolated_scope_sha256(PROJECT, ACCOUNT, ROOT, CONTROL, LEDGER, user, withdrawals)
     return dict(CLOUD_RUN_JOB=identity.ISOLATED_JOB, CLOUD_RUN_EXECUTION=identity.ISOLATED_JOB+'-abcd2',
                 CLOUD_RUN_TASK_COUNT='1', CLOUD_RUN_TASK_ATTEMPT='0', CLOUD_RUN_TASK_INDEX='0',
                 TITAN_P0_ISOLATED='1', TITAN_P0_PRIVATE_REVIEW='1', TITAN_P0_ISOLATED_SCOPE_SHA256=pin,
+                TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID=user, TITAN_P0_WITHDRAWALS_ID=withdrawals,
                 TITAN_P0_DURABLE_STAGE_LEDGER=LEDGER, TITAN_P0_CONTROL_FOLDER_ID=CONTROL,
                 GDRIVE_ROOT_FOLDER_ID=ROOT, GDRIVE_CLIENT_ID='fixture', GDRIVE_CLIENT_SECRET='fixture',
                 GDRIVE_REFRESH_TOKEN='fixture')

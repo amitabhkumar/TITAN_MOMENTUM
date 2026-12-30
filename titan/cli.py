@@ -939,6 +939,12 @@ def _run_manual_command(
     return 2
 
 
+def _isolated_context(env):
+    from titan.pipeline.execution_identity import ISOLATED_JOB
+    return (env.get("CLOUD_RUN_JOB") == ISOLATED_JOB or env.get("TITAN_P0_ISOLATED", "0") != "0"
+            or "TITAN_P0_ISOLATED_SCOPE_SHA256" in env or "TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID" in env)
+
+
 def dispatch(
     job: str,
     target_date: str | None,
@@ -958,19 +964,28 @@ def dispatch(
     )
 
     from os import environ
-    from titan.pipeline.execution_identity import ISOLATED_JOB, JOBS, require_daily_identity
+    from titan.pipeline.execution_identity import JOBS, require_daily_identity, require_isolated_drive
     from titan.pipeline.preliminary import enabled
-    isolated = (environ.get("CLOUD_RUN_JOB") == ISOLATED_JOB
-                or environ.get("TITAN_P0_ISOLATED", "0") != "0"
-                or "TITAN_P0_ISOLATED_SCOPE_SHA256" in environ)
+    isolated = _isolated_context(environ)
+    cloud = bool(environ.get("CLOUD_RUN_JOB") or environ.get("CLOUD_RUN_EXECUTION"))
+    gdrive_cfg = service = None
     if isolated:
         try:
-            if dry_run or target_date is not None:
-                raise ValueError("Isolation requires the real daily path")
+            if dry_run or target_date is not None or job != "run-evening":
+                raise ValueError("Isolation requires the real evening path")
             require_daily_identity(job, environ)
-        except (ValueError, TypeError, KeyError):
+            gdrive_cfg = GDriveConfig.from_env()
+            if not gdrive_cfg:
+                raise ValueError("Missing isolated credentials")
+            service = build_drive_service(gdrive_cfg)
+            require_isolated_drive(service, environ)
+        except Exception:
             logger.error("TITAN_ISOLATION_HELD")
             return 1
+    elif cloud and (job not in SEQUENTIAL_JOBS or environ.get("CLOUD_RUN_JOB") != "titan-" + job):
+        # An unrecognized clone may not inherit ordinary Drive writes even with review off.
+        logger.error("TITAN_CLOUD_JOB_MISMATCH")
+        return 1
     if dry_run:
         logger.info("Dry-run verified for job='%s' (%s).", job, VALID_JOBS[job])
         return 0
@@ -981,20 +996,24 @@ def dispatch(
     if target_date is None and job in JOBS and enabled():
         from titan.pipeline.stage_ledger import reserve_daily
         try:
-            if environ.get("CLOUD_RUN_JOB") or environ.get("CLOUD_RUN_EXECUTION"):
+            if cloud:
                 from titan.pipeline.review_delivery import control_folder
                 control_folder(environ)
-                if GDriveConfig.from_env() is None:
+                if gdrive_cfg is None:
+                    gdrive_cfg = GDriveConfig.from_env()
+                if gdrive_cfg is None:
                     raise ValueError("Missing private delivery storage")
             reserve_daily(job, start_ist)
         except Exception as exc:
             logger.error("TITAN_DAILY_RESERVATION_HELD job=%s reason=%s", job, type(exc).__name__)
             return 1
     drive_sync: GoogleDriveStateSync | None = None
-    gdrive_cfg = GDriveConfig.from_env()
+    if gdrive_cfg is None:
+        gdrive_cfg = GDriveConfig.from_env()
     if gdrive_cfg is not None:
         logger.info("Google Drive durable storage ACTIVE")
-        service = build_drive_service(gdrive_cfg)
+        if service is None:
+            service = build_drive_service(gdrive_cfg)
         drive_client = GoogleDriveClient(service, gdrive_cfg.root_folder_id)
         from titan.pipeline.preliminary import put_once
         if target_date is None and enabled():
@@ -1178,6 +1197,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     receipt = (args.artifact_basename, args.frozen_sha256, args.response_id, args.transcript)
     if args.job == "acknowledge-pdf":
+        from os import environ
+        if _isolated_context(environ) or environ.get("CLOUD_RUN_JOB") or environ.get("CLOUD_RUN_EXECUTION"):
+            logger.error("TITAN_CLOUD_ACKNOWLEDGEMENT_HELD")
+            return 1
         from titan.render.chat_export import read_posted_response
         from titan.storage.frozen_history import acknowledge_pdf_publication
 

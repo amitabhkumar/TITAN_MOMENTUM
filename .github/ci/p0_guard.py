@@ -23,7 +23,13 @@ def _required():
             or sha256("\n".join(sorted(extra)).encode()).hexdigest() !=
             "06fed9e723a84e5cc78a9306c8f4ec93afafcf46a53d9271279f879f21689d7a"):
         raise pytest.UsageError("Changed P0 delivery and cloud test inventory")
-    return set(nodes).union(extra)
+    preflight = Path(__file__).with_name("p0_preflight.txt").read_text(encoding="utf-8").splitlines()
+    required = set(nodes).union(extra, preflight)
+    if (len(preflight) != 43 or len(required) != 1792
+            or sha256("\n".join(sorted(preflight)).encode()).hexdigest() !=
+            "dc4b0dfc07cc44a382ee88edae05a39f74ba1c8aa046375bb403d913571c38d8"):
+        raise pytest.UsageError("Changed P0 isolation or connector test inventory")
+    return required
 
 
 class Inventory:

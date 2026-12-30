@@ -39,7 +39,7 @@ def _runtime_identity():
     return metadata("project/project-id"), metadata("instance/service-accounts/default/email")
 
 
-def isolated_scope_sha256(project, service_account, root, control, ledger):
+def isolated_scope_sha256(project, service_account, root, control, ledger, permission_id, withdrawals_id):
     """Compute offline from an independently approved, nonproduction deployment plan.
 
     Provision this pin separately. A pin checks the intended resource bindings.
@@ -50,10 +50,12 @@ def isolated_scope_sha256(project, service_account, root, control, ledger):
     _check(re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
            and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]@" + re.escape(project)
                             + r"\.iam\.gserviceaccount\.com", service_account)
-           and all(re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item) for item in (root, control))
-           and root != control)
-    return digest(dict(schema="TITAN_ISOLATED_SCOPE_1", job=ISOLATED_JOB, project=project,
-                       service_account=service_account, root=root, control=control, ledger=ledger))
+           and all(re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item)
+                   for item in (root, control, permission_id, withdrawals_id))
+           and len({root, control, withdrawals_id}) == 3)
+    return digest(dict(schema="TITAN_ISOLATED_SCOPE_2", job=ISOLATED_JOB, project=project,
+                       service_account=service_account, root=root, control=control, ledger=ledger,
+                       permission_id=permission_id, withdrawals_id=withdrawals_id))
 
 
 def require_daily_identity(job, env):
@@ -62,21 +64,47 @@ def require_daily_identity(job, env):
     pin = env.get("TITAN_P0_ISOLATED_SCOPE_SHA256")
     _check(job in JOBS)
     if name != ISOLATED_JOB:
-        _check(name == "titan-" + job and env.get("TITAN_P0_ISOLATED", "0") == "0" and pin is None)
+        _check(name == "titan-" + job and env.get("TITAN_P0_ISOLATED", "0") == "0"
+               and pin is None and "TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID" not in env)
         return
     _check(job == "run-evening" and env.get("TITAN_P0_ISOLATED") == env.get("TITAN_P0_PRIVATE_REVIEW") == "1"
            and pin and re.fullmatch("[a-f0-9]{64}", pin)
            and re.fullmatch(ISOLATED_JOB + r"-[a-z0-9]{1,20}", env.get("CLOUD_RUN_EXECUTION", ""))
            and env.get("CLOUD_RUN_TASK_INDEX") == env.get("CLOUD_RUN_TASK_ATTEMPT") == "0"
            and env.get("CLOUD_RUN_TASK_COUNT") == "1" and not env.get("GOOGLE_APPLICATION_CREDENTIALS")
+           and "TITAN_P0_PARENT_INDEX" not in env and "TITAN_P0_PARENT_INDEX_SHA256" not in env
            and all(env.get(k, "").strip() for k in ("GDRIVE_CLIENT_ID", "GDRIVE_CLIENT_SECRET",
                                                     "GDRIVE_REFRESH_TOKEN", "GDRIVE_ROOT_FOLDER_ID",
+                                                    "TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID",
+                                                    "TITAN_P0_WITHDRAWALS_ID",
                                                     "TITAN_P0_CONTROL_FOLDER_ID", "TITAN_P0_DURABLE_STAGE_LEDGER")))
     project, account = _runtime_identity()
     _check(env.get("GOOGLE_CLOUD_PROJECT", project) == project
            and pin == isolated_scope_sha256(project, account, env["GDRIVE_ROOT_FOLDER_ID"],
                                              env["TITAN_P0_CONTROL_FOLDER_ID"],
-                                             env["TITAN_P0_DURABLE_STAGE_LEDGER"]))
+                                             env["TITAN_P0_DURABLE_STAGE_LEDGER"],
+                                             env["TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID"],
+                                             env["TITAN_P0_WITHDRAWALS_ID"]))
+
+
+def require_isolated_drive(service, env):
+    """Check the actual Drive user and withdrawal file before reserving or writing.
+
+    These two metadata reads bind the OAuth session to the approved plan. They
+    cannot establish that this account lacks access to production resources.
+    """
+    from titan.pipeline.review_delivery import WITHDRAWALS
+    _check(env.get("CLOUD_RUN_JOB") == ISOLATED_JOB)
+    require_daily_identity("run-evening", env)
+    about = service.about().get(fields="user(permissionId)").execute(num_retries=0)
+    _check(isinstance(about, dict) and isinstance(about.get("user"), dict)
+           and about["user"].get("permissionId") == env["TITAN_P0_ISOLATED_DRIVE_PERMISSION_ID"])
+    ident = env["TITAN_P0_WITHDRAWALS_ID"]
+    row = service.files().get(fileId=ident, fields="id,name,mimeType,parents,trashed,shortcutDetails",
+                              supportsAllDrives=True).execute(num_retries=0)
+    _check(isinstance(row, dict) and row.get("id") == ident and row.get("name") == WITHDRAWALS
+           and row.get("trashed") is False and row.get("parents") == [env["TITAN_P0_CONTROL_FOLDER_ID"]]
+           and row.get("mimeType") == "application/json" and "shortcutDetails" not in row)
 
 
 def _time(value):

@@ -16,10 +16,37 @@ from titan.pipeline.review_delivery import read_delivery
 from titan.pipeline.scheduled_reader import _TIMES, _pickup_claims
 
 
+REVISION_PROFILE = 'connector-current-revision-v1'
+
+
+def _revision_entry(match):
+    """Bind normalized connector metadata to the current *content* revision.
+
+    Drive revisions and the API file version counter have different semantics.
+    The trusted bindings must explicitly select this profile. Never infer it
+    from a missing version or substitute a revision selected by list order.
+    """
+    meta, history = match['metadata'], match['history']
+    ident, revision = meta['id'], history['currentRevisionId']
+    require(history['fileId'] == ident and isinstance(revision, str) and revision.strip()
+            and meta['file_or_folder'] == 'file' and meta['mime_type'] == 'application/json'
+            and not meta.get('shortcut_target_id') and meta.get('trashed', False) is False)
+    current, = [r for r in history['revisions'] if r['id'] == revision]
+    require(current['mimeType'] == meta['mime_type'] and meta['size'] == current['size']
+            and isinstance(meta['size'], str) and meta['size'].isdecimal() and int(meta['size']) > 0
+            and current['modifiedTime'] == meta['modified_time']
+            and datetime.fromisoformat(meta['modified_time']).utcoffset() is not None)
+    return dict(id=ident, name=meta['title'], parents=meta['parent_ids'],
+                sha256Checksum=meta['sha256_checksum'], modifiedTime=meta['modified_time'],
+                contentRevision=revision, size=int(meta['size']))
+
+
 class _Export:
     """Every lookup, including an absent ordinary receipt, must be explicit."""
-    def __init__(self, root):
+    def __init__(self, root, profile='drive-version'):
+        require(profile in ('drive-version', REVISION_PROFILE))
         self.root = root
+        self.sizes = {}
         self.tables = []
         self.calls = set()
         for phase in ('before', 'after'):
@@ -32,6 +59,12 @@ class _Export:
                 require(isinstance(hits, list) and len(hits) <= 1)
                 entry = hits[0] if hits else None
                 if hits:
+                    if profile == REVISION_PROFILE:
+                        entry = _revision_entry(entry)
+                        ident = entry['id']
+                        require(self.sizes.setdefault(ident, entry['size']) == entry['size'])
+                    else:
+                        require(entry['version'] and 'contentRevision' not in entry)
                     require(entry['name'] == row['name'] and entry['parents'] == [row['folder']]
                             and re.fullmatch(r'[A-Za-z0-9_-]{1,200}', entry['id'])
                             and entry['modifiedTime'] and entry['sha256Checksum'])
@@ -49,14 +82,17 @@ class _Export:
         require(re.fullmatch(r'[A-Za-z0-9_-]{1,200}', ident))
         source = self.root / 'objects' / ident
         require(not source.is_symlink() and not source.parent.is_symlink())
-        return source.read_bytes()
+        raw = source.read_bytes()
+        require(ident not in self.sizes or len(raw) == self.sizes[ident])
+        return raw
 
 
 def read_export(root, *, bindings, bindings_sha256, mode, target, as_of):
     try:
         require(sha(bindings) == bindings_sha256)
         config = parse(bindings)
-        return read_delivery(_Export(Path(root)), folders=config['folders'],
+        client = _Export(Path(root), config.get('metadata_profile', 'drive-version'))
+        return read_delivery(client, folders=config['folders'],
                              withdrawals_id=config['withdrawals_id'], mode=mode, target=target, as_of=as_of)
     except (OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
         return dict(status='REJECTED', claims=_pickup_claims(), worker=dict(status='NOT_CHECKED'), **FLAGS)
