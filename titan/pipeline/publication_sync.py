@@ -164,7 +164,10 @@ def publish_preliminary(sync, staged, job, staging, day, started, held, stage, *
     from titan.pipeline.research_handoff import attach_parents
     from titan.pipeline.filing_subset import enrich
     attach_parents(packet, sync.client)
-    enrich(packet, doc, sync.client, clock=clock, staging=staging, started=started)
+    enrich(packet, doc, sync.client, clock=clock, staging=staging, started=started,
+           source_sha=private.sha(raw[NAMES[1]]))
+    from titan.pipeline.scan_checklist import attach
+    attach(packet, doc, staging=staging, started=started)
     ref = private.checkpointed_commit(sync.client, packet, clock=clock, with_index=True,
                                       ledger_path=getattr(sync, "private_review_ledger", None))
     control = getattr(sync, 'private_review_control', None)

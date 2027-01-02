@@ -22,8 +22,8 @@ def positive(x):
     return value
 
 
-def signal_review(q, signal, session, observed, benchmark, context=None):
-    """Recheck price, participation, trigger and comparison. Each output is research only."""
+def _observation(q, signal, session, observed):
+    """Shared identity, clock, history and trigger guards for either evidence state."""
     v = signal["evidence"]
     ident = signal["signal_id"]
     security = q["security"]
@@ -38,9 +38,7 @@ def signal_review(q, signal, session, observed, benchmark, context=None):
     close, last = positive(v["close"]), positive(v["previous_close"])
     move = 100 * (close / last - 1)
     vol, rv = positive(v["volume"]), positive(v["rvol20"])
-    require(benchmark["price_session_date"] == session and v["rvol20_status"] == "Available",
-            "Benchmark date or volume reference held")
-    broad = number(benchmark["change_pct"])
+    require(v["rvol20_status"] == "Available", "Volume reference held")
     structure, directions, tests = [], set(), []
     tags = signal["triggers"]
     require(tags and len(tags) == len(set(tags)), "Trigger list invalid")
@@ -72,6 +70,15 @@ def signal_review(q, signal, session, observed, benchmark, context=None):
         else:
             raise ValueError("Unrecognized trigger")
     require(len(directions) <= 1, "Conflicting levels")
+    return v, ident, close, last, move, vol, rv, structure, directions, tests, tags
+
+
+def signal_review(q, signal, session, observed, benchmark, context=None):
+    """A completed technical assessment still requires the dated benchmark."""
+    v, ident, close, last, move, vol, rv, structure, directions, tests, tags = _observation(
+        q, signal, session, observed)
+    require(benchmark["price_session_date"] == session, "Benchmark date held")
+    broad = number(benchmark["change_pct"])
     bias = next(iter(directions), 0)
     evidence = {"close": close, "previous_close": last, "change_pct": move, "volume": vol,
                 "rvol20": rv, "vs_nifty50_pp": move - broad, "session": session,
@@ -159,6 +166,72 @@ def signal_review(q, signal, session, observed, benchmark, context=None):
                 access="Unknown", forecast_credit=False, trade_clearance=False)
 
 
+BENCHMARK_GAP = "Missing NIFTY 50 for the signal session. Relative strength and continuation unassessed."
+
+
+def local_observation(q, signal, session, observed):
+    """Recover reproducible, instrument-only facts. Never synthesize an index return."""
+    v, _, close, last, move, vol, rv, facts, _, _, tags = _observation(q, signal, session, observed)
+    require(all(type(v[k]) in (int, float) for k in ("close", "previous_close", "volume", "rvol20"))
+            and type(v["prior_sessions"]) is int and isinstance(tags, list)
+            and isfinite(move), "Invalid price component")
+    return dict(scope="PRICE_ONLY", session=session, observed=observed, close=close,
+                previous_close=last, change_pct=move, volume=vol, rvol20=rv,
+                triggers=list(tags), facts=". ".join(facts), benchmark=None,
+                relative_return_pp=None, assessment_complete=False, trade_clearance=False,
+                forecast_credit=False, access="Unknown")
+
+
+def missing_benchmark(doc):
+    # Absent is not the same as present but stale, invalid, or contradictory.
+    market = doc.get("market_context")
+    indices = market.get("indices_snapshot") if isinstance(market, dict) else None
+    return isinstance(indices, dict) and "NIFTY 50" not in indices
+
+
+def checked_book(scan):
+    """Seal the components once per scan, outside the per-observation loop."""
+    from titan.pipeline.window_evidence import seal
+    try:
+        checks = scan["validation"]["route_checks"]
+        return seal(checks["session"], checks["fingerprint"], checks["components"]) == checks["components_sha256"]
+    except (TypeError, KeyError, ValueError, OverflowError):
+        return False
+
+
+def checked_local(q, signal, scan):
+    """Only project a held signal when its checked price components agree."""
+    v = signal["evidence"]
+    basis = local_observation(q, signal, scan["signal_session"], scan["observed_at"])
+    val = scan["validation"]
+    key = "/".join(v[k] for k in ("exchange", "ticker", "series", "isin"))
+    checks = val["route_checks"]
+    require(val["status"] in ("Partial", "Verified", "Complete", "Matched") and key not in val["held"]
+            and checks["status"] == "Measured" and checks["session"] == val["signal_session"] == basis["session"]
+            and re.fullmatch("[0-9a-f]{64}", checks["fingerprint"]), "Unbound price validation")
+    ref = checks["components"][key]
+
+    def matches(a, b):
+        return (all(type(x) in (int, float) and isfinite(x) and x > 0 for x in (a, b))
+                and round(a, 6) == round(b, 6) and abs(a-b) < 1e-10)
+
+    price = checks["measurements"][key]["1"]
+    require(price["prior_session"] == val["previous_session"] == v["history_end"]
+            and matches(basis["close"], price["close"])
+            and matches(basis["previous_close"], price["prior_close"])
+            and abs(number(price["change_pct"]) - basis["change_pct"]) < 1e-6,
+            "Missing or inconsistent dated price pair")
+    require(matches(basis["rvol20"], ref["rvol20"]), "Participation mismatch")
+    for tag in basis["triggers"]:
+        if tag.startswith("ma50_cross"):
+            require(matches(v["ma50"], ref["ma50"]), "Average mismatch")
+        elif tag.startswith("break"):
+            level = "high" if tag.startswith("breakout") else "low"
+            n = tag[-3:-1]
+            require(matches(v[f"prior_{level}_{n}d"], ref["range"+n][int(level=="high")]), "Range mismatch")
+    return basis
+
+
 def technical_queue(digest, contexts=None):
     """Return a supplemental ledger without mutating the report or treating a counter as evidence."""
     scan = digest.get("momentum_scan") or {}
@@ -170,15 +243,24 @@ def technical_queue(digest, contexts=None):
     seen = Counter(x["signal_id"] for x in obs)
     from titan.pipeline.sector_context import signal_contexts
     supplied = signal_contexts(digest) if contexts is None else {}
+    absent = missing_benchmark(digest)
+    ready = absent and checked_book(scan)
     answers = []
     for q in items:
         key = q["event_id"]
         try:
             require(seen[key] == counts[key] == 1, "Signal ambiguity")
-            answer = signal_review(q, index[key], scan["signal_session"], scan["observed_at"],
-                                   digest["market_context"]["indices_snapshot"]["NIFTY 50"],
-                                   contexts[key] if contexts is not None else supplied.get(key))
-        except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError) as exc:
+            if absent:
+                require(ready, "Price component seal unavailable")
+                answer = dict(status="Pending", issue=BENCHMARK_GAP, event_id=key, access="Unknown",
+                              price_only=checked_local(q, index[key], scan),
+                              trade_clearance=False, forecast_credit=False,
+                              next_check=q.get("next_checkpoint") or "Verify the dated market benchmark")
+            else:
+                answer = signal_review(q, index[key], scan["signal_session"], scan["observed_at"],
+                                       digest["market_context"]["indices_snapshot"]["NIFTY 50"],
+                                       contexts[key] if contexts is not None else supplied.get(key))
+        except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError, IndexError) as exc:
             answer = dict(status="Pending", issue=str(exc), event_id=key, trade_clearance=False,
                           forecast_credit=False, next_check=q.get("next_checkpoint") or "Recheck the dated signal evidence")
         answers.append(dict(answer, decision_id=q["decision_id"], security=q["security"]))

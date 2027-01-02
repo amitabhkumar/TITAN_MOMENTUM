@@ -481,6 +481,8 @@ def _run_formal_pipeline_job(
             len(triage.pending_items),
         )
 
+    baseline = None
+    market_entries = []
     # SOP-19: Build same-cutoff RVOL20 baseline for next trading session strictly before its pre-open cutoff
     if gate.is_trading_day and mode == RunMode.EVENING_DISCOVERY and staged_data and staged_data.loaded_sources:
         next_session = next_trading_day(session_date)
@@ -667,6 +669,11 @@ def _run_formal_pipeline_job(
         ]
         all_dates = sorted({o.signal_date for o in latest_outcomes})
         all_failures = failure_ledger.load_all_records()
+        from titan.pipeline.weekly_evidence import weekly_inputs
+        baselines, recalls, evidence = weekly_inputs(
+            history, week_start, session_date, observed_cutoff, all_dates,
+            fetch_verified_list=getattr(frozen_storage, "fetch_verified_posted_decisions", None),
+        )
         weekly_report = generate_weekly_strategy_review(
             review_run_id=run_id,
             review_date_saturday=session_date,
@@ -674,8 +681,8 @@ def _run_formal_pipeline_job(
             week_end_date=week_end,
             all_session_dates=all_dates,
             all_observations=observations,
-            all_baselines=None,
-            all_recall_reports=None,
+            all_baselines=baselines,
+            all_recall_reports=recalls,
             all_failures=all_failures,
             all_freeze_records=prior_records,
             unknown_json=frozenset(history.unknown_json) if history is not None else frozenset(),
@@ -683,7 +690,15 @@ def _run_formal_pipeline_job(
             unindexed=frozenset(history.unindexed) if history is not None else frozenset(),
         )
         from titan.pipeline.weekly_release import coverage
+        if any(any(not isinstance(v[k], dict) for k in ("baseline", "morning", "evening"))
+               for v in evidence.values()):
+            weekly_report.unavailable_inputs.append(
+                "Partial historical coverage. Morning recall is separate from prior trading-evening recall. "
+                f"Of {len(evidence)} expected sessions, {len(baselines or [])} have settled baselines and "
+                f"{len(recalls or [])} have verified morning recall. See weekly_evidence for per-session gaps."
+            )
         weekly_payload = weekly_report.model_dump(mode="json")
+        weekly_payload["weekly_evidence"] = evidence
         timing = coverage(session_date, prior_records, history.unknown_json if history is not None else ())
         weekly_payload["freeze_timing"] = timing
         history_notes.append("Prior seven days, JSON freeze timing only. " +
@@ -756,6 +771,13 @@ def _run_formal_pipeline_job(
         if mode == RunMode.WEEKLY_REVIEW or recall_unavailable_reason or missing_morning_parent:
             completeness = ReportCompleteness.PRELIMINARY
 
+    from titan.pipeline.weekly_evidence import capture
+    learning = capture(
+        name=basename, gate=gate, mode=mode, cutoff=observed_cutoff, history=history, triage=triage,
+        baseline=baseline, entries=market_entries, screen=recall_rep,
+        two_venues=bool(getattr(staged_data, "nse_equity_rows", ()) and getattr(staged_data, "bse_equity_rows", ())
+                        and not getattr(staged_data, "price_load_errors", ())),
+    )
     report = TitanRunReport(
         run_id=run_id,
         mode=mode,
@@ -783,6 +805,7 @@ def _run_formal_pipeline_job(
         developing_restriction_items=triage.developing_restriction_items if triage else [],
         rejected_thesis_items=triage.rejected_thesis_items if triage else [],
         freeze_record=FreezeRecord(
+            weekly_evidence=learning,
             artifact_basename=basename,
             json_state=JsonFreezeState.UNVERIFIED,
             durably_frozen=False,

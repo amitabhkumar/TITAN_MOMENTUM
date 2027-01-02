@@ -381,7 +381,12 @@ class Archive:
                 self.invalid_reviews = True
         return data
 
-    def put(self, name, data):
+    def put(self, name, data, *, stages=None):
+        # Per-document progress survives exceptions, including failure of
+        # the independent byte read after an acknowledged write.
+        if stages is None:
+            stages = {}
+        stages["storage"] = "FAILED"
         if name in self.files:
             raise ValueError("Overwrite forbidden")
         metadata = description(data, name)
@@ -394,16 +399,23 @@ class Archive:
                                             description=metadata)
         except (TimeoutError, ConnectionError):
             # Never create again. A completed write may have lost its response.
+            stages["storage"] = "UNKNOWN"
             LOG.warning("TITAN_FILING_SAVE_UNCERTAIN planned_id=%s", name)
             verify = getattr(type(self.drive), "committed_archive_id", None)
             fid = verify(self.drive, self.folder, name, data, metadata) if verify else None
             if not fid:
                 raise
             LOG.info("TITAN_FILING_SAVE_LOCATED planned_id=%s", name)
+        if not fid:
+            stages["storage"] = "UNKNOWN"
+            raise ValueError("Missing archive id")
+        stages["storage"] = "OK"
         self.totals["upload_s"] += time.monotonic() - start
         self.files[name] = {"id": fid, "description": metadata}
+        stages["readback"] = "FAILED"
         if self.read(name) != data:
             raise ValueError("Readback mismatch")
+        stages["readback"] = "OK"
 
     def previous(self):
         # Snapshots are saved before requests. An interrupted write cannot silently clear the queue.
@@ -576,8 +588,29 @@ def _transport_complete(status):
             and status["forecast_credit"] is False)
 
 
-def process(items, issues, day, archive, collect, deadline, *, watch=None, withheld=None):
+def new_stages():
+    """One observed filing attempt. No inferred HTTP or document-review credit."""
+    return dict(listing="NOT_RUN", request="NOT_RUN", response="NOT_RUN", download="NOT_RUN",
+                validation="NOT_RUN", storage="NOT_RUN", readback="NOT_RUN",
+                listing_http=None, attachment_http=None)
+
+
+def _note(outcomes, item, result, reason, **extra):
+    """Track collector actions independently of document review or a network response."""
+    key = request_key(item)
+    receipt = outcomes.setdefault(key, dict(news=item["news"], key=key, attempted=False))
+    if "stages" not in receipt:
+        receipt["stages"] = new_stages()
+    if result == "REUSED":
+        receipt["stages"]["download"] = "REUSED"
+    receipt.update(result=result, reason=reason, **extra)
+
+
+def process(items, issues, day, archive, collect, deadline, *, watch=None, withheld=None, outcomes=None):
     from titan.ingest.held_filings import held, preserve, use_verified
+    from titan.ingest.filing_browser import collect_once
+    audited = outcomes is not None
+    outcomes = {} if outcomes is None else outcomes
     old, since = archive.previous()
     # New installations start with the first live day. Do not backfill historical filings.
     since = since or day
@@ -587,34 +620,47 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
     eligible, holds = [], []
     reusable_urls = dict(getattr(archive, "shared_sources", {}))
     for item in merge_rows(old + items):
+        _note(outcomes, item, "PENDING", "Awaiting collector")
         if item["public"][:10] < since:
             counts["before_activation"] += 1
+            _note(outcomes, item, "PENDING", "Outside the active capture window")
         elif item["state"] != "Listed":
             counts[item["state"]] += 1
-            if item["state"] != "No attachment shown":
+            if item["state"] == "No attachment shown":
+                _note(outcomes, item, "NO_ATTACHMENT", item["state"])
+            else:
+                _note(outcomes, item, "PENDING", item["state"])
                 holds.append(item)
         elif not item["attachment"] or attachment(item["url"]) != item["attachment"]:
+            _note(outcomes, item, "QUARANTINED", "Archive URL conflict")
+            outcomes[request_key(item)]["stages"]["validation"] = "FAILED"
             raise ValueError("Archive URL conflict")
         elif held(archive.files, request_key(item)):
             if use_verified(archive, item):
                 counts["reused"] += 1
+                _note(outcomes, item, "REUSED", "Verified held document resolution")
                 reusable_urls[item["url"]] = request_key(item) + ".zip"
             else:
                 counts["document_held"] += 1
+                _note(outcomes, item, "QUARANTINED", "Document under hold")
                 holds.append(item)
         elif request_key(item) in getattr(archive, "batch_keys", set()):
             # A retained key prevents a repeat fetch. A new assessment still needs the verified body.
             counts["retained_for_review"] += 1
+            _note(outcomes, item, "PENDING", "Retained batch, original verification required")
             holds.append(item)
         else:
             try:
                 known = archive.recorded(item)
             except RelistingConflict:
+                outcomes[request_key(item)]["stages"]["validation"] = "FAILED"
                 counts["receipt_conflict"] += 1
+                _note(outcomes, item, "QUARANTINED", "Prior receipt conflicts with relisting")
                 holds.append(item)
                 continue
             if known:
                 counts["reused"] += 1
+                _note(outcomes, item, "REUSED", "Archive indexed, body review separate")
                 for suffix in (".zip", ".source.zip"):
                     name = request_key(item) + suffix
                     if name in archive.files:
@@ -623,6 +669,7 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
                     not archive.private_holds.permits(item) or item not in items
                     or request_key(item) in getattr(getattr(archive, "recovered", None), "by_key", {})):
                 counts["private_held"] += 1
+                _note(outcomes, item, "QUARANTINED", "Unresolved private hold")
                 holds.append(item)
             else:
                 eligible.append(item)
@@ -633,6 +680,8 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
         aliases = [item for item in eligible if item["url"] in blocked]
         if aliases:
             counts["held_alias"] += len(aliases)
+            for item in aliases:
+                _note(outcomes, item, "QUARANTINED", "Alias of held attachment")
             holds.extend(aliases)
             eligible = [item for item in eligible if item["url"] not in blocked]
     if withheld:
@@ -645,9 +694,16 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
         prior_urls = {r["url"] for r in protected if r.get("url")}
         deferred = [r for r in eligible if request_key(r) in prior_keys or r["url"] in prior_urls]
         counts["withheld_prior"] = len(deferred)
+        for item in deferred:
+            _note(outcomes, item, "PENDING", "Prior plan, earlier day or protected alias")
         holds.extend(deferred)
         eligible = [r for r in eligible if request_key(r) not in prior_keys and r["url"] not in prior_urls]
-    if watch:
+    if withheld:
+        # Acquisition order, never placement. Current material leads precede
+        # routine rows. Preserve every deferred key in the immutable plan.
+        eligible.sort(key=lambda r: (r["tier"], _watch_class(r, watch),
+                                     -datetime.fromisoformat(r["public"]).timestamp(), r["news"]))
+    elif watch:
         eligible = prioritized(eligible, watch)
     key = datetime.now(IST).strftime("%Y%m%d%H%M%S%f")
     from titan.pipeline.evidence_intake import watch_rows
@@ -677,10 +733,12 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
     worst = 0
     for item in _group_stored(eligible, watch, getattr(archive, "recovered", None), reusable_urls):
         tick = time.monotonic()
+        stages = outcomes[request_key(item)]["stages"]
         if collect is None or tick + _reserve(worst, isinstance(archive, Archive)) >= deadline:
             failure = "Budget"
             break
         if item["url"] in visited and visited[item["url"]] is None:
+            _note(outcomes, item, "QUARANTINED", "Same unreadable URL")
             outstanding.pop(request_key(item))
             counts["same_unreadable_url"] += 1
             continue
@@ -695,14 +753,21 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
             except RelistingConflict as exc:
                 # Leave this key pending. No browser fallback, no successful-collection credit.
                 no_fetch.add(item["attachment"].casefold())
+                stages["validation"] = "FAILED"
+                _note(outcomes, item, "QUARANTINED", type(exc).__name__)
                 counts["supplement_conflict" if isinstance(exc, SupplementConflict)
                        else "relisting_conflict"] += 1
                 continue
             if recovered is not None:
+                stages["download"] = "REUSED"
                 raw, trace = recovered
                 item = dict(item, original_recovery=trace)
+                origin = "Verified private original"
                 counts["verified_recovery"] += 1
             elif item["url"] in visited:
+                stages["download"] = "REUSED"
+                stages["validation"] = "FAILED"
+                origin = "Previously verified shared URL"
                 with ZipFile(BytesIO(archive.read(visited[item["url"]]))) as source:
                     raw = source.read("original.pdf")
                     proof = json.loads(source.read("receipt.json"))
@@ -711,21 +776,30 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
                         raise ValueError("Shared source mismatch")
                 counts["shared_url"] += 1
             elif item["attachment"].casefold() in no_fetch:
+                _note(outcomes, item, "PENDING", "Recovery alias blocked")
                 counts["blocked_recovery_alias"] += 1
                 continue
             else:
                 # Preserve the serial browser, pacing and stop conditions.
                 started = time.monotonic()
                 try:
-                    raw = collect(item["url"])
+                    origin = "Collector download"
+                    _note(outcomes, item, "PENDING", "Download invoked, response unknown",
+                          attempted=True, attempted_at=stamp())
+                    raw = collect_once(collect, item["url"], stages)
+                    _note(outcomes, item, "PENDING", "Bytes returned, readback outstanding",
+                          returned_at=stamp())
                 finally:
                     timers["browser_s"] += time.monotonic() - started
                 timers["download_bytes"] += len(raw)
         except Exception as exc:
             failure = type(exc).__name__
+            _note(outcomes, item, "UNAVAILABLE", failure)
             break
+        stages["validation"] = "FAILED"
         if not raw.startswith(b"%PDF-"):
             failure = "NonPDF"
+            _note(outcomes, item, "QUARANTINED", failure)
             break
         try:
             deferred = len(raw) >= DEFER_TEXT_BYTES
@@ -733,6 +807,7 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
             data = evidence(item, raw, deferred=deferred)
             timers["validation_text_archive_s"] += time.monotonic() - started
         except Exception as exc:
+            _note(outcomes, item, "QUARANTINED", "Validation failed: " + type(exc).__name__)
             preserve(archive, item, raw, exc)
             counts["document_held"] += 1
             outstanding.pop(request_key(item))
@@ -740,7 +815,34 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
             continue
         # Drive exceptions propagate. Do not make another request following an uncertain upload.
         name = request_key(item) + (".source.zip" if deferred else ".zip")
-        archive.put(name, data)
+        _note(outcomes, item, "PENDING", "Archive commit unconfirmed")
+        stages["validation"] = "OK"
+        try:
+            if isinstance(archive, Archive):
+                archive.put(name, data, stages=stages)
+            else:
+                # Legacy write-only transports can exercise the processing
+                # pipeline without an audit. Never use one for a receipt.
+                read = getattr(archive, "read", None)
+                if audited and not callable(read):
+                    raise ValueError("An audited capture requires archive readback")
+                stages["storage"] = "UNKNOWN"
+                archive.put(name, data)
+                stages.update(storage="OK", readback="UNKNOWN")
+                if callable(read):
+                    stages["readback"] = "FAILED"
+                    if read(name) != data:
+                        raise ValueError("Readback mismatch")
+                    stages["readback"] = "OK"
+        except Exception as exc:
+            action = "readback" if stages["storage"] == "OK" else "commit"
+            _note(outcomes, item, "PENDING", "Archive " + action + " unconfirmed: " + type(exc).__name__)
+            raise
+        if stages["readback"] == "OK":
+            _note(outcomes, item, "ARCHIVED", origin, archive=name, sha256=checksum(data),
+                  original_sha256=checksum(raw), readback_at=stamp(), deferred_text=deferred)
+        else:
+            _note(outcomes, item, "PENDING", "Transport completed without archive readback")
         visited[item["url"]] = name
         counts["saved"] += 1
         outstanding.pop(request_key(item))
@@ -770,18 +872,85 @@ def process(items, issues, day, archive, collect, deadline, *, watch=None, withh
         raise ValueError("Missing original accounting")
     result.update(transport_complete=_transport_complete(result), missing_by_key=outstanding,
                   timing=dict(timers), plan="plan-" + key + ".json")
+    for row in outcomes.values():
+        if row["reason"] == "Awaiting collector":
+            row["reason"] = "Not attempted after " + (failure or "worker stop")
+        if row.get("deferred_text"):
+            row["deferred_text"] = row["key"] + ".text.json" not in archive.files
+    result.update(capture_outcomes_sha256=checksum(pack(outcomes)),
+                  capture_outcome_counts=dict(Counter(v["result"] for v in outcomes.values())),
+                  download_invocations=sum(v["attempted"] for v in outcomes.values()))
     if withheld:
         result.update(withheld_sha256=withheld, publishable=False)
     archive.put("status-" + key + ".json", pack(result))
     return result
 
 
+def receipt_path(folder, start):
+    """Local reference for the current worker. Never a normal publication token."""
+    return Path(folder) / (".filing-research-" + checksum(start.encode()) + ".json")
+
+
+def _audit(folder, start, day, withheld):
+    record = dict(schema="TITAN_FILING_RESEARCH_AUDIT_1", day=day, start=start,
+                  withheld_sha256=withheld, publishable=False, trade_clearance=False,
+                  forecast_credit=False, watermark_advance=False, status="PENDING",
+                  reason="Collector unfinished", run_id=None, source_digest_sha256=None,
+                  research=None, research_sha256=None, outcomes={},
+                  attempted_scope="Collector download invocation only. No claim of an HTTP response.")
+    source = folder / "sop_v3_latest_session_digest.json"
+    if folder.is_symlink() or source.is_symlink():
+        return record
+    try:
+        raw = source.read_bytes()
+        meta = json.loads(raw)["run_metadata"]
+        if meta["session_date"] == day:
+            record.update(run_id=meta["run_id"], source_digest_sha256=checksum(raw))
+    except (OSError, ValueError, TypeError, KeyError):
+        pass  # Keep a failed or unbound attempt visible without inferring the parent.
+    return record
+
+
+def _local_receipt(path, audit):
+    if path.parent.is_symlink():
+        raise OSError("Unsafe research receipt directory")
+    audit.setdefault("finished", stamp())
+    data = pack(audit)
+    with path.open("xb") as stream:
+        stream.write(data)
+    if path.read_bytes() != data:
+        raise ValueError("Local research audit readback")
+    LOG.info("TITAN_FILING_RESEARCH_AUDIT state=%s rows=%d sha256=%s",
+             audit["status"], len(audit["outcomes"]), checksum(data))
+
+
 def run(directory, day, start, budget, withheld=None):
+    folder = Path(directory).parents[4] / "processed"
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError("Missing or unsafe research receipt directory")
+    path = receipt_path(folder, start)
+    if path.exists():
+        raise FileExistsError("Collector already observed")
+    audit = _audit(folder, start, day, withheld)
+    try:
+        if (folder / "sop_v3_latest_session_digest.json").is_symlink():
+            raise ValueError("Unsafe digest")
+        return _collect(directory, day, start, budget, withheld, audit)
+    except Exception as exc:
+        audit.update(status="FAILED", reason=type(exc).__name__)
+        raise
+    finally:
+        _local_receipt(path, audit)
+
+
+def _collect(directory, day, start, budget, withheld, audit):
     from titan.ingest.filing_browser import Browser
     from titan.storage.gdrive import GDriveConfig, GoogleDriveClient, build_drive_service
     deadline = time.monotonic() + int(budget)
     items, issues = read_capture(Path(directory), day, datetime.fromisoformat(start),
                                  require_dom_receipts=bool(withheld))
+    for item in items:
+        _note(audit["outcomes"], item, "PENDING", "Capture admission unconfirmed")
     if withheld:
         from titan.pipeline.filing_publication import withheld_capture, marker
         withheld_capture(Path(directory), day, datetime.fromisoformat(start), withheld, items, issues)
@@ -801,28 +970,56 @@ def run(directory, day, start, budget, withheld=None):
     except (KeyError, IndexError, OSError, ValueError, AttributeError, TypeError):
         LOG.warning("TITAN_FILING_WATCH unavailable")
         watch = {}
+    # Reserve time for both the content-addressed research ledger and the
+    # independent collector receipt. This does not extend the task or cutoff.
+    kwargs = dict(watch=watch, withheld=withheld, outcomes=audit["outcomes"])
     if time.monotonic() + 50 >= deadline:
-        status = process(items, issues, day, store, None, deadline, watch=watch, withheld=withheld)
+        status = process(items, issues, day, store, None, deadline, **kwargs)
     else:
         with Browser() as reader:
-            status = process(items, issues, day, store, reader.download, deadline, watch=watch, withheld=withheld)
+            status = process(items, issues, day, store, reader.download, deadline, **kwargs)
+    audit.update(worker_status=status["plan"].replace("plan-", "status-", 1),
+                 worker_status_sha256=checksum(pack(status)), stopped=status["stopped"],
+                 transport_complete=status["transport_complete"])
     LOG.warning("TITAN_FILING_STATUS %s", json.dumps({k:v for k,v in status.items()
                                                       if k != "missing_by_key"}))
     if status["pending_downloads"]:
         LOG.error("TITAN_FILING_INCOMPLETE pending=%d stop=%s", status["pending_downloads"], status["stopped"])
+    from titan.ingest.research_receipt import finish
+    # A failed scan can still have independently verified research. Never create
+    # an ordinary worker token on a hold, even when all transfers succeeded.
+    store.transport = status
+    store.source_digest_sha256 = audit["source_digest_sha256"]
+    joined = None
     if getattr(store, "invalid_reviews", False):
-        LOG.warning("TITAN_RESEARCH_RECEIPT held conflicting readback")
+        audit.update(status="FAILED", reason="Conflicting archive readback")
+    elif time.monotonic() + 12 >= deadline:
+        audit["reason"] = "No time for verified research write"
+    else:
+        try:
+            joined = finish(directory, day, store, deadline - 6, stamp())
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, ArithmeticError) as exc:
+            # Keep the acquisition ledger even when the document join is held.
+            # Never retry the join or let this authorize publication.
+            audit.update(status="FAILED", reason="Research join held: " + type(exc).__name__)
+        if joined:
+            if (joined["parent"] != audit["run_id"] or not audit["source_digest_sha256"]
+                    or not joined["name"].endswith("-" + joined["sha256"] + ".json")
+                    or joined["name"] not in store.files):
+                raise ValueError("Research receipt not bound to this run")
+            audit.update(status="RECORDED", reason="Scoped ledger read back",
+                         research=joined["name"], research_sha256=joined["sha256"])
+            LOG.warning("TITAN_RESEARCH_RECEIPT %s", json.dumps(joined))
+        elif audit["status"] != "FAILED":
+            audit["reason"] = "No eligible research queue"
+    audit["finished"] = stamp()
+    data = pack(audit)
+    store.put("filing-audit-" + checksum(data) + ".json", data)
+    if audit["status"] == "FAILED":
         return False
     if withheld:
         LOG.warning("TITAN_FILING_WITHHELD evidence_only=true publishable=false sha256=%s", withheld)
-        return status["transport_complete"]
-    from titan.ingest.research_receipt import finish
-    # Keep the research receipt separate from issuance and bind it to the saved status.
-    store.transport = status
-    joined = finish(directory, day, store, deadline, stamp())
-    if joined:
-        LOG.warning("TITAN_RESEARCH_RECEIPT %s", json.dumps(joined))
-    if status["transport_complete"]:
+    elif status["transport_complete"]:
         from titan.pipeline.filing_publication import record_worker
         record_worker(Path(directory).parents[4] / "processed", start, status, joined)
     return status["transport_complete"]
@@ -833,6 +1030,7 @@ def run(directory, day, start, budget, withheld=None):
 TASK_SECONDS = 3600
 READINESS_LEAD = timedelta(minutes=10)
 EXIT_RESERVE = 30
+RECOVERY_RESERVE = 90
 
 
 def filing_limit(started, observed, job):
@@ -851,12 +1049,21 @@ def filing_limit(started, observed, job):
 
 def after_sync(job, root, day, started, *, withheld=None):
     """Bounded child after staging, before any review publication."""
+    folder = Path(root).parent / "processed"
+    failure = None
     try:
         if job not in JOBS or day != started.date().isoformat():
             return
         limit = filing_limit(started, datetime.now(IST), job)
+        from titan.pipeline.preliminary import enabled
+        # Reserve the join and publication window on the ordinary path too.
+        # Externally invoked archive-only runs retain their full existing budget.
+        if (withheld and enabled()) or (not withheld and
+                (folder / "sop_v3_publication_receipt.json").is_file()):
+            limit = max(0, limit - RECOVERY_RESERVE)
         LOG.info("TITAN_FILING_WINDOW job=%s task_s=%d remaining_s=%d", job, TASK_SECONDS, limit)
         if limit < 30:
+            failure = "Budget"
             LOG.warning("TITAN_FILING_DEFERRED budget")
             return False
         directory = root / JOBS[job] / day / "bse_data" / "announcements"
@@ -865,11 +1072,26 @@ def after_sync(job, root, day, started, *, withheld=None):
             args.append(withheld)
         proc = subprocess.run(args, timeout=limit, check=False)
         if proc.returncode:
+            failure = "Worker exited without verified completion"
             LOG.warning("TITAN_FILING_INCOMPLETE worker exit %d", proc.returncode)
         return proc.returncode == 0
     except Exception as exc:
+        failure = type(exc).__name__
         LOG.warning("TITAN_FILING_INCOMPLETE %s", type(exc).__name__)
         return False
+    finally:
+        if failure and not folder.is_symlink() and folder.is_dir():
+            path = receipt_path(folder, started.isoformat())
+            if not path.exists():
+                # A killed child can have incomplete writes. Never infer that
+                # an attachment was absent or not requested from missing rows.
+                audit = _audit(folder, started.isoformat(), day, withheld)
+                audit.update(status="PENDING" if failure == "Budget" else "FAILED",
+                             reason=failure)
+                try:
+                    _local_receipt(path, audit)
+                except OSError as exc:
+                    LOG.error("TITAN_FILING_AUDIT_UNAVAILABLE %s", type(exc).__name__)
 
 
 if __name__ == "__main__":

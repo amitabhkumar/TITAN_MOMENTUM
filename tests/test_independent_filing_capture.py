@@ -190,7 +190,7 @@ class RestrictedCapture(TestCase):
         self.assertEqual(result["stopped"],"PermissionError")
         self.assertFalse(result["publishable"])
 
-    def test_worker_saves_one_original_without_research_or_release(self):
+    def test_worker_saves_one_original_and_audit_without_release(self):
         from io import BytesIO
         from pypdf import PdfWriter
         from titan.storage import gdrive
@@ -216,7 +216,7 @@ class RestrictedCapture(TestCase):
               patch.object(ar, "retained_batch_keys", return_value=set()),
               patch.object(ar, "attention", return_value={}),
               patch.object(filing_browser, "Browser") as browser,
-              patch.object(research_receipt, "finish") as research,
+              patch.object(research_receipt, "finish", return_value=None) as research,
               patch.object(gate, "record_worker") as record):
             collect = browser.return_value.__enter__.return_value.download
             collect.return_value = payload.getvalue()
@@ -225,8 +225,11 @@ class RestrictedCapture(TestCase):
                 ar.run(*args)
             collect.assert_called_once_with(URL)
             record.assert_not_called()
-            research.assert_not_called()
-        self.assertEqual(len(objects), 3)
+            research.assert_called_once()
+        self.assertEqual(len(objects), 4)
+        audit = ar.receipt_path(self.processed, START.isoformat()).read_bytes()
+        self.assertEqual(objects["filing-audit-" + ar.checksum(audit) + ".json"], audit)
+        self.assertEqual(json.loads(audit)["status"], "PENDING")
         status, = [json.loads(v) for k,v in objects.items() if k.startswith("status-")]
         self.assertFalse(status["publishable"])
         self.assertEqual(status["withheld_sha256"], self.digest)

@@ -84,6 +84,62 @@ def _parent(mode, run, pin, rows):
     return dict(mode=mode, run=run, frozen_sha256=pin, rows=rows, rows_sha256=digest(rows))
 
 
+def _pending_prices(doc, slot, session, rows, active, gaps):
+    """Apply the same bounded projection to an authenticated pre-repair worker."""
+    from titan.pipeline.assessment_workflow import BENCHMARK_GAP, checked_book, checked_local, missing_benchmark
+    if not any('price_only' in r or r.get('issue') == "'NIFTY 50'" for r in rows):
+        return
+    if (not missing_benchmark(doc) or not session or slot['mode'] not in ('MORNING_SCAN','EVENING_DISCOVERY')
+            or (doc.get('run_metadata') or {}).get('is_trading_day') is not True):
+        require(not any('price_only' in r for r in rows))
+        return
+    scan = doc.get('momentum_scan') or {}
+    if not checked_book(scan) or scan.get('signal_session') != session or scan.get('observed_at') != slot['observed']:
+        require(not any('price_only' in r for r in rows))
+        return
+    index = {x['signal_id']: x for x in scan['observations']}
+    counts = Counter(x['signal_id'] for x in scan['observations'])
+    by_id = {q.get('decision_id'): q for q in active}
+    events = Counter(q.get('event_id') for q in active)
+    for row in rows:
+        if 'price_only' not in row and not (row['status'] == 'Pending' and row.get('issue') == "'NIFTY 50'"):
+            continue
+        try:
+            k = row['event_id']
+            require(counts[k] == events[k] == 1)
+            q = by_id[row['decision_id']]
+            basis = checked_local(q, index[k], scan)
+        except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError, IndexError):
+            require('price_only' not in row)
+            continue
+        if 'price_only' in row:
+            require(row['issue'] == BENCHMARK_GAP and digest(row['price_only']) == digest(basis))
+        else:
+            row.update(price_only=basis, issue=BENCHMARK_GAP, access='Unknown')
+    if any('price_only' in r for r in rows):
+        gaps.append(BENCHMARK_GAP)
+
+
+def _validate_prices(packet, active, part, slot):
+    from titan.pipeline.assessment_workflow import BENCHMARK_GAP, local_observation
+    rows = [r for r in part['technical'] if 'price_only' in r]
+    if not rows:
+        return
+    require(slot['mode'] in ('MORNING_SCAN','EVENING_DISCOVERY') and 'market_closure' not in packet)
+    signals = packet['signals']
+    counts = Counter(x['signal_id'] for x in signals)
+    index = {x['signal_id']:x for x in signals}
+    events = Counter(q.get('event_id') for q in active)
+    by_id = {q['decision_id']:q for q in active if q.get('decision_id')}
+    for row in rows:
+        k = row['event_id']
+        require(counts[k] == events[k] == 1 and row['status'] == 'Pending'
+                and row['access'] == 'Unknown' and row['issue'] == BENCHMARK_GAP
+                and not any(z in row for z in ('direction','evidence','mechanism','prior_response')))
+        basis = local_observation(by_id[row['decision_id']], index[k], part['price_session'], slot['observed'])
+        require(digest(row['price_only']) == digest(basis))
+
+
 def summary(doc, slot, price_session, gaps):
     triage = doc['triage_summary']
     active = triage['pending_items']
@@ -98,6 +154,7 @@ def summary(doc, slot, price_session, gaps):
                 # Older schema omitted flags on pending rows. Never override a positive claim.
                 row = {'trade_clearance': False, 'forecast_credit': False, **row}
             rows.append(row)
+        _pending_prices(doc, slot, price_session, rows, active, gaps)
         result.update(technical=rows, technical_counts=technical['counts'])
     if worker.get('ownership'):
         require(worker['parent'] == slot['run'] and worker['trade_clearance'] is worker['forecast_credit'] is False
@@ -196,6 +253,7 @@ def validate(packet):
     active = packet['queue']['active'] or []
     require(part['price_session'] == packet['price_session'])
     _check_scoped(part, active, slot)
+    _validate_prices(packet, active, part, slot)
     parents = part['parents']
     expected = {'EVENING_DISCOVERY': PARENTS, 'MORNING_SCAN': ('EVENING_DISCOVERY',),
                 'POST_MARKET_REVIEW': ('MORNING_SCAN',)}[slot['mode']]

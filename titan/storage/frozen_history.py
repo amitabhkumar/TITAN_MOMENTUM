@@ -140,6 +140,12 @@ def _revision(item: dict) -> str:
 
 def _index_key(header: _Header) -> str:
     key = json.dumps([header.source_id, header.revision, header.basename], separators=(",", ":")).encode()
+    if header.record and header.record.weekly_evidence is not None:
+        # Retain legacy names, bind new projections to the exact receipt and source bytes.
+        key += json.dumps([header.record.json_sha256, header.record.verified_at_ist,
+                          header.record.weekly_evidence,
+                          header.publication.model_dump(mode="json") if header.publication else None],
+                          sort_keys=True, separators=(",", ":")).encode()
     suffix = f"final-{header.record.pdf_state.value}" if header.final and header.record else "legacy"
     if header.publication:
         suffix = "published-" + hashlib.sha256(header.publication.response_id.encode()).hexdigest()
@@ -330,6 +336,16 @@ def save_final_frozen_summary(client: GoogleDriveClient, frozen_dir: Path, repor
     # SHA verified at freeze time, MD5 ties these same bytes to the live source revision.
     if item.get("md5Checksum") != hashlib.md5(raw).hexdigest():
         return False
+    stored = json.loads(raw)
+    if record.weekly_evidence != stored["freeze_record"].get("weekly_evidence"):
+        return False
+    if record.weekly_evidence is not None:
+        # Only the originally saved lists can appear in a later recall comparison.
+        expected = [[d["decision_id"], d["security"]["isin"], d["direction"], d["bucket"]]
+                    for bucket in ("headline_decisions", "flagged_decisions") for d in stored[bucket]]
+        if (record.weekly_evidence.get("cards") != expected
+                or record.weekly_evidence.get("name") != record.artifact_basename):
+            return False
     unsupported = record.pdf_state == PdfDeliveryState.LINKED
     record = unverified_legacy_link(record)
     cards = report.headline_decisions + report.flagged_decisions
@@ -337,7 +353,6 @@ def save_final_frozen_summary(client: GoogleDriveClient, frozen_dir: Path, repor
                      record=record, final=True, decision_count=len(cards), unverified_link_claim=unsupported)
     # Take counts from the same bytes whose digest was checked, never from a later in-memory report.
     if report.momentum_scan is not None:
-        stored = json.loads(raw)
         scan = stored.get("momentum_scan") or {}
         if (scan.get("validation") or {}).get("version") == "R46" and scan.get("signal_session"):
             metrics = scan["metric_counts"]
@@ -507,6 +522,12 @@ def sync_frozen_history(client: GoogleDriveClient, *, frozen_folder_id: str,
         header = headers[stem]
         record = header.record if stem not in ambiguous else None
         if record:
+            if record.weekly_evidence is not None and not (
+                header.final and record.json_file_id == header.source_id
+                and record.json_state == JsonFreezeState.VERIFIED and record.durably_frozen
+            ):
+                # A legacy projection, stale source or a missing receipt supplies no performance data.
+                record = record.model_copy(update={"weekly_evidence": None})
             if (header.final and header.counts is not None and record.durably_frozen
                     and record.json_state == JsonFreezeState.VERIFIED and record.json_file_id == header.source_id
                     and record.json_sha256 and stem[11:21] < target and f"_{header.counts.mode}_" in stem):

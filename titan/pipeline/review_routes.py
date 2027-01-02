@@ -107,8 +107,15 @@ def ordinary_context(doc, frozen, price_session):
     result = dict(route_audit=audit_routes(doc['routes_coverage'], frozen=frozen,
                   price_session=price_session, observed=meta['observed'], cutoff=run['cutoff_time_ist'],
                   supplements=route_supplements(doc)))
+    if 'scan_inputs' in doc:
+        from titan.pipeline.scan_checklist import ordinary
+        result['scan_checklist'] = ordinary(doc)
     if run['mode'] == 'WEEKLY_REVIEW':
         return result
+    # Keep assessed, unissued candidates distinct from pending sources and
+    # from actual issuance. An empty Python shortlist must not hide this set.
+    result['unissued_register'] = frozen.get('developing_restriction_items', [])
+    result['register_confers_forecast_credit'] = False
     active = doc['triage_summary']['pending_items']
     gaps = []
     result['research_gaps'] = gaps
@@ -122,8 +129,15 @@ def ordinary_context(doc, frozen, price_session):
     packet = dict(slot=slot, queue=dict(active=active), research_handoff=part, price_session=price_session)
     if 'sector_evidence' in doc:
         packet['sector_evidence'] = doc['sector_evidence']
+    packet['signals'] = (doc.get('momentum_scan') or {}).get('observations') or []
     validate(packet)
     result['research_handoff'] = part
+    from titan.pipeline.review_batches import INSTRUCTION, ordinary_queue
+    result['review_instruction'] = INSTRUCTION
+    ordinary = ordinary_queue(active, part, slot)
+    result['review_batch_index'] = dict(total=len(ordinary['items']), priority=ordinary['priority'],
+        inventory_sha256=ordinary['inventory_sha256'], missing_parents=ordinary['unresolved_parents'],
+        additional_references=len(ordinary['additional_pointers']))
     if 'sector_evidence' in packet:
         result['sector_evidence'] = packet['sector_evidence']
     return result

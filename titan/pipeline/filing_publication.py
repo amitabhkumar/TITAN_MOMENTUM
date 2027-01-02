@@ -8,6 +8,7 @@ import re
 
 from titan.common.calendar_gate import IST
 from titan.ingest import filing_archive as archive
+from titan.ingest.research_receipt import needs_research_join
 from titan.pipeline.postmarket_continuity import worker_record, validate_inventory
 from titan.pipeline.publication_sync import NAMES, MODES
 from titan.pipeline.review_contract import parse
@@ -311,6 +312,169 @@ def _denied_eod(run_dir, day, summary):
     snapshot(run_dir, "ingest-eod", day)
 
 
+def _bse_denied(part):
+    """An exchange-wide refusal blocks new BSE requests, including cross-dataset denials."""
+    if not isinstance(part, dict):
+        return True
+    messages = " ".join(str(part.get(k, "")) for k in
+                        ("error", "navigation_error", "reason", "download_errors", "page_title"))
+    denied = re.search(r"\b(?:PermissionError|Access Denied|ACCESS_BLOCKED|denied access|"
+                       r"access challenge|HTTP(?: status)?[: ]+(?:401|403|429)|"
+                       r"(?:401|403|429) Client Error)\b", messages, re.I)
+    return bool(denied or part.get("access_errors") or part.get("status") == "ACCESS_BLOCKED"
+                or any(str(part.get(k)) in {"401", "403", "429"}
+                       for k in ("status", "page_http_status", "http_status"))
+                or any(_bse_denied(child) for group in ("datasets", "responses", "requests", "downloads")
+                       for child in part.get(group, ())))
+
+
+def _held_day(directory, daily, record, notices, prior):
+    """Verify one dated traversal against the disclosure record and same-page link evidence."""
+    from collections import defaultdict
+    from urllib.parse import parse_qs
+    from titan.ingest import bse_data
+
+    def read(ref, name):
+        path = directory / name
+        require(ref["file"] == name and not path.is_symlink() and path.is_file()
+                and 0 < path.stat().st_size == ref["bytes"] <= bse_data.MAX_BYTES,
+                "missing announcement receipt")
+        raw = path.read_bytes()
+        require(archive.checksum(raw) == ref["sha256"], "changed announcement receipt")
+        return parse(raw)
+
+    day, count = daily["date"], daily["expected_rows"]
+    require(type(count) is int and 0 <= count <= 50000 and count == daily["captured_unique_rows"]
+            and daily["status"] == "VALIDATED_DATED_RECORDS"
+            and daily["unique_ids"] is daily["record_dates_match"] is True
+            and daily["duplicate_records"] == 0, "unverified dated capture")
+    pages = max(1, (count + 49)//50)
+    visits = [(n, False) for n in range(1, pages+1)]
+    visits += [(n, True) for n in range(pages-1, 0, -1)] if pages > 1 else [(1, False)]
+    require(len(visits) == len(daily["requests"]), "incomplete dated capture")
+    witnesses, records = defaultdict(set), {}
+    date_arg = day.replace("-", "")
+    for i, (request, (page, reverse)) in enumerate(zip(daily["requests"], visits)):
+        retrieved = datetime.fromisoformat(request["retrieved_at"])
+        base, _, query = request["url"].partition("?")
+        require(base == "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+                and parse_qs(query, keep_blank_values=True, strict_parsing=True) == dict(
+                    pageno=[str(page)], strCat=["-1"], strPrevDate=[date_arg], strScrip=[""],
+                    strSearch=["P"], strToDate=[date_arg], strType=["C"], subcategory=["-1"])
+                and request["page_number"] == page and request["backward"] is reverse
+                and request["http_status"] == 200 and prior < retrieved <= datetime.fromisoformat(record["finished_at"]),
+                "unverified dated page")
+        matches = [r for r in record["responses"] if r["method"] == "GET" and r["http_status"] == 200
+                   and r.get("sha256") == request["sha256"] and r["url"] == request["url"]
+                   and r["bytes"] == request["bytes"]
+                   and prior < datetime.fromisoformat(r["response_observed_at"])
+                   <= datetime.fromisoformat(r["retrieved_at"]) <= retrieved]
+        require(len(matches) == 1, "ambiguous page clock")
+        prior = retrieved
+        stem = day + ("_ann_recheck_" if reverse else "_ann_page_") + f"{page:03d}"
+        if i == pages == 1:
+            stem += "_recheck"
+        body = read(request, stem + ".json")
+        dom = read(request["after_dom"], stem + "_after_dom.json")
+        official = request["official_rows"]
+        require(dom["url"] in (record["source_url"], record["source_url"].removesuffix(".html"))
+                and dom["text"].strip() and not bse_data.page_blocked(dom["text"])
+                and type(official) is int and 0 <= official <= count
+                and (not daily["pagination_stable"] or daily.get("row_count_changes") or official == count)
+                and len(body["Table1"]) == 1 and str(body["Table1"][0]["ROWCNT"]) == str(official)
+                and len(body["Table"]) == min(50, official - (page-1)*50), "page or UI conflict")
+        urls = defaultdict(set)
+        for a in dom["links"]:
+            url = a.get("url") or ""
+            if name := archive.attachment(url):
+                urls[name].add(url)
+        for row in body["Table"]:
+            news = row["NEWSID"].strip().lower()
+            notice = notices[news]
+            when = archive._announcement_public_time(row)
+            name = str(row.get("ATTACHMENTNAME") or "").strip()
+            require(when and when.astimezone(IST).date().isoformat() == day and when <= retrieved
+                    and name == notice["attachment"] and str(row["SCRIP_CD"]).strip() == notice["scrip_code"]
+                    and row["NEWSSUB"].strip() == notice["subject"]
+                    and when == archive._announcement_public_time({"NEWS_DT": notice["news_dt"]})
+                    and (news not in records or bse_data._same_announcement_page([records[news]], [row])),
+                    "conflicting announcement identity or evidence")
+            records[news] = row
+            witnesses[news].update(urls[name])
+    require(len(records) == count, "missing or duplicate disclosure identity")
+    return witnesses, prior
+
+
+def _held_window(directory, day, started, doc, summary, record, items):
+    """Current schema. Trust dated BSE evidence independently of unrelated NSE results."""
+    from collections import Counter
+    from datetime import timedelta
+    from titan.common.calendar_gate import RunMode, evaluate_calendar_gate
+    from titan.ingest.bse_data import dataset_dates
+    from titan.pipeline.morning_coverage import snapshot
+    run = doc["run_metadata"]
+    steps = summary["steps"]
+    step = steps["bse_data"]
+    bse = step["manifest"]
+    plan = bse["date_plan"]
+    calendar = evaluate_calendar_gate(RunMode(run["mode"]), day)
+    trading = run["is_trading_day"]
+    require(calendar.exchange_calendar_checked and not calendar.is_special_session
+            and trading is calendar.is_trading_day
+            and run["cutoff_time_ist"] == calendar.cutoff_time_ist
+            and (trading or (run["mode"] == "EVENING_DISCOVERY"
+                             and run["market_closure"]["outcome_status"] == "NO_TRADING_SESSION"
+                             and "momentum_scan" not in doc)), "unknown trading or closure session")
+    if not trading:
+        from titan.pipeline.preliminary import _closed_evening
+        _closed_evening(doc, dict(session=day, target=doc["handoff"]["target"], cutoff=run["cutoff_time_ist"]))
+    expected = dataset_dates(started.astimezone(IST))
+    require(plan["event_date"] == bse["requested_report_date"] == day == expected["event_date"]
+            and plan["eod_date"] == expected["eod_date"]
+            and plan["announcement_from_date"] == record["requested_from_date"] <= expected["announcement_from_date"]
+            and step["status"] == bse["status"] in ("COMPLETE", "PARTIAL")
+            and step["ok"] is (bse["status"] == "COMPLETE")
+            and started <= datetime.fromisoformat(bse["started_at"]) <= datetime.fromisoformat(record["started_at"])
+            and datetime.fromisoformat(record["finished_at"]) <= datetime.fromisoformat(bse["finished_at"])
+            <= datetime.fromisoformat(summary["finished_at_ist"])
+            and record["response_clock"] == "RESPONSE_AND_BODY_V1"
+            and not record.get("error") and not record.get("download_errors")
+            and record["access_errors"] == [] and not _bse_denied(bse)
+            and not _bse_denied(steps.get("bse_bhavcopy", {}))
+            and not _bse_denied(steps.get("bse_bhavcopy", {}).get("manifest", {})),
+            "inconsistent or denied BSE source")
+    child = directory.parent / "manifest.json"
+    require(not child.is_symlink() and parse(child.read_bytes()) == bse, "changed source manifest")
+    first = datetime.fromisoformat(plan["announcement_from_date"]).date()
+    days = record["daily_reconciliation"]
+    require(days and days[-1]["date"] == day
+            and all(row["date"] == (first + timedelta(days=i)).isoformat()
+                    and (row["pagination_stable"] is True or i == len(days)-1)
+                    for i,row in enumerate(days))
+            and record["requests"] == [q for row in days for q in row["requests"]]
+            and record["expected_rows"] == sum(row["expected_rows"] for row in days),
+            "truncated, duplicate or displaced announcement coverage")
+    # Re-verify the immutable export, including the existing mixed-count safeguards.
+    snapshot(directory.parents[1], summary["job"], day)
+    notices = {row["news_id"].lower(): row for row in doc["incoming_evidence"]["bse_announcements"]["rows"]}
+    seen, prior = {}, datetime.fromisoformat(record["started_at"])
+    for daily in days:
+        observed, prior = _held_day(directory, daily, record, notices, prior)
+        require(seen.keys().isdisjoint(observed), "cross-date announcement collision")
+        seen.update(observed)
+    require(seen.keys() == notices.keys(), "page and digest inventories differ")
+    aliases = Counter(row["attachment"].casefold() for row in notices.values() if row["attachment"])
+    for item in items:
+        if item["state"] != "Listed":
+            continue
+        if aliases[item["attachment"].casefold()] > 1 or len(seen[item["news"]]) > 1:
+            item.update(state="Ambiguous link", url="")
+        elif not seen[item["news"]]:
+            item.update(state="Missing link", url="")
+        else:
+            require(seen[item["news"]] == {item["url"]}, "foreign attachment link")
+
+
 def withheld_capture(directory, day, started, checksum, items, issues):
     """Authenticate an independent BSE capture. Never authorize a review or a new scan."""
     from titan.pipeline.withheld_review import pack
@@ -321,22 +485,42 @@ def withheld_capture(directory, day, started, checksum, items, issues):
             "incomplete or expired capture")
     mode = MODES[job.split("-", 1)[1]]
     folder = directory.parents[4] / "processed"
+    require(directory.parts[-4:] == (archive.JOBS[job], day, "bse_data", "announcements")
+            and not any(p.is_symlink() for p in (directory, directory.parent, run_dir, run_dir.parent,
+                         run_dir / "ingest_summary.json", directory / "manifest.json", folder))
+            and not any((folder/name).is_symlink() for name in NAMES), "untrusted held source path")
     raw = {name: (folder / name).read_bytes() for name in NAMES}
     _, body = pack(raw, NAMES, mode, day, started, "UPSTREAM")
     require(archive.checksum(body) == checksum, "withheld readback changed")
     doc = parse(raw[DIGEST])
     summary = parse((run_dir / "ingest_summary.json").read_bytes())
     steps = summary["steps"]
-    require(doc["run_metadata"]["is_trading_day"] is summary["is_trading_day"] is True
+    trading = summary["is_trading_day"]
+    require(type(trading) is bool and doc["run_metadata"]["is_trading_day"] is trading
             and summary["job"] == archive.JOBS[job] and summary["date_tag"] == day
-            and summary["status"] == "PARTIAL" and summary["started_at_ist"] == started.isoformat()
-            and set(steps) == {"nse_market_data", "nse_reports", "nse_deals",
-                               "bse_bhavcopy", "bse_data", "reference_data"}
-            and steps["nse_market_data"]["ok"] is False, "unexpected failure context")
+            and summary["started_at_ist"] == started.isoformat() and steps
+            and all(type(s["ok"]) is bool for s in steps.values()), "unexpected failure context")
+    # A failure in the formal pipeline can also hold a completed ingestion.
+    passed = sum(s["ok"] for s in steps.values())
+    if trading:
+        state = "COMPLETE" if passed == len(steps) else "PARTIAL" if passed else "FAILED"
+        require(summary["status"] == state and set(steps) == {
+                "nse_market_data", "nse_reports", "nse_deals", "bse_bhavcopy", "bse_data", "reference_data"},
+                "unexpected trading context")
+    else:
+        require(job == "run-evening" and summary["status"] == ("PRELIMINARY" if passed else "PARTIAL_OR_BLOCKED")
+                and set(steps) == {"bse_data"}, "unexpected closure context")
     bse = steps["bse_data"]["manifest"]
     manifest = parse((directory / "manifest.json").read_bytes())
     observed, = [d for d in bse["datasets"] if d["dataset"] == "announcements"]
-    if all(step["ok"] is True for k, step in steps.items() if k != "nse_market_data"):
+    modern = bse.get("schema_version") == 2
+    if modern:
+        _held_window(directory, day, started, doc, summary, manifest, items)
+    elif ("schema_version" in bse or not trading or summary["status"] != "PARTIAL"
+          or steps["nse_market_data"]["ok"] is not False):
+        raise ValueError("Unsupported legacy receipt")
+    # Keep the original narrow rules for older envelopes without v2 provenance.
+    elif all(step["ok"] is True for k, step in steps.items() if k != "nse_market_data"):
         require(steps["bse_data"]["status"] == bse["status"] == "COMPLETE", "partial BSE capture")
     elif job == "run-morning":
         require(all(steps[k]["ok"] is False for k in ("nse_reports", "nse_deals", "reference_data"))
@@ -367,8 +551,10 @@ def withheld_capture(directory, day, started, checksum, items, issues):
     require(len(items) == len(expected) == manifest["expected_rows"] == manifest["captured_unique_rows"]
             and {r["news"] for r in items} == set(expected)
             and all((not r["attachment"] and r["state"] == "No attachment shown" and expected[r["news"]] is None)
-                    or (r["state"] == "Listed" and archive.attachment(r["url"]) == r["attachment"]
-                        and archive.request_key(r) == expected[r["news"]]) for r in items),
+                    or (r["attachment"] and archive.request_key(r) == expected[r["news"]]
+                        and ((r["state"] == "Listed" and archive.attachment(r["url"]) == r["attachment"])
+                             or (modern and r["state"] in ("Ambiguous link", "Missing link") and not r["url"])))
+                    for r in items),
             "attachment or identity conflict")
 
 
@@ -402,11 +588,12 @@ def result(client, stored, ref, doc, expected, digest, started, now):
                 "capture and digest disagree")
     proof = dict(status_file=name, status_sha256=ref["status_hash"], finished=status["finished"],
                  pending_downloads=0, pending_text=0)
-    if run["is_trading_day"] and doc["triage_summary"]["pending_items"]:
+    if needs_research_join(doc):
         name, checksum = ref["research"], ref["research_hash"]
         require(name and re.fullmatch(r"research-\d{8}T\d{12}-[0-9a-f]{64}[.]json", name)
                 and name.endswith("-" + checksum + ".json"), "research receipt missing")
-        worker = worker_record(read(name, checksum), digest, doc, now)
+        cutoff = now if run["is_trading_day"] else min(now, datetime.fromisoformat(run["cutoff_time_ist"]))
+        worker = worker_record(read(name, checksum), digest, doc, cutoff)
         require(worker.pop("filing_status") == status, "research and worker status differ")
         proof.update(research_file=name, research=worker)
     return proof
@@ -519,14 +706,14 @@ def release(sync, job, staging, day, started, scheduled, ok, trading):
             observed_task = pool.submit(scheduled_observations, staging, day, started)
             try:
                 overlap = _stage(sync, job, staging, day, started, False, None)
-                return _finish_release(sync, job, staging, day, started, scheduled, ok, trading, pm, overlap)
             finally:
                 try:
                     status = observed_task.result()
                     logging.getLogger(__name__).info("TITAN_PM_OBSERVED status=%s", status)
                 except Exception as exc:
                     logging.getLogger(__name__).warning("TITAN_PM_OBSERVED_HELD reason=%s", type(exc).__name__)
-    overlap = _stage(sync, job, staging, day, started, concurrent_capture, partial)
+    else:
+        overlap = _stage(sync, job, staging, day, started, concurrent_capture, partial)
     return _finish_release(sync, job, staging, day, started, scheduled, ok, trading, pm, overlap)
 
 
@@ -536,25 +723,30 @@ def _finish_release(sync, job, staging, day, started, scheduled, ok, trading, pm
     if not ok:
         with _phase(job, "preserve_upstream"):
             held = preserve(sync, staged, job, day, started, scheduled, "UPSTREAM")
-        _offer(sync, staged, job, staging, day, started, scheduled, held, "UPSTREAM")
         if overlap is not None:
             # Recovery can retain original bytes only. The dispatch still returns failure.
             before, task = overlap
             try:
                 task.result()
-                require(staged and _local_hashes(staged[1]) == before,
-                        "partial publication changed during parallel staging")
             except Exception as exc:
                 logging.getLogger(__name__).error(
                     "TITAN_PM_RECOVERY_HELD upstream=FAILED reason=%s", type(exc).__name__)
-            return
-        if (held and trading is True and scheduled is True and staging is not None
+            if not staged or _local_hashes(staged[1]) != before:
+                logging.getLogger(__name__).error("TITAN_PM_RECOVERY_HELD publication drift")
+                return
+        elif (held and scheduled is True and staging is not None
+                and (trading is True or (trading is False and job == "run-evening"
+                     and (staging / archive.JOBS[job] / day / "bse_data" / "announcements" / "manifest.json").is_file()))
                 and job in archive.JOBS and (staging / archive.JOBS[job] / day / "ingest_summary.json").is_file()
                 and not marker(staging.parent / "processed", started.isoformat()).exists()):
-            # A verified hold is still a failed scan. The child checks the exact inputs
-            # before opening a browser and cannot issue a publication or research receipt.
+            # Preserve the original immutable hold. The bounded evidence-only child
+            # finishes before the private reader snapshots eligible filing receipts.
             with _phase(job, "isolated_capture"):
-                archive.after_sync(job, staging, day, started, withheld=held)
+                try:
+                    archive.after_sync(job, staging, day, started, withheld=held)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("TITAN_CAPTURE_HELD reason=%s", type(exc).__name__)
+        _offer(sync, staged, job, staging, day, started, scheduled, held, "UPSTREAM")
         return
     stage = "FILING"
     try:
@@ -602,6 +794,7 @@ def authorize(client, raw, job, staging, context):
     ann = doc["incoming_evidence"]["bse_announcements"]
     if run["mode"] == "EVENING_DISCOVERY" and not run["is_trading_day"] and not ann["rows"]:
         # An empty list alone cannot establish a zero even when upstream reports success.
+        needs_research_join(doc)  # Validate the closure even when a verified zero skips the worker.
         acquisition = ann.get("acquisition")
         require(ann["rows"] == [] and isinstance(acquisition, dict)
                 and acquisition.get("status") == "VERIFIED_ZERO"
@@ -631,12 +824,26 @@ def authorize(client, raw, job, staging, context):
         require(collect or run["mode"] == "POST_MARKET_REVIEW"
                 or not (any(expected.values()) or doc["triage_summary"]["pending_items"]),
                 "discovery requires a same-run worker")
-        stored = files(client) if collect or any(expected.values()) else {}
+        if collect and 'review_binding' in receipt:
+            # Size-bearing complete listing for the receipt gate AND subset.
+            # Reject duplicate names, missing pages and incomplete searches.
+            from titan.pipeline.filing_subset import _inventory
+            now = datetime.now(IST)
+            stored = _inventory(client, now, monotonic() + max(0, archive.filing_limit(started,now,job)-30))
+        else:
+            stored = files(client) if collect or any(expected.values()) else {}
         if collect:
             ref = parse(marker(folder, started.isoformat()).read_bytes())
             gate["worker"] = result(client, stored, ref, doc, expected, digest, started, datetime.now(IST))
         with _phase(job, "inventory"):
             gate.update(inventory(client, stored, expected))
+    if (scheduled and not closed and job in archive.JOBS and 'review_binding' in receipt
+            and (run['is_trading_day'] or run['mode']=='EVENING_DISCOVERY')):
+        from titan.pipeline.ordinary_evidence import produce
+        gate['ordinary_evidence_required'] = True
+        with _phase(job, "ordinary_research_before_commit"):
+            receipt['ordinary_research'] = produce(client, doc, raw[DIGEST], receipt, gate,
+                catalogue=stored, staging=staging, started=started, clock=lambda: datetime.now(IST))
     require(all((folder / name).read_bytes() == data for name, data in raw.items()),
             "local snapshot changed during filing verification")
     receipt["filing_evidence"] = gate

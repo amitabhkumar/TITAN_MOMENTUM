@@ -54,6 +54,8 @@ def read_preliminary(fetch, *, reference, expected, as_of, withdrawn=()):
         require(len(data) == proof['data_bytes'] and sha(data) == proof['data_sha256'])
         body = parse(data)
         validate_body(body, expected)
+        from titan.pipeline.filing_subset import check_time
+        check_time(body, checked)
         require(body['archive_sha256'] == proof['archive_sha256'])
         return dict(status='PRELIMINARY', evidence=body, claims=_pickup_claims(preliminary=True), **FLAGS)
     except FileNotFoundError:
@@ -115,7 +117,7 @@ def research_summary(result):
     body = result['evidence']
     from titan.pipeline.review_routes import audit_routes
     q, obs = body['queue'], body['observations']
-    supplement = {k:body[k] for k in ('research_handoff','filing_subset','sector_evidence') if k in body}
+    supplement = {k:body[k] for k in ('research_handoff','filing_subset','sector_evidence','scan_checklist') if k in body}
     if 'research_handoff' in body:
         from titan.pipeline.review_worklist import inventory
         supplement['research_inventory'] = inventory(body)

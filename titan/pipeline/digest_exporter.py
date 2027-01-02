@@ -908,6 +908,9 @@ def export_sop_v3_processed_artifacts(
         }
 
     if staged_data and (staged_data.staging_dir / "ingest_summary.json").is_file():
+        from titan.pipeline.scan_checklist import ordinary_inputs
+        digest_payload["scan_inputs"] = ordinary_inputs(
+            staged_data.staging_dir / "ingest_summary.json", digest_payload["run_metadata"], observed_cutoff)
         try:
             summary = json.loads((staged_data.staging_dir / "ingest_summary.json").read_bytes())
             if summary.get("date_tag") == session_date and summary.get("job") == staged_data.staging_dir.parent.name:

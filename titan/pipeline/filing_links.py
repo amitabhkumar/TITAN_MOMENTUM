@@ -23,6 +23,7 @@ def _read(path, ref=None):
 
 def observed_links(doc, staging, started, observed, stop):
     from titan.pipeline.partial_review import _JOBS
+    from titan.pipeline.staged_loader import _announcement_public_time
     from titan.pipeline.consolidation import instant, notice_map
     from titan.ingest.filing_archive import attachment
     run = doc['run_metadata']
@@ -57,7 +58,7 @@ def observed_links(doc, staging, started, observed, stop):
         require(monotonic() < stop)
         name = req['file']
         when = datetime.fromisoformat(req['retrieved_at'])
-        require(re.fullmatch(day+r'_ann_(?:page|recheck)_\d+[.]json', name)
+        require(re.fullmatch(day+r'_ann_(?:page|recheck)_\d+(?:_recheck)?[.]json', name)
                 and req['url'].partition('?')[0] == 'https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w'
                 and req['http_status'] == 200 and start <= when <= end)
         page, page_sha = _read(folder/name, req)
@@ -76,7 +77,9 @@ def observed_links(doc, staging, started, observed, stop):
             file = str(r.get('ATTACHMENTNAME') or '').strip()
             if not item or not file or len(available[file]) != 1 or seen[file] != 1:
                 continue
-            public = instant(r['DissemDT'])
+            public = _announcement_public_time(r)
+            require(public is not None)
+            public = public.astimezone(IST)
             require(item['scrip_code'] == str(r['SCRIP_CD']).strip() and item['attachment'] == file
                     and item['subject'] == r['NEWSSUB'].strip() and instant(item['news_dt']) == public
                     and public.date().isoformat() == day and public <= when)

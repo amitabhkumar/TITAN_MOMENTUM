@@ -492,6 +492,8 @@ def run_ingest_job(
         summary["status"] = "FAILED"
 
     summary["finished_at_ist"] = datetime.now(IST).isoformat()
+    from titan.pipeline.scan_checklist import ingest_inputs
+    summary["scan_inputs"] = ingest_inputs(summary)
     (run_dir / "ingest_summary.json").write_text(
         json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"
     )

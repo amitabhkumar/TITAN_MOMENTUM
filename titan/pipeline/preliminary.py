@@ -228,6 +228,9 @@ def validate_body(body, slot):
     from titan.pipeline import research_handoff, filing_subset
     research_handoff.validate(body)
     filing_subset.validate(body)
+    if 'scan_checklist' in body:
+        from titan.pipeline.scan_checklist import validate
+        validate(body)
     q, reg = body['queue'], body['observations']
     require(q['no_work_claim_allowed'] is False and q['recorded_active_count'] == len(q['active'] or [])
             and q['recorded_active_sha256'] == digest(q['active'] or [])
@@ -271,6 +274,8 @@ def commit(client, body, *, clock):
     slot = body['slot']
     validate_body(body, slot)
     stamp = clock()
+    from titan.pipeline.filing_subset import check_time
+    check_time(body, stamp)
     require(stamp.utcoffset() is not None and stamp.astimezone(IST).date().isoformat() == slot['session']
             and datetime.fromisoformat(slot['observed']) <= stamp <= datetime.fromisoformat(slot['cutoff']))
     prefix = 'RESEARCH-' + slot['session'] + '-' + slot['mode'] + '-' + slot['run']

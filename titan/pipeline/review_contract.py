@@ -273,6 +273,12 @@ def read_set(files, *, hashes, pin, as_of):
     require(files[pin["pdf_name"]].startswith(b"%PDF") and pin["pdf_name"].endswith(stem + ".pdf"))
     from titan.pipeline.review_routes import ordinary_context
     inventory = ordinary_context(doc, frozen, info["price_session"])
+    if 'ordinary_research' in receipt:
+        from titan.pipeline.ordinary_evidence import consume
+        inventory.update(consume(doc, files["sop_v3_latest_session_digest.json"], receipt, as_of))
+    elif (receipt.get('filing_evidence') or {}).get('ordinary_evidence_required') or (
+            'scan_inputs' in doc and (receipt.get('filing_evidence') or {}).get('worker',{}).get('research_file')):
+        raise ValueError('Missing authenticated ordinary evidence')
     return dict(binding=info, routes=routes, **inventory, observed=meta["observed"], accounting=a,
                 pending=tri["pending_items"], warnings=list(warning_rows([doc, recall])),
                 trade_clearance=False, forecast_credit=False)
