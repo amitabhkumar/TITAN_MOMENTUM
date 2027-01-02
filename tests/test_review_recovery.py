@@ -96,6 +96,18 @@ class ReviewTests(unittest.TestCase):
         self.calls["render"].assert_called_once()
         self.assertEqual(self.calls["publish"].call_count, 2)
 
+    def test_conflict_lookup_belongs_to_atomic_winner(self):
+        one = self.state()
+        observed = []
+        def lookup(key):
+            observed.append((key, one.journal.get("record-started")))
+            return self.saved.get(key)
+        one.deliver(**dict(self.calls,lookup=lookup))
+        self.assertEqual(observed[:2],[("record",b"claimed"),("pdf",b"claimed")])
+        self.assertIsNone(one.journal.get("failure-conflict"))
+        self.state().deliver(**self.calls)
+        self.calls["review"].assert_called_once()
+
     def test_interrupted_reasoning_holds_on_restart(self):
         self.calls["review"].side_effect = TimeoutError()
         for _ in range(2):

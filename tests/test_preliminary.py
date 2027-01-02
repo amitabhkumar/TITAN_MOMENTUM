@@ -183,18 +183,17 @@ def test_index_requires_independent_current_pin(case):
     assert query(pin) == 'REJECTED'
 
 
-def test_partial_worker_does_not_delay_offer(tmp_path, monkeypatch):
-    from threading import Event
+def test_partial_worker_finishes_before_offer(tmp_path, monkeypatch):
     monkeypatch.setenv('TITAN_P0_PRIVATE_REVIEW', '1')
-    offered, times = Event(), []
+    times = []
 
     def child(*args):
-        times.append(offered.wait(3))
+        times.append("captured")
 
     with patch('titan.ingest.postmarket_filings.scheduled_observations', child), \
             patch.object(fp, '_stage', return_value=None), \
             patch('titan.pipeline.withheld_review.preserve', return_value='b'*64), \
-            patch.object(fp, '_offer', side_effect=lambda *args: offered.set()):
+            patch.object(fp, '_offer', side_effect=lambda *args: times.append('offered')):
         now = datetime.fromisoformat('2026-03-02T16:02:00+05:30')
         fp.release(SimpleNamespace(), 'run-postmarket', tmp_path, '2026-03-02', now, True, False, True)
-        assert times == [True]
+        assert times == ["captured", "offered"]

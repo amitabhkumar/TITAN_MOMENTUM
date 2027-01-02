@@ -77,7 +77,7 @@ class _Snapshot:
             require(before == _lookup(self.client, folder, name))
 
 
-def _freeze(snapshot, folder, slot, *, download):
+def _freeze(snapshot, folder, slot, *, download, parent=None):
     stem = 'TITAN_V3.0_{session}_{mode}_{run}'.format(**slot)
     record, raw = snapshot.get(folder, stem + '.json', metadata_only=not download)
     seal, encoded = snapshot.get(folder, stem + '.freeze_receipt.json')
@@ -91,6 +91,8 @@ def _freeze(snapshot, folder, slot, *, download):
         frozen = parse(raw)
         require(frozen['freeze_record']['artifact_basename'] == stem and frozen['run_id'] == slot['run']
                 and frozen['mode'] == slot['mode'] and frozen['calendar_gate']['session_date'] == slot['session'])
+        if parent is not None:
+            parent.update(frozen)
     return dict(source_id=record[0], receipt_id=seal[0], receipt_sha256=seal[1])
 
 
@@ -216,7 +218,8 @@ def read_delivery(client, *, folders, withdrawals_id, mode, target, as_of):
         stem = _stem(slot)
         _, revoked = snap.get(control, WITHDRAWALS, expected=withdrawals_id)
         blocked = _blocked(revoked)
-        freeze = _freeze(snap, frozen, slot, download=True)
+        parent = {}
+        freeze = _freeze(snap, frozen, slot, download=True, parent=parent)
         require(freeze == trust['freeze'] and not blocked.intersection((entry[1], freeze['receipt_sha256'])))
         pin, pin_data = snap.get(index, f'PIN-{stem}.json', expected=trust['index_id'])
         require(pin[1] == trust['index_sha256'])
@@ -238,6 +241,11 @@ def read_delivery(client, *, folders, withdrawals_id, mode, target, as_of):
                                    as_of=as_of, withdrawals=blocked)
         snap.confirm()
         if result['status'] == 'PRELIMINARY':
+            from titan.pipeline.review_routes import audit_routes
+            packet_doc = parse(body)
+            result['route_audit'] = audit_routes(
+                packet_doc['routes'], frozen=parent, price_session=packet_doc['price_session'],
+                observed=slot['observed'], cutoff=slot['cutoff'], supplements=packet_doc.get('route_supplements'))
             result.update(selection_id=entry[0], selection_sha256=entry[1], packet_id=packet[0])
         return result
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):

@@ -144,7 +144,16 @@ def register(doc, *, current=None, earlier=None, prior=None):
         detail = doc.get('partial_announcement_review')
         if current is None:
             require(earlier is prior is None and detail is None)
-            if status == 'VERIFIED_EXPORT':
+            if status == 'VERIFIED_ZERO':
+                a = ann['acquisition']
+                require(_clock(a['cutoff']) == observed and ann['rows'] == []
+                        and all(type(src[k]) is int and src[k] == 0 for src, fields in (
+                            (ann, ('total_raw', 'total_unique')),
+                            (a, ('source_rows', 'public_by_cutoff', 'excluded_unknown_time', 'excluded_after_cutoff')))
+                            for k in fields) and not any(q['source'] == 'BSE_ANNOUNCEMENTS' for q in queue))
+                index = {}
+                gaps.append('Verified empty BSE snapshot as of observation. No inference beyond this window.')
+            elif status == 'VERIFIED_EXPORT':
                 index = _verified(ann, queue, run, observed)
             else:
                 require(status == 'UNAVAILABLE' and ann['rows'] == [] and ann['total_unique'] == 0)

@@ -54,6 +54,8 @@ def read_preliminary(fetch, *, reference, expected, as_of, withdrawn=()):
         require(len(data) == proof['data_bytes'] and sha(data) == proof['data_sha256'])
         body = parse(data)
         validate_body(body, expected)
+        from titan.pipeline.filing_subset import check_time
+        check_time(body, checked)
         require(body['archive_sha256'] == proof['archive_sha256'])
         return dict(status='PRELIMINARY', evidence=body, claims=_pickup_claims(preliminary=True), **FLAGS)
     except FileNotFoundError:
@@ -113,17 +115,24 @@ def research_summary(result):
     if result['status'] != 'PRELIMINARY':
         return dict(status=result['status'], claims=_pickup_claims(), **FLAGS)
     body = result['evidence']
+    from titan.pipeline.review_routes import audit_routes
     q, obs = body['queue'], body['observations']
+    supplement = {k:body[k] for k in ('research_handoff','filing_subset','sector_evidence','scan_checklist') if k in body}
+    if 'research_handoff' in body:
+        from titan.pipeline.review_worklist import inventory
+        supplement['research_inventory'] = inventory(body)
     return dict(status='PRELIMINARY', slot=body['slot'], claims=_pickup_claims(preliminary=True),
                 signal_or_reference_session=body['price_session'],
                 original=body['original'], gaps=body['gaps'], metrics=body['metrics'],
+                route_audit=audit_routes(body['routes'], observed=body['slot']['observed'],
+                                         supplements=body.get('route_supplements')),
                 route_status={r['route_id']: r['status'] for r in body['routes']},
                 recorded_active=q['recorded_active_count'], retained_morning=len(q['retained_only']),
                 continuity=q['continuity'], no_work_claim_allowed=False, warnings=len(body['warnings']),
                 bse_status=obs['status'], observed_ids=obs['observed_count'], earlier_only=len(obs['earlier_only']),
                 missing_positions=obs['positions_unobserved'], reported_peak=obs['peak'],
                 verified_signal_rows=len(body['signals']), provisional_snapshot=body['snapshot'] is not None,
-                **FLAGS)
+                **supplement, **FLAGS)
 
 
 def read_indexed_slot(client, index_folder, evidence_folder, *, index_sha256, expected, as_of, withdrawn=()):

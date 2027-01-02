@@ -7,7 +7,7 @@ import pytest
 
 
 # Sorted UTF-8 pytest node IDs, joined by one newline with no final newline.
-BASELINE = "ba4232b043294f12a6df96af87f7d1dfa63fbbe90a6808706db0d9e6ecf9616c"
+BASELINE = "c195ef517a22af1cb5aceb7c7521c70d6029d333f0d0e61ae4ce3a338ee4d89e"
 
 
 def _required():

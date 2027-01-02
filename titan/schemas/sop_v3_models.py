@@ -388,6 +388,8 @@ class EveningParentStatus(BaseModel):
 
 
 class FreezeRecord(BaseModel):
+    # Bound to original JSON before readback and independently checked at index creation.
+    weekly_evidence: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     artifact_basename: str
     json_state: JsonFreezeState
     durably_frozen: bool

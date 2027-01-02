@@ -1921,6 +1921,56 @@ def _var_groups(dest: Path, target: str, result: dict[str, Any]) -> None:
     result.update(status="VALIDATED_SNAPSHOT")
 
 
+# An adjacent edition is never evidence of a requested year's holidays.
+# Updating a bundled calendar requires reviewing its pin before rollover use.
+_ROLLOVER_PINS = {
+    2026: "10840be7ca32272dddfe70169f9b1238a7e801ac6372ec9793ff83b13b6252e5",
+    2027: "eeb65d9e66278128897b4e401a1e4a63a4d38a48a07c136660f5e929d1316255",
+}
+
+
+def _calendar_rollover(target, rows, caption, source, result, observed, directory=None):
+    """Allow a reviewed December rollover only for Bhavcopy candidate selection."""
+    day = date.fromisoformat(target)
+    start = datetime.fromisoformat(result["started_at"])
+    stop = datetime.fromisoformat(observed)
+    year = day.year + 1
+    if (day.month != 12 or start.utcoffset() is None or stop.utcoffset() is None or start > stop
+            or start.astimezone(IST).date() != day or stop.astimezone(IST).date() != day
+            or result.get("requested_report_date") != target
+            or result.get("page_http_status") != 200 or result.get("access_errors") != []
+            or source != result.get("source_url") or source != ROOT + SOURCES["calendar"][0]
+            or not caption.startswith(f"Trading Holidays for {year} - Equity Segment,")):
+        raise ValueError("Unverified equity calendar rollover")
+    base = directory or Path(__file__).resolve().parents[1] / "calendars"
+    verified = {}
+    for y in (day.year, year):
+        path = base / f"nse_bse_{y}.json"
+        data = path.read_bytes()
+        pin = hashlib.sha256(data).hexdigest()
+        if pin != _ROLLOVER_PINS.get(y):
+            raise ValueError("Unreviewed equity calendar version")
+        saved = json.loads(data)
+        if (saved["year"] != y or not official(saved["source"])
+                or date.fromisoformat(saved["reviewed_at"]) >= day
+                or saved.get("official") is False or saved.get("status") == "provisional"):
+            raise ValueError("Unavailable equity calendar as of requested day")
+        verified[str(y)] = dict(file=path.name, sha256=pin, source=saved["source"],
+                                nse_sources=saved["nse_sources"], reviewed_at=saved["reviewed_at"])
+        if y == day.year:
+            prior = saved
+    if (saved.get("official") is not True or saved.get("segment") != "Equity"
+            or date.fromisoformat(saved["published_at"]) > day
+            or [r["date"] for r in rows] != saved["holidays"]):
+        raise ValueError("Live equity dates disagree with reviewed next-year edition")
+    return dict(requested_date=target, observed_at=observed, observed_year=year,
+                live_source=source, live_caption=caption, editions=verified,
+                published_at=saved["published_at"], circulars=saved["circulars"],
+                requested_holidays=prior["holidays"], special_sessions=prior.get("special_sessions", []),
+                pending_special_sessions=list(prior.get("pending_special_sessions", {})),
+                scope="Reviewed requested-year dates only. Final dated Bhavcopy still required.")
+
+
 def adapt(
     context: Any,
     page: Any,
@@ -2205,24 +2255,36 @@ def adapt(
         tables = page.locator("table").evaluate_all(
             """ts=>ts.map(t=>({caption:t.caption?.innerText||'',rows:[...t.rows].map(r=>[...r.cells].map(c=>c.innerText))}))"""
         )
-        write_blob(dest, "holiday_tables.json", json.dumps({"text": snap["text"], "tables": tables}, ensure_ascii=False, indent=2).encode())
+        table_receipt = write_blob(dest, "holiday_tables.json", json.dumps(
+            {"text": snap["text"], "tables": tables}, ensure_ascii=False, indent=2).encode())
         chosen = [t for t in tables if "Equity Segment" in t["caption"] and "Currency" not in t["caption"]]
         if len(chosen) != 1:
             raise ValueError("Cannot uniquely identify equity holiday table by caption")
         t = chosen[0]
         rows = []
-        for row in t["rows"][1:]:
-            if len(row) != 4:
+        for position, row in enumerate(t["rows"][1:], 1):
+            if len(row) != 4 or not row[1].strip() or row[0].strip().rstrip(".") != str(position):
                 raise ValueError("Holiday row shape changed")
             d = datetime.strptime(row[2], "%d-%b-%y").date()
-            if d.year != date.fromisoformat(target).year or d.strftime("%A") != row[3]:
+            if d.strftime("%A") != row[3] or (rows and d.isoformat() <= rows[-1]["date"]):
                 raise ValueError("Holiday year/weekday mismatch")
             rows.append({"date": d.isoformat(), "holiday": row[1], "weekday": row[3], "segment": "Equity and Equity Derivatives"})
+        years = {date.fromisoformat(r["date"]).year for r in rows}
+        caption_years = {int(y) for y in re.findall(r"\b20[0-9]{2}\b", t["caption"])}
+        if len(years) != 1 or (caption_years and years != caption_years):
+            raise ValueError("Missing, mixed or contradictory calendar years")
+        if years != {date.fromisoformat(target).year}:
+            receipt = _calendar_rollover(target, rows, t["caption"], page.url, result, now())
+            result["calendar_rollover"] = dict(receipt, live_table=table_receipt)
         result["exports"] = [export_rows(dest, "equity_holidays", rows, ["date", "holiday", "weekday"], page.url, t["caption"])]
         result["special_session_notices"] = [
             line for line in snap["text"].splitlines() if "Muhurat" in line or "separate circular" in line
         ]
-        result.update(status="VALIDATED_DATED_RECORDS", coverage="Annual equity holiday table")
+        if "calendar_rollover" in result:
+            # A valid adjacent edition must never advance the requested year's watermark.
+            result.update(status="NEXT_YEAR_TABLE_ONLY", coverage=result["calendar_rollover"]["scope"])
+        else:
+            result.update(status="VALIDATED_DATED_RECORDS", coverage="Annual equity holiday table")
     elif key == "price_bands":
         from titan.ingest.bse_details import fetch_details
 

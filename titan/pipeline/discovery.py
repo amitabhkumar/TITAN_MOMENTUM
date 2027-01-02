@@ -24,7 +24,6 @@ from titan.schemas.sop_v3_models import (
     AssessedDecision,
     CohortType,
     DecisionBucket,
-    Direction,
     ExtensionReview,
     PendingItem,
     RoutineItem,
@@ -33,8 +32,18 @@ from titan.schemas.sop_v3_models import (
     UniqueItemAccounting,
 )
 
+@dataclass(slots=True, kw_only=True)
+class _ReviewState:
+    """Keep comparison state outside frozen report fields exported by vars(triage)."""
+    run_id: str = ""
+    session_date: str = ""
+    cutoff: datetime | None = None
+    comparison_candidates: frozenset[tuple[str, str]] = frozenset()
+    comparison_applied: bool = False
+
+
 @dataclass
-class DiscoveryTriageResult:
+class DiscoveryTriageResult(_ReviewState):
     accounting: UniqueItemAccounting
     routine_items: list[RoutineItem] = field(default_factory=list)
     pending_items: list[PendingItem] = field(default_factory=list)
@@ -43,6 +52,13 @@ class DiscoveryTriageResult:
     developing_restriction_items: list[AssessedDecision] = field(default_factory=list)
     rejected_thesis_items: list[AssessedDecision] = field(default_factory=list)
     momentum_scan: MomentumScan | None = None
+    def review_scope(self) -> dict:
+        from titan.pipeline.qualitative_placement import review_scope
+        return review_scope(self)
+
+    def apply_comparison(self, *, scope_sha256: str, findings: list[dict]) -> DiscoveryTriageResult:
+        from titan.pipeline.qualitative_placement import apply_comparison
+        return apply_comparison(self, scope_sha256=scope_sha256, findings=findings)
 
 
 def _resolve_security_and_return(
@@ -116,7 +132,7 @@ def run_discovery_triage(
 ) -> DiscoveryTriageResult:
     """
     Triage staged BSE announcements and NSE bulk/block deals into SOP V3.0 buckets
-    with strict lineage deduplication, access checks, and max-5 placement caps.
+    with lineage deduplication and access checks. Leave publication to the reviewer.
     """
     # A dated technical observation is its own research item even when the issuer has news.
     # Without an explicit cutoff a legacy caller cannot establish a point-in-time scan.
@@ -193,7 +209,7 @@ def run_discovery_triage(
     routine_items: list[RoutineItem] = []
     pending_items: list[PendingItem] = []
     developing_items: list[AssessedDecision] = []
-    candidate_pool: list[tuple[float, AssessedDecision]] = []
+    comparison_candidates: set[tuple[str, str]] = set()
 
     seen_lineages: set[str] = set()
     for ev in raw_events:
@@ -295,36 +311,43 @@ def run_discovery_triage(
             )
 
         direction = review.direction
-        ret_val = prior_ret if prior_ret is not None else 0.0
+        extended = prior_ret is not None and prior_ret >= 5.0
         ext_review = ExtensionReview(
             prior_rise_pct=prior_ret,
-            requires_extension_review=ret_val >= 5.0,
+            requires_extension_review=extended,
             extension_assessment=(
-                f"Prior session return {ret_val:+.2f}% >= +5.0%; requires extension/exhaustion review."
-                if ret_val >= 5.0
-                else (f"Prior session return {ret_val:+.2f}% within normal pre-catalyst range."
+                f"Prior session return {prior_ret:+.2f}% >= +5.0%; requires extension/exhaustion review."
+                if extended
+                else (f"Prior session return {prior_ret:+.2f}% below the +5% extension trigger."
                       if prior_ret is not None else "Prior session return unavailable for the verified listing.")
             ),
         )
         market_ctx = staged.build_market_context(sector_name)
 
-        is_restricted = access.label != AccessLabel.NO_KNOWN_CONSTRAINT
         from titan.pipeline.question_scope import warnings
         unresolved = warnings(getattr(staged, "open_questions", None), sec)
-        register_only = is_restricted or review.research_only or bool(unresolved)
-        initial_bucket = (
-            DecisionBucket.DEVELOPING_RESTRICTION
-            if register_only
-            else (DecisionBucket.FLAGGED if direction == Direction.UNCERTAIN else DecisionBucket.HEADLINE)
-        )
-
+        # A reading of one filing is not a comparison with other opportunities.
+        # Preserve restricted research and inherited warnings in full. No
+        # first-five allocation, points, directional bonus or issuance credit.
         assessment = review.assessment_fields()
+        if review.research_only:
+            state = "Research-only import. No placement."
+        elif access.label != AccessLabel.NO_KNOWN_CONSTRAINT or unresolved:
+            # Retain the existing producer's access/warning controls. The
+            # independent reviewer sees all these cases in the full register.
+            state = "Register only. Review access and open warnings before placement."
+        else:
+            state = "Unranked candidate for qualitative comparison."
+            comparison_candidates.add((decision_id, event_id))
+        assessment["ranking_tradeoff_and_displacement"] = (
+            state + " " + assessment["ranking_tradeoff_and_displacement"]
+        )
         card = AssessedDecision(
             decision_id=decision_id,
             event_id=event_id,
             lineage_id=lineage_id,
             security=sec,
-            bucket=initial_bucket,
+            bucket=DecisionBucket.DEVELOPING_RESTRICTION,
             setup_type=ev["setup_type"],
             direction=direction,
             public_timing=ev["public_time"],
@@ -335,44 +358,15 @@ def run_discovery_triage(
             access_status=access,
             inherited_open_warnings=unresolved,
             **assessment,
-            cohort=CohortType.FROZEN_UNISSUED if register_only else CohortType.PRE_OPEN_ISSUED,
+            cohort=CohortType.FROZEN_UNISSUED,
         )
 
-        if register_only:
-            developing_items.append(card)
-        else:
-            score = abs(ret_val) + (5.0 if direction != Direction.UNCERTAIN else 0.0)
-            candidate_pool.append((score, card))
+        developing_items.append(card)
 
     # An exchange trade row has no completed issuer assessment. Preserve it as evidence.
     pending_items.extend(pending_deals(staged, run_id))
 
-    # Preserve the existing ordering and caps. Overflow is unissued research.
-    candidate_pool.sort(key=lambda item: item[0], reverse=True)
-    headline_decisions: list[AssessedDecision] = []
-    flagged_decisions: list[AssessedDecision] = []
-    rejected_thesis_items: list[AssessedDecision] = []
-
-    for _score, card in candidate_pool:
-        if len(headline_decisions) < 5 and card.direction != Direction.UNCERTAIN:
-            headline_decisions.append(card.model_copy(update={"bucket": DecisionBucket.HEADLINE}))
-        elif len(flagged_decisions) < 5:
-            flagged_decisions.append(card.model_copy(update={"bucket": DecisionBucket.FLAGGED}))
-        else:
-            developing_items.append(card.model_copy(update={
-                "bucket": DecisionBucket.DEVELOPING_RESTRICTION,
-                "cohort": CohortType.FROZEN_UNISSUED,
-                "ranking_tradeoff_and_displacement": (
-                    "Assessed overflow. No publication slot. " + card.ranking_tradeoff_and_displacement
-                ),
-            }))
-
-    assessed_total = (
-        len(headline_decisions)
-        + len(flagged_decisions)
-        + len(developing_items)
-        + len(rejected_thesis_items)
-    )
+    assessed_total = len(developing_items)
     pending_items.extend(technical_items)
     accounting = UniqueItemAccounting(
         raw_items=bse_row_count + len(staged.nse_deals) + len(technical_items),
@@ -380,7 +374,7 @@ def run_discovery_triage(
         routine_items=len(routine_items),
         assessed_items=assessed_total,
         pending_items=len(pending_items),
-        candidate_signals_separate=len(headline_decisions) + len(flagged_decisions),
+        candidate_signals_separate=len(comparison_candidates),
     )
 
     return DiscoveryTriageResult(
@@ -388,8 +382,7 @@ def run_discovery_triage(
         momentum_scan=momentum_scan,
         routine_items=routine_items,
         pending_items=sorted(pending_items, key=lambda p: p.research_priority != "Priority"),
-        headline_decisions=headline_decisions,
-        flagged_decisions=flagged_decisions,
+        run_id=run_id, session_date=session_date, cutoff=cutoff,
+        comparison_candidates=frozenset(comparison_candidates),
         developing_restriction_items=developing_items,
-        rejected_thesis_items=rejected_thesis_items,
     )

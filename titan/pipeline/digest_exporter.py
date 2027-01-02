@@ -908,6 +908,9 @@ def export_sop_v3_processed_artifacts(
         }
 
     if staged_data and (staged_data.staging_dir / "ingest_summary.json").is_file():
+        from titan.pipeline.scan_checklist import ordinary_inputs
+        digest_payload["scan_inputs"] = ordinary_inputs(
+            staged_data.staging_dir / "ingest_summary.json", digest_payload["run_metadata"], observed_cutoff)
         try:
             summary = json.loads((staged_data.staging_dir / "ingest_summary.json").read_bytes())
             if summary.get("date_tag") == session_date and summary.get("job") == staged_data.staging_dir.parent.name:
@@ -1025,6 +1028,8 @@ def export_sop_v3_processed_artifacts(
                     ann["identity_reference"] = binding["code"]
                     ann["identity_status"] = "RESEARCH_ONLY"
                     ann["access_label"] = "Unknown"
+        from titan.pipeline.sector_context import build
+        digest_payload["sector_evidence"] = build(digest_payload, staged_data)
     if weekly_review is not None:
         if (report.mode != RunMode.WEEKLY_REVIEW or weekly_review["review_run_id"] != report.run_id
                 or weekly_review["review_date_saturday"] != session_date):

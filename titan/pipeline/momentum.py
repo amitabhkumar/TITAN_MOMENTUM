@@ -126,6 +126,9 @@ def scan_momentum(
         validation["route_checks"] = measure(history, listings)
     except (ArithmeticError, LookupError, TypeError, ValueError, AttributeError) as exc:
         validation["route_checks"] = {"status": "Held", "reason": type(exc).__name__}
+    from titan.pipeline.sector_context import capture
+    if staged is not None:
+        staged.sector_windows = capture(history, listings, validation["route_checks"])
     gaps = list(history.gaps)
     gaps.extend(validation["notices"])
     if any(verified[k] != n for k, n in validation["matched_counts"].items()):

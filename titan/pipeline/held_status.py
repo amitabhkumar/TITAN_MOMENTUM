@@ -32,7 +32,12 @@ def _metrics(doc, price_session):
     proof = scan['validation']
     n = scan['listing_count']
     require(scan['signal_session'] == proof['signal_session'] == price_session)
-    require(type(n) is int and n > 0 and n + len(proof['held']) == proof['supplied']
+    if type(n) is int and n == 0:
+        require(scan['observations'] == [] and proof['status'] not in ('Verified', 'Complete', 'Matched')
+                and all(type(value) is int and value == 0 for counts in
+                        (scan['metric_counts'], scan['provisional_metric_counts'], proof['matched_counts'])
+                        for value in counts.values()))
+    require(type(n) is int and n >= 0 and n + len(proof['held']) == proof['supplied']
             and all(type(proof[k]) is int and 0 <= proof[k] <= n for k in ('verified','provisional'))
             and proof['verified'] + proof['provisional'] == n)
     reasons = []
@@ -54,7 +59,7 @@ def _metrics(doc, price_session):
         require(type(v) is type(p) is type(proof['matched_counts'][name]) is int
                 and 0 <= v <= proof['verified'] and 0 <= p <= proof['provisional']
                 and v == proof['matched_counts'][name])
-        usable = v > 0 and proof['status'] in ('Partial', 'Verified', 'Complete')
+        usable = v > 0 and proof['status'] in ('Partial', 'Verified', 'Complete', 'Matched')
         reason = [f'{name.upper()} verified for {v} of {n} scanned listings']
         if not usable:
             reason.append('VERIFIED_READING_UNAVAILABLE')

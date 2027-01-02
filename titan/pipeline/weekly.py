@@ -224,6 +224,7 @@ class WindowPerformanceSummary(BaseModel):
     h3_final_mean_signed_pct: float | None = None
     h5_final_mean_signed_pct: float | None = None
     baseline_scored_count: int | None
+    baseline_by_side: dict = Field(default_factory=dict)
     baseline_hit_rate_pct: float | None = None
     baseline_mean_signed_return_pct: float | None = None
     edge_vs_baseline_hit_rate_pp: float | None = None
@@ -353,24 +354,16 @@ def _aggregate_window(
         base_picks.extend(b.top5_negative)
 
     scored_base = [p for p in base_picks if p.realized_signed_return_pct is not None]
-    base_correct = sum(1 for p in scored_base if float(p.realized_signed_return_pct) > 0.0)
-    base_hit_rate = (base_correct / len(scored_base) * 100.0) if scored_base else None
-    base_mean_ret = (
-        sum(float(p.realized_signed_return_pct) for p in scored_base) / len(scored_base)
-        if scored_base
-        else None
-    )
-
-    edge_hit_pp = (
-        (pre_hit_rate - base_hit_rate)
-        if (pre_hit_rate is not None and base_hit_rate is not None)
-        else None
-    )
-    edge_ret_pp = (
-        (pre_mean_ret - base_mean_ret)
-        if (pre_mean_ret is not None and base_mean_ret is not None)
-        else None
-    )
+    # Opposite signal directions are distinct comparisons. Unpaired samples
+    # cannot establish an edge or be pooled into one measure of performance.
+    split = {}
+    for side in ("Positive", "Negative"):
+        returns = [float(p.realized_signed_return_pct) for p in scored_base if p.side == side]
+        split[side] = dict(
+            count=len(returns),
+            hit_rate_pct=100 * sum(v > 0 for v in returns) / len(returns) if returns else None,
+            mean_signed_return_pct=sum(returns) / len(returns) if returns else None,
+        )
 
     fail_counts = summarize_failures_by_category(failures)
     weighting_cnt = sum(1 for f in failures if f.is_weighting_question_not_oversight)
@@ -398,10 +391,7 @@ def _aggregate_window(
         h3_final_mean_signed_pct=_horizon_mean("H3"),
         h5_final_mean_signed_pct=_horizon_mean("H5"),
         baseline_scored_count=len(scored_base) if baselines is not None else None,
-        baseline_hit_rate_pct=base_hit_rate,
-        baseline_mean_signed_return_pct=base_mean_ret,
-        edge_vs_baseline_hit_rate_pp=edge_hit_pp,
-        edge_vs_baseline_mean_return_pp=edge_ret_pp,
+        baseline_by_side=split if baselines is not None else {},
         top20_gainers_opportunities=(
             sum(r.top20_gainers_recall.denominator for r in recall_reports) if recall_reports is not None else None
         ),
@@ -513,6 +503,10 @@ def generate_weekly_strategy_review(
     week_obs = [o for o in all_observations if _in_week(o.outcome.signal_date)]
     week_base = [b for b in all_baselines if _in_week(b.session_date)] if all_baselines is not None else None
     week_rec = [r for r in all_recall_reports if _in_week(r.session_date)] if all_recall_reports is not None else None
+    if all_baselines and not week_base:
+        week_base = None  # A cumulative-only historical input cannot fill this week's gap.
+    if all_recall_reports and not week_rec:
+        week_rec = None
     week_fail = [f for f in all_failures if _in_week(f.session_date)]
     week_frz = [
         fr
@@ -570,18 +564,25 @@ def generate_weekly_strategy_review(
     if all_recall_reports is None:
         unavailable_inputs.append("Verified independent missed-mover recall history is unavailable.")
 
+    def side_summary(side):
+        group = weekly_sum.baseline_by_side.get(side)
+        if not group or not group["count"]:
+            return f"{side} N/A"
+        return (f"{side} {group['count']} observations, {group['hit_rate_pct']:.1f}% directional hits, "
+                f"{group['mean_signed_return_pct']:+.2f}% mean signed repricing")
+
     questions = [
         WeeklyQuestionAnswer(
             question_id="Q1",
             question_title="Directional & Follow-Through Edge vs Same-Cutoff RVOL20 Baseline",
             answer_summary=(
                 f"Weekly PreOpenIssued hit rate: {weekly_sum.pre_open_hit_rate_pct if weekly_sum.pre_open_hit_rate_pct is not None else 'N/A'}% "
-                f"({weekly_sum.pre_open_correct_count}/{weekly_sum.pre_open_scored_count}) vs Baseline: "
-                f"{weekly_sum.baseline_hit_rate_pct if weekly_sum.baseline_hit_rate_pct is not None else 'N/A'}%. "
+                f"({weekly_sum.pre_open_correct_count}/{weekly_sum.pre_open_scored_count}). "
+                f"RVOL20 baseline. {side_summary('Positive')}. {side_summary('Negative')}. "
                 f"Cumulative PreOpenIssued hit rate: {cum_sum.pre_open_hit_rate_pct if cum_sum.pre_open_hit_rate_pct is not None else 'N/A'}% "
-                f"(Edge={cum_sum.edge_vs_baseline_hit_rate_pp if cum_sum.edge_vs_baseline_hit_rate_pp is not None else 'N/A'} pp; "
+                f"(No pooled edge claim. "
                 f"H1={cum_sum.h1_final_mean_signed_pct}, H3={cum_sum.h3_final_mean_signed_pct}, H5={cum_sum.h5_final_mean_signed_pct})."
-                + (" Same-cutoff baseline history is unavailable." if all_baselines is None else "")
+                + (" Same-cutoff baseline history is unavailable." if week_base is None else "")
             ),
         ),
         WeeklyQuestionAnswer(
@@ -603,7 +604,7 @@ def generate_weekly_strategy_review(
                 f"Losers Headline={weekly_sum.top20_losers_headline_hits}/{weekly_sum.top20_losers_opportunities} "
                 f"(Expanded={weekly_sum.top20_losers_expanded_hits}/{weekly_sum.top20_losers_opportunities}). "
                 f"Cumulative Top-20 opps={gov.cumulative_top20_opportunities}."
-                if all_recall_reports is not None else "Verified independent missed-mover recall history is unavailable."
+                if week_rec is not None else "Verified independent missed-mover recall history is unavailable."
             ),
         ),
         WeeklyQuestionAnswer(

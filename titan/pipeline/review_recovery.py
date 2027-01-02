@@ -234,14 +234,20 @@ class Handoff:
             if (self.journal.get("failure-validation") is not None
                     or self.journal.get("failure-conflict") is not None):
                 raise Hold("Input previously rejected")
-            if self.journal.get("record") is None:
-                if lookup("record") is not None or lookup("pdf") is not None:
-                    self._stop("conflict")
         except Hold:
             raise
         except Exception:
             self._stop("validation")
-        record = self._stage("record", review, check_record)
+
+        def first_review():
+            # Only the atomic winner can check for pre-existing output. A
+            # slower peer might see the winner's just-published record and
+            # permanently mark a valid slot as conflicting.
+            if lookup("record") is not None or lookup("pdf") is not None:
+                self._stop("conflict")
+            return review()
+
+        record = self._stage("record", first_review, check_record)
         self._save("record", record, lookup, publish)
         def check(data):
             return check_pdf(record, data)

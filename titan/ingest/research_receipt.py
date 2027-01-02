@@ -82,6 +82,21 @@ def verified_match(q, ann, prior):
         return False
 
 
+def needs_research_join(doc):
+    """A closure can have fresh disclosures. Use the same calendar proof on both paths."""
+    run = doc["run_metadata"]
+    check(type(run["is_trading_day"]) is bool, "Missing trading session state")
+    if run["mode"] == "EVENING_DISCOVERY" and (not run["is_trading_day"] or "market_closure" in run):
+        from titan.pipeline.preliminary import _closed_evening
+        _closed_evening(doc, dict(session=run["session_date"], target=doc["handoff"]["target"],
+                                  cutoff=run["cutoff_time_ist"]))
+        check(doc.get("technical_assessments", {}).get("rows", []) == [],
+              "Closure cannot issue fresh technical assessments")
+    elif not run["is_trading_day"]:
+        return False
+    return bool(doc["triage_summary"]["pending_items"])
+
+
 def finish(directory, day, store, deadline, prepared):
     from titan.ingest.filing_archive import request_key
     folder = Path(directory).parents[4] / "processed"
@@ -90,6 +105,9 @@ def finish(directory, day, store, deadline, prepared):
         return None
     from titan.pipeline.handoff import read_pair
     raw = path.read_bytes()
+    expected = getattr(store, "source_digest_sha256", None)
+    if expected is not None:
+        check(digest(raw) == expected, "Collector input changed before research")
     mode = {"ingest-eod":"EVENING_DISCOVERY","ingest-morning":"MORNING_SCAN"}.get(
         Path(directory).parents[2].name)
     doc = read_pair(folder, session=day, mode=mode, as_of=instant(prepared))
@@ -97,7 +115,9 @@ def finish(directory, day, store, deadline, prepared):
     run = doc["run_metadata"]
     check(mode and run["mode"] == mode and run["session_date"] == day and
           instant(run["completion_time_ist"]) <= instant(prepared), "Worker and digest differ")
-    if not run["is_trading_day"] or not doc.get("triage_summary", {}).get("pending_items"):
+    transport = getattr(store, "transport", None)
+    held = transport and transport.get("withheld_sha256")
+    if not needs_research_join(doc):
         return None
     technical = doc.get("technical_assessments", {}).get("rows", [])
     seeds = [review_seed(folder, prepared)]
@@ -135,10 +155,17 @@ def finish(directory, day, store, deadline, prepared):
     check(not getattr(store, "invalid_reviews", False), "Unverified archive source")
     from titan.ingest.filing_archive import stamp
     prepared = stamp()
+    if not run["is_trading_day"]:
+        check(instant(doc["generated_at_ist"]) <= instant(prepared) <= instant(run["cutoff_time_ist"]),
+              "Closure research outside this scan")
     obj = join(doc, technical, prepared, seeds=seeds, proofs=store.proofs)
     obj["source_digest_sha256"] = digest(raw)
-    if getattr(store, "transport", None):
-        obj["filing_status"] = store.transport
+    if transport:
+        obj["filing_status"] = transport
+    if held:
+        check(transport["publishable"] is False and transport["day"] == day
+              and re.fullmatch("[a-f0-9]{64}", held), "Foreign hold")
+        obj.update(publishable=False, watermark_advance=False, withheld_sha256=held)
     data = encode(obj)
     name = "research-"+instant(prepared).strftime("%Y%m%dT%H%M%S%f")+"-"+digest(data)+".json"
     check(time.monotonic()+6 < deadline, "Insufficient time for receipt readback")

@@ -72,7 +72,15 @@ def validate(folder, *, report, freeze, expected_run, revision, session, mode, a
     queue = inventory(doc)
     require(queue == proof["queue"] and queue["queue_sha256"] == meta["queue_sha256"])
     require(parse(local("sop_v3_publication_receipt.json")) == proof)
-    return dict(run=expected_run, mode=mode, session=session, target=meta["target"], queue=queue,
+    from titan.pipeline.review_routes import ordinary_context
+    context = ordinary_context(doc, original, proof["review_binding"]["price_session"])
+    if 'ordinary_research' in proof:
+        from titan.pipeline.ordinary_evidence import consume
+        context.update(consume(doc, raw, proof, as_of))
+    elif (proof.get('filing_evidence') or {}).get('ordinary_evidence_required') or (
+            'scan_inputs' in doc and (proof.get('filing_evidence') or {}).get('worker',{}).get('research_file')):
+        raise ValueError('Missing authenticated ordinary evidence')
+    return dict(**context, run=expected_run, mode=mode, session=session, target=meta["target"], queue=queue,
                 revision=revision, parent=proof["frozen_sha256"], completeness=run["completeness"],
                 routes={r["route_id"]: r["status"] for r in doc["routes_coverage"]},
                 requires_review=True, trade_clearance=False, forecast_credit=False)
