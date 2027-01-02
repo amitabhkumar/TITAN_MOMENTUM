@@ -7,7 +7,11 @@ from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ('titan/__init__.py', 'titan/pipeline/__init__.py',
+           'titan/pipeline/review_routes.py', 'titan/pipeline/route_scope.py',
+           'titan/pipeline/window_evidence.py',
            'titan/pipeline/review_contract.py', 'titan/pipeline/preliminary.py',
+           'titan/pipeline/research_handoff.py', 'titan/pipeline/filing_subset.py',
+           'titan/pipeline/review_worklist.py',
            'titan/pipeline/worker_status.py', 'titan/pipeline/scheduled_reader.py',
            'titan/pipeline/review_delivery.py', 'titan/pipeline/connector_pickup.py')
 

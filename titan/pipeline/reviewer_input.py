@@ -72,7 +72,9 @@ def validate(folder, *, report, freeze, expected_run, revision, session, mode, a
     queue = inventory(doc)
     require(queue == proof["queue"] and queue["queue_sha256"] == meta["queue_sha256"])
     require(parse(local("sop_v3_publication_receipt.json")) == proof)
-    return dict(run=expected_run, mode=mode, session=session, target=meta["target"], queue=queue,
+    from titan.pipeline.review_routes import ordinary_context
+    context = ordinary_context(doc, original, proof["review_binding"]["price_session"])
+    return dict(**context, run=expected_run, mode=mode, session=session, target=meta["target"], queue=queue,
                 revision=revision, parent=proof["frozen_sha256"], completeness=run["completeness"],
                 routes={r["route_id"]: r["status"] for r in doc["routes_coverage"]},
                 requires_review=True, trade_clearance=False, forecast_credit=False)

@@ -133,7 +133,16 @@ def publish_preliminary(sync, staged, job, staging, day, started, held, stage, *
     folder = staging.parent / 'processed'
     require(all((folder / k).read_bytes() == raw[k] for k in NAMES))
     frozen = (sync.frozen_dir/(stem+'.json')).read_bytes()
-    if mode != 'POST_MARKET_REVIEW':
+    if mode == 'EVENING_DISCOVERY' and run.get('is_trading_day') is False:
+        original = parse(frozen)
+        gate = original['calendar_gate']
+        # A closure has no new scan. Require the independently frozen record to agree.
+        require(gate['is_trading_day'] is False and gate['exchange_calendar_checked'] is True
+                and gate['is_special_session'] is False and gate['session_date'] == day
+                and gate['cutoff_time_ist'] == run['cutoff_time_ist']
+                and original['run_id'] == run['run_id'] and original['mode'] == mode
+                and original['momentum_scan'] is None and 'momentum_scan' not in doc)
+    elif mode != 'POST_MARKET_REVIEW':
         require(parse(frozen)['momentum_scan'] == doc['momentum_scan'])
     checked = validate(folder, report=frozen,
         freeze=(sync.frozen_dir/(stem+'.freeze_receipt.json')).read_bytes(),
@@ -152,6 +161,10 @@ def publish_preliminary(sync, staged, job, staging, day, started, held, stage, *
             packet['gaps'].append('Prior scoped answers unverified. Questions remain open.')
         elif evidence['status'] != 'VERIFIED':
             packet['gaps'].append('Earlier BSE capture unverified. Only current observations are included.')
+    from titan.pipeline.research_handoff import attach_parents
+    from titan.pipeline.filing_subset import enrich
+    attach_parents(packet, sync.client)
+    enrich(packet, doc, sync.client, clock=clock, staging=staging, started=started)
     ref = private.checkpointed_commit(sync.client, packet, clock=clock, with_index=True,
                                       ledger_path=getattr(sync, "private_review_ledger", None))
     control = getattr(sync, 'private_review_control', None)

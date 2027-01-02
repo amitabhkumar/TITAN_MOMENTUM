@@ -86,7 +86,7 @@ def signal_review(q, signal, session, observed, benchmark, context=None):
         require(1 <= len(peers) <= 3 and len({x["isin"] for x in peers} | {v["isin"]}) == len(peers)+1,
                 "Missing or repeated comparator")
         for w in ("1", "3", "5", "20"):
-            if w == "20" and (not c["periods"][w] or any(not p["returns"].get(w) for p in peers)):
+            if w == "20" and (c["periods"].get(w) is None or any(p["returns"].get(w) is None for p in peers)):
                 gaps.append("20-session peer comparison unavailable")
                 continue
             own = number(c["periods"][w])
@@ -99,6 +99,10 @@ def signal_review(q, signal, session, observed, benchmark, context=None):
                 opposite.append(f"{w}-session relative change {delta:+.2f} pp")
         evidence.update(peer_comparisons=contrasts, industry=c["industry"], peer_set=peers,
                         historical_industry_medians=c["industry_medians"], comparison_basis=c["basis"])
+        if c.get("historical_sector_medians"):
+            evidence.update(historical_sector=c["sector"], historical_sector_medians=c["historical_sector_medians"],
+                            historical_reference_sha256=c["reference_sha256"])
+            gaps.append("Historical cohorts only. Current classification and operating comparability unverified.")
         if c.get("index_windows"):
             evidence["sector_comparison"] = c["index_windows"]
         if c.get("turnover_quality") == "Observed":
@@ -164,6 +168,8 @@ def technical_queue(digest, contexts=None):
              if x["source"] in ("NSE official EOD BhavCopy", "BSE official EOD BhavCopy")]
     counts = Counter(x["event_id"] for x in items)
     seen = Counter(x["signal_id"] for x in obs)
+    from titan.pipeline.sector_context import signal_contexts
+    supplied = signal_contexts(digest) if contexts is None else {}
     answers = []
     for q in items:
         key = q["event_id"]
@@ -171,9 +177,10 @@ def technical_queue(digest, contexts=None):
             require(seen[key] == counts[key] == 1, "Signal ambiguity")
             answer = signal_review(q, index[key], scan["signal_session"], scan["observed_at"],
                                    digest["market_context"]["indices_snapshot"]["NIFTY 50"],
-                                   contexts[key] if contexts is not None else None)
+                                   contexts[key] if contexts is not None else supplied.get(key))
         except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError) as exc:
-            answer = dict(status="Pending", issue=str(exc), event_id=key)
+            answer = dict(status="Pending", issue=str(exc), event_id=key, trade_clearance=False,
+                          forecast_credit=False, next_check=q.get("next_checkpoint") or "Recheck the dated signal evidence")
         answers.append(dict(answer, decision_id=q["decision_id"], security=q["security"]))
     return dict(rows=answers, counts=dict(Counter(r["status"] for r in answers)), trade_clearance=False,
                 forecast_credit=False, unlinked_observations=sorted(set(index)-set(counts)))

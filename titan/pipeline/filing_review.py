@@ -66,6 +66,10 @@ def assess(row, body, date_floor):
         return dict(status="Pending", reason="Document year unconfirmed")
     if match(r"corrigendum|typographical|inadvertent|in continuation .{0,80}revis(?:ed|ion)",text):
         return dict(status="Pending", reason="Amendment requires comparison with the original")
+    from titan.pipeline.filing_terms import terms as dated_terms
+    scoped = dated_terms(row, title, pages, date_floor)
+    if scoped:
+        return scoped
     if match(r"(closure|closing|intimation|close).{0,32}trading window|trading window.{0,25}(clos|intimation)",title):
         s = re.sub(r"[,.º°‘’/-]|(?<=\d)(?:st|rd|th|nd)\b", " ",text.lower())
         s = re.sub(r"48\s*\(forty eight\)|forty eight\s*\(48\)|\(48\)", "48", " ".join(s.split()))

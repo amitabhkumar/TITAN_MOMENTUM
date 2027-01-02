@@ -600,6 +600,18 @@ def authorize(client, raw, job, staging, context):
             <= datetime.fromisoformat(doc["generated_at_ist"]) <= datetime.now(IST)),
             "stale or future snapshot")
     ann = doc["incoming_evidence"]["bse_announcements"]
+    if run["mode"] == "EVENING_DISCOVERY" and not run["is_trading_day"] and not ann["rows"]:
+        # An empty list alone cannot establish a zero even when upstream reports success.
+        acquisition = ann.get("acquisition")
+        require(ann["rows"] == [] and isinstance(acquisition, dict)
+                and acquisition.get("status") == "VERIFIED_ZERO"
+                and all(type(source.get(key)) is int and source[key] == 0
+                        for source, keys in (
+                            (ann, ("total_raw", "total_unique")),
+                            (acquisition, ("source_rows", "public_by_cutoff",
+                                           "excluded_unknown_time", "excluded_after_cutoff")))
+                        for key in keys),
+                "unverified closed-evening zero")
     closed = (not run["is_trading_day"] and run.get("market_closure", {}).get("outcome_status")
               == "NO_TRADING_SESSION" and not ann["rows"] and ann["total_raw"] == ann["total_unique"] == 0
               and not doc["triage_summary"]["pending_items"])

@@ -1025,6 +1025,8 @@ def export_sop_v3_processed_artifacts(
                     ann["identity_reference"] = binding["code"]
                     ann["identity_status"] = "RESEARCH_ONLY"
                     ann["access_label"] = "Unknown"
+        from titan.pipeline.sector_context import build
+        digest_payload["sector_evidence"] = build(digest_payload, staged_data)
     if weekly_review is not None:
         if (report.mode != RunMode.WEEKLY_REVIEW or weekly_review["review_run_id"] != report.run_id
                 or weekly_review["review_date_saturday"] != session_date):

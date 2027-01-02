@@ -288,6 +288,48 @@ def matching_url(href: str, target: date) -> bool:
     )
 
 
+def _click_markets(page: Any) -> None:
+    """Require one visible Markets link. Conference banners can also contain that word."""
+    menu = page.locator("a[href]:visible").filter(has_text=re.compile(r"^\s*Markets\s*$"))
+    # Both actions are strict. Check the resolved URL (including any base tag),
+    # then constrain the click itself in case the page replaces the anchor.
+    if menu.evaluate("(a) => a.href") != "https://www.bseindia.com/markets":
+        raise RuntimeError("BSE Markets link has an unexpected destination")
+    menu.and_(page.locator('a[href="/markets"], a[href="https://www.bseindia.com/markets"]')).click()
+
+
+_MARKETS = "https://www.bseindia.com/markets"
+_BHAV_COPY = _MARKETS + "/MarketInfo/BhavCopy"
+
+
+def _click_equity(page: Any) -> str:
+    """Accept only a unique Equity anchor in the Markets area, never QIP Equity or Market Watch."""
+    if page.url not in (_MARKETS, _MARKETS + "/"):
+        raise RuntimeError("Unexpected BSE Markets landing page")
+    equity = page.locator("a[href]:visible").filter(has_text=re.compile(r"^\s*Equity\s*$"))
+    href = equity.evaluate("(a) => a.href")
+    # No recorded Equity URL. Require an Equity path segment or an Equity tab on
+    # this page. Constrain the raw attribute at click time. No query or off-site links.
+    if re.fullmatch(re.escape(_MARKETS) + r"/(?i:equity)(?:/[A-Za-z0-9_-]+)*/?", href):
+        relative = urlparse(href).path
+    elif re.fullmatch(re.escape(page.url) + r"#(?i:equity)", href):
+        relative = "#" + urlparse(href).fragment
+    else:
+        raise RuntimeError("Unverified BSE Equity link")
+    equity.and_(page.locator(f'a[href="{relative}"], a[href="{href}"]')).click()
+    return href
+
+
+def _click_bhav_copy(page: Any, equity_url: str) -> None:
+    """The saved BSE menu uses Daily Bhav Copy. Check the final page before using the form."""
+    if page.url != equity_url:
+        raise RuntimeError("Unexpected BSE Equity landing page")
+    menu = page.locator("a[href]:visible").filter(has_text=re.compile(r"^\s*(?:Daily\s+)?Bhav\s+Copy\s*$"))
+    if menu.evaluate("(a) => a.href") != _BHAV_COPY:
+        raise RuntimeError("Unverified BSE Bhav Copy link")
+    menu.and_(page.locator(f'a[href="/markets/MarketInfo/BhavCopy"], a[href="{_BHAV_COPY}"]')).click()
+
+
 def wait_for_date_form(page: Any, target: date, out: Path) -> dict[str, tuple[int, Any]]:
     """Wait for the actual dated report form, never a Market Watch select."""
     script = """year => {
@@ -336,7 +378,11 @@ def collect(
 
                 assert now is not None
                 result = collect_one(context, "calendar", now.date().isoformat(), out)
-                if result["status"] != "VALIDATED_DATED_RECORDS":
+                rollover = result.get("calendar_rollover")
+                if result["status"] == "NEXT_YEAR_TABLE_ONLY" and rollover:
+                    if rollover["requested_date"] != now.date().isoformat():
+                        raise Unavailable("Calendar rollover belongs to a different run date")
+                elif result["status"] != "VALIDATED_DATED_RECORDS" or rollover:
                     raise Unavailable(
                         "Official BSE calendar retrieval/validation failed: " + str(result.get("error"))
                     )
@@ -357,7 +403,15 @@ def collect(
                 }
                 years = {d.year for d in holidays}
                 cal_dir = Path(__file__).resolve().parents[1] / "calendars"
-                if cal_dir.exists():
+                if rollover:
+                    # Keep observed dates in their actual year. Only the reviewed
+                    # prior-year snapshot can determine this run's candidate.
+                    manifest["calendar_evidence"]["rollover"] = rollover
+                    holidays = set(map(date.fromisoformat, rollover["requested_holidays"]))
+                    special = set(map(date.fromisoformat, rollover["special_sessions"]))
+                    _apply_pending_sessions(rollover, holidays, special)
+                    years = {now.date().year}
+                elif cal_dir.exists():
                     for file in cal_dir.glob("*.json"):
                         saved = json.loads(file.read_text())
                         _apply_pending_sessions(saved, holidays, special)
@@ -395,9 +449,14 @@ def collect(
 
             page.goto("https://www.bseindia.com", wait_until="domcontentloaded")
             check()
-            page.locator("a:has-text('Markets'):visible, #menu-markets").first.click()
-            page.locator("a:has-text('Equity'):visible").first.click()
-            page.locator("a:has-text('Bhav Copy'):visible").first.click()
+            _click_markets(page)
+            check()
+            equity_url = _click_equity(page)
+            check()
+            _click_bhav_copy(page, equity_url)
+            check()
+            if page.url != _BHAV_COPY:
+                raise RuntimeError("Unexpected BSE Bhav Copy landing page")
 
             for target in candidates:
                 try:

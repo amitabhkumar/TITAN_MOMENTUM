@@ -104,6 +104,45 @@ def _snapshot(doc, slot):
     return dict(packet, sections=sections) if sections else None
 
 
+def _closed_evening(doc, slot):
+    """Validate closure dates independently. A calendar date alone cannot attest to available prices."""
+    from datetime import date
+    from titan.common.calendar_gate import (DEFAULT_CALENDAR_DIR, RunMode, _load_calendar_year_metadata,
+                                            evaluate_calendar_gate, next_trading_day, previous_trading_day)
+    run = doc['run_metadata']
+    day = slot['session']
+    gate = evaluate_calendar_gate(RunMode.EVENING_DISCOVERY, day)
+    previous, target = previous_trading_day(day), next_trading_day(day)
+    covered, provisional = _load_calendar_year_metadata()
+    require(not gate.is_trading_day and not gate.is_special_session and gate.exchange_calendar_checked
+            and gate.cutoff_time_ist == slot['cutoff'] and target == slot['target']
+            and {date.fromisoformat(d).year for d in (day, previous, target)} <= covered - provisional)
+    for path in DEFAULT_CALENDAR_DIR.glob('*.json'):
+        calendar = parse(path.read_bytes())
+        if isinstance(calendar, dict):
+            require(not any(previous <= d <= target for d in calendar.get('pending_special_sessions', {})))
+    closed = run['market_closure']
+    require(run['is_trading_day'] is False and closed['outcome_status'] == 'NO_TRADING_SESSION'
+            and closed['issue_date'] == day and closed['target_trading_session'] == target
+            and closed['last_completed_trading_session'] == closed['last_completed_normal_session'] == previous
+            and 'price_session' not in run and 'momentum_scan' not in doc)
+    dates = closed['observed_price_session_dates']
+    comparison = closed['comparison']
+    require(set(dates) == {'nse_equity', 'bse_equity', 'nse_indices'}
+            and all(v in ([], [previous]) for v in dates.values())
+            and comparison['status'] in ('Withheld', 'Checked subset'))
+    checked = comparison['status'] == 'Checked subset'
+    if checked:
+        require(comparison['signal_session'] == previous
+                and comparison['prior_session'] == previous_trading_day(previous)
+                and type(comparison['eligible']) is int and comparison['eligible'] > 0
+                and (dates['nse_equity'] or dates['bse_equity']))
+    label = 'Weekend' if date.fromisoformat(day).weekday() >= 5 else 'Holiday'
+    return dict(label=label, issue_date=day, outcome_status='NO_TRADING_SESSION',
+                last_completed_trading_session=previous, target_trading_session=target,
+                comparison=comparison['status'], price_session=previous if checked else None)
+
+
 def prepare(doc, recall, report, *, archive_sha256, stage, current=None, earlier=None, prior=None):
     """Use only an already authenticated snapshot. Do not infer success from a zero exit."""
     from titan.pipeline.handoff import price_day
@@ -118,6 +157,9 @@ def prepare(doc, recall, report, *, archive_sha256, stage, current=None, earlier
             and digest(recall) == meta['recall_sha256'] and meta['holds'] == []
             and meta['purpose'] == 'RESEARCH_ONLY' and meta['trade_clearance'] is meta['forecast_credit'] is False)
     require(re.fullmatch('[a-zA-Z0-9_-]{1,120}', slot['run']))
+    closure = None
+    if slot['mode'] == 'EVENING_DISCOVERY' and (run.get('is_trading_day') is False or 'market_closure' in run):
+        closure = _closed_evening(doc, slot)
     reg = register(doc, current=current, earlier=earlier, prior=prior)
     queue = _queue(doc)
     gaps = ['Original publication withheld at ' + stage, *reg['gaps']]
@@ -126,8 +168,28 @@ def prepare(doc, recall, report, *, archive_sha256, stage, current=None, earlier
     if queue['continuity'] == 'BLOCKED':
         gaps.append('Active queue continuity unverified. Earlier questions retained separately.')
     metrics, post, signals = {}, None, []
-    price_session = run['price_session']['expected']
-    if slot['mode'] == 'POST_MARKET_REVIEW':
+    expected = closure['last_completed_trading_session'] if closure else run['price_session']['expected']
+    price_session = expected
+    if closure:
+        # Do not issue an empty recovery, even if a source was legitimately empty.
+        require(reg['rows'] and reg['status'] in ('VERIFIED_EXPORT', 'PARTIAL'))
+        if reg['status'] == 'VERIFIED_EXPORT':
+            require(doc['incoming_evidence']['bse_announcements']['acquisition']['excluded_unknown_time'] == 0)
+        price_session = closure['price_session']
+        gaps.append(f"{closure['label']} update for {slot['session']}. No trading session. "
+                    f"Last eligible close {expected}. Target {slot['target']}. No new price observations.")
+        if price_session is None:
+            gaps.append('Prior close comparison withheld. Do not infer a verified price from the calendar.')
+        errors = run['market_closure']['price_load_errors']
+        require(isinstance(errors, list) and all(isinstance(e, str) for e in errors))
+        if errors:
+            gaps.append(f'{len(errors)} prior-price input gaps. See the pinned original digest for details.')
+        gaps.append('Earlier evidence continuity unverified. Reconcile inherited IDs and open questions separately.')
+        queue['continuity'] = 'BLOCKED'
+        metrics = {key: dict(verified_count=0, provisional_count=0, availability='N/A',
+                             reason='Market closed. No new indicator calculated.')
+                   for key in ('ma50', 'rvol20')}
+    elif slot['mode'] == 'POST_MARKET_REVIEW':
         post = _snapshot(doc, slot)
         price_session = run.get('price_evidence', {}).get('reference')
         if run.get('price_evidence', {}).get('current_session_verified') is not True:
@@ -137,7 +199,7 @@ def prepare(doc, recall, report, *, archive_sha256, stage, current=None, earlier
         scan = doc['momentum_scan']
         gaps.extend(run['price_session']['gaps'])
         # Send only precomputed observations with a verified adjustment window.
-        if scan['validation']['status'] in ('Partial', 'Verified', 'Complete'):
+        if scan['validation']['status'] in ('Partial', 'Verified', 'Complete', 'Matched'):
             signals = [x for x in scan['observations'] if x['evidence']['adjustment_verified'] is True
                        and x['evidence']['signal_session'] == scan['signal_session']]
         for name, info in metrics.items():
@@ -145,18 +207,27 @@ def prepare(doc, recall, report, *, archive_sha256, stage, current=None, earlier
                 gaps.append(info['reason'])
                 require(not any(s['evidence'].get(name) is not None for s in signals))
     require(reg['rows'] or post or signals or queue['active'])
-    return dict(schema=VERSION, slot=slot, status='PRELIMINARY', original='WITHHELD', failure_stage=stage,
+    from titan.pipeline.research_handoff import summary
+    from titan.pipeline.review_routes import route_supplements
+    preserved = summary(doc, slot, price_session, gaps)
+    return dict(research_handoff=preserved, route_supplements=route_supplements(doc),
+                **({'sector_evidence': {k:v for k,v in doc['sector_evidence'].items()
+                                        if k not in ('listings','groups')}} if doc.get('sector_evidence') else {}),
+                schema=VERSION, slot=slot, status='PRELIMINARY', original='WITHHELD', failure_stage=stage,
                 archive_sha256=archive_sha256, routes=doc['routes_coverage'], gaps=gaps,
                 warnings=list(warning_rows([doc,recall])), queue=queue, metrics=metrics,
-                price_session=price_session, expected_price_session=run['price_session']['expected'],
+                price_session=price_session, expected_price_session=expected,
                 signals=signals, snapshot=post,
-                observations=reg, **FLAGS)
+                observations=reg, **({'market_closure': closure} if closure else {}), **FLAGS)
 
 
 def validate_body(body, slot):
     require(body['schema'] == VERSION and body['slot'] == slot and body['status'] == 'PRELIMINARY'
             and body['original'] == 'WITHHELD' and body['failure_stage'] in ('UPSTREAM','FILING')
             and all(body[k] is v for k,v in FLAGS.items()) and body['gaps'])
+    from titan.pipeline import research_handoff, filing_subset
+    research_handoff.validate(body)
+    filing_subset.validate(body)
     q, reg = body['queue'], body['observations']
     require(q['no_work_claim_allowed'] is False and q['recorded_active_count'] == len(q['active'] or [])
             and q['recorded_active_sha256'] == digest(q['active'] or [])
@@ -172,6 +243,21 @@ def validate_body(body, slot):
     if reg['status'] == 'PARTIAL':
         require(reg['peak'] == len(keys) + len(set(reg['positions_unobserved'])))
     require(reg['rows'] or body['snapshot'] or body['signals'] or q['active'])
+    if 'market_closure' in body:
+        c = body['market_closure']
+        require(slot['mode'] == 'EVENING_DISCOVERY' and c['issue_date'] == slot['session']
+                and c['outcome_status'] == 'NO_TRADING_SESSION'
+                and c['label'] == ('Weekend' if datetime.fromisoformat(slot['session']).weekday() >= 5 else 'Holiday')
+                and body['expected_price_session'] == c['last_completed_trading_session']
+                < slot['session'] < c['target_trading_session'] == slot['target']
+                and c['comparison'] in ('Checked subset', 'Withheld')
+                and body['price_session'] == c['price_session'] ==
+                (body['expected_price_session'] if c['comparison'] == 'Checked subset' else None)
+                and body['signals'] == [] and body['snapshot'] is None and q['continuity'] == 'BLOCKED'
+                and reg['rows'] and reg['status'] in ('VERIFIED_EXPORT', 'PARTIAL')
+                and set(body['metrics']) == {'ma50', 'rvol20'}
+                and all(v['availability'] == 'N/A' and v['verified_count'] == v['provisional_count'] == 0
+                        for v in body['metrics'].values()))
     if slot['mode'] != 'POST_MARKET_REVIEW':
         for name in ('ma50','rvol20'):
             metric = body['metrics'][name]

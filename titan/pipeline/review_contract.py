@@ -271,7 +271,9 @@ def read_set(files, *, hashes, pin, as_of):
             meta["queue_sha256"] == receipt["queue"]["queue_sha256"])
     require(receipt["queue"]["triage_sha256"] == digest(tri))
     require(files[pin["pdf_name"]].startswith(b"%PDF") and pin["pdf_name"].endswith(stem + ".pdf"))
-    return dict(binding=info, routes=routes, observed=meta["observed"], accounting=a,
+    from titan.pipeline.review_routes import ordinary_context
+    inventory = ordinary_context(doc, frozen, info["price_session"])
+    return dict(binding=info, routes=routes, **inventory, observed=meta["observed"], accounting=a,
                 pending=tri["pending_items"], warnings=list(warning_rows([doc, recall])),
                 trade_clearance=False, forecast_credit=False)
 

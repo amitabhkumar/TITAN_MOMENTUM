@@ -83,15 +83,42 @@ def _prior_edition(asof, observed, morning_session):
                 and stamp.date().isoformat() == previous_trading_day(morning_session))
 
 
-def _table(header, lines, asof, observed, *, morning_session=None):
+def _weekly_close(asof, observed, weekly_session):
+    """Saturday reference refresh only. Preserve the exact edition and its watermark."""
+    from titan.common.calendar_gate import (IST, DEFAULT_CALENDAR_DIR, _load_calendar_year_metadata,
+                                            load_exchange_calendar, previous_trading_day)
+    local, stamp = observed.astimezone(IST), asof.astimezone(IST)
+    day = stamp.date().isoformat()
+    if (local.weekday() != 5 or local.hour >= 8 or weekly_session != local.date().isoformat()
+            or stamp.weekday() >= 5 or (stamp.hour, stamp.minute) < (15, 30)):
+        return False
+    covered, provisional = _load_calendar_year_metadata()
+    holidays, special, files = load_exchange_calendar()
+    if not (files and {local.year, stamp.year} <= covered - provisional
+            and day not in holidays and not any(day <= d <= weekly_session for d in special)
+            and day == previous_trading_day(weekly_session)):
+        return False
+    for path in DEFAULT_CALENDAR_DIR.glob("*.json"):
+        calendar = json.loads(path.read_bytes())
+        if isinstance(calendar, dict) and any(day <= d <= weekly_session
+                                             for d in calendar.get("pending_special_sessions", {})):
+            return False
+    return True
+
+
+def _table(header, lines, asof, observed, *, morning_session=None, weekly_session=None):
     """Read the unfiltered table, including inactive rows. No category or fund guessing."""
     columns = [" ".join(c.split()).upper() for c in header]
     if len(columns) < 4 or columns[:4] != ["SYMBOL", "UNDERLYING ASSET", "CATEGORY", "SUB-CATEGORY"]:
         raise ValueError("Unknown ETF table schema")
     if not asof or asof.utcoffset() is None or observed.utcoffset() is None or asof > observed:
         raise ValueError("Invalid ETF timestamp")
+    from titan.common.calendar_gate import IST
+    asof, observed = asof.astimezone(IST), observed.astimezone(IST)
     prior = asof.date() != observed.date()
-    if prior and not _prior_edition(asof, observed, morning_session):
+    if weekly_session is not None and (morning_session or not _weekly_close(asof, observed, weekly_session)):
+        raise ValueError("Unconfirmed prior close for Saturday ETF review")
+    if prior and weekly_session is None and not _prior_edition(asof, observed, morning_session):
         raise ValueError(f"Unexpected ETF edition {asof.isoformat()} at {observed.isoformat()}")
     rows = []
     totals = 0
@@ -114,7 +141,7 @@ def _table(header, lines, asof, observed, *, morning_session=None):
             "edition_scope":"PRIOR_CLOSE_EXCLUSIONS_ONLY" if prior else "SAME_DAY"}
 
 
-def _funds(page, *, morning_session=None):
+def _funds(page, *, morning_session=None, weekly_session=None):
     from zoneinfo import ZoneInfo
     zone = ZoneInfo("Asia/Kolkata")
     _page(page, ETF_PAGE)
@@ -132,7 +159,7 @@ def _funds(page, *, morning_session=None):
     lines = body.all_inner_texts()
     if body.count() != len(lines) or not all(lines) or panel.locator('[aria-label="Next"]:visible').count():
         raise ValueError("Incomplete or paginated ETF table")
-    payload = _table(header, lines, asof, datetime.now(zone), morning_session=morning_session)
+    payload = _table(header, lines, asof, datetime.now(zone), morning_session=morning_session, **({"weekly_session": weekly_session} if weekly_session else {}))
     counts = re.findall(r"(?:Advances|Declines|Unchanged)\s+([0-9,]+)", label, re.I)
     if len(counts) != 3 or sum(int(n.replace(",", "")) for n in counts) != len(payload["data"]):
         raise ValueError("ETF market breadth differs from visible constituents")
@@ -146,7 +173,7 @@ def _page(page, path):
         raise PermissionError("NSE reference page unavailable")
 
 
-def visible_response(context, expected, *, morning_session=None):
+def visible_response(context, expected, *, morning_session=None, weekly_session=None):
     if not _match(expected, expected):
         raise ValueError("Unexpected NSE source")
     page = context.new_page()
@@ -163,7 +190,7 @@ def visible_response(context, expected, *, morning_session=None):
             with page.expect_response(lambda r: _match(r.url, expected), timeout=30000) as event:
                 page.locator("#btn-go-equity-date:visible").click(timeout=5000)
         else:
-            return _funds(page, morning_session=morning_session)
+            return _funds(page, morning_session=morning_session, **({"weekly_session": weekly_session} if weekly_session else {}))
         reply = event.value
         check_nse_access(expected, reply.status)
         if reply.status != 200 or reply.request.method != "GET" or reply.request.redirected_from:

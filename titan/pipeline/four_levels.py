@@ -130,10 +130,19 @@ def _matches(staged, expected, rows):
                 continue
             if venue == "NSE":
                 ids = staged.deal_listing_isins.get((expected, sym, series), set())
-                if not ids and getattr(staged, "closed_comparison", None):
-                    q = (getattr(staged,"price_basis",None) or {}).get((venue,sym,series,expected))
-                    if q and q.adjustment_verified and q.close == r.bar.close and q.volume == r.bar.volume:
-                        ids = {q.isin}
+                # The security master is a deal-identity source. A missing
+                # master must not mask independently screened EOD identities.
+                # Never infer a deal match, or bypass a conflict or a hold.
+                q = (getattr(staged, "price_basis", None) or {}).get((venue, sym, series, expected))
+                equity = (getattr(staged, "nse_reference_isins", None) or {}).get(sym)
+                if q and (ids and ids != {q.isin} or equity and equity != q.isin):
+                    counts[venue + "_identity_or_instrument_hold"] += 1
+                    continue
+                if (not ids and q and q.adjustment_verified and q.close == r.bar.close
+                        and q.volume == r.bar.volume and (getattr(staged, "closed_comparison", None)
+                        or (equity == q.isin and (q.exchange, q.ticker, q.series, q.signal_session)
+                            == (venue, sym, series, expected)))):
+                    ids = {q.isin}
                 code = next(iter(ids)) if len(ids) == 1 else ""
             else:
                 code = r.isin

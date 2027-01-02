@@ -285,6 +285,7 @@ def _build_default_plan(
                 "NSE_EQUITY_L_MASTER",
                 9,
                 lambda d: reference_data.run_reference_data_ingest(
+                    weekly_session=now_ist.date().isoformat() if now_ist.weekday() == 5 else None,
                     now_ist=now_ist,
                     output_dir=d,
                     watermark_ledger=watermark_ledger,

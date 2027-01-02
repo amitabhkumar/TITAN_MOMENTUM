@@ -122,6 +122,7 @@ class _PlaywrightContextSession:
     """Adapter exposing .get() backed by an Akamai-warmed Playwright BrowserContext."""
 
     morning_session: str | None = None
+    weekly_session: str | None = None
 
     def __init__(self, context: Any) -> None:
         self._context = context
@@ -135,7 +136,9 @@ class _PlaywrightContextSession:
     ) -> _PlaywrightResponse:
         if url.startswith((WEB_ORIGIN + "/api/etf", WEB_ORIGIN + CA_PATH)):
             from titan.ingest.reference_browser import visible_response
-            if self.morning_session and url == WEB_ORIGIN + "/api/etf":
+            if self.weekly_session and url == WEB_ORIGIN + "/api/etf":
+                received, body = visible_response(self._context, url, weekly_session=self.weekly_session)
+            elif self.morning_session and url == WEB_ORIGIN + "/api/etf":
                 received, body = visible_response(self._context, url, morning_session=self.morning_session)
             else:
                 received, body = visible_response(self._context, url)
@@ -533,6 +536,7 @@ def populate_universe_from_equity_l(
 def run_reference_data_ingest(
     *,
     morning_session: str | None = None,
+    weekly_session: str | None = None,
     now_ist: datetime | None = None,
     output_dir: Path = Path("data_local/staging/reference_data"),
     session: requests.Session | None = None,
@@ -569,6 +573,8 @@ def run_reference_data_ingest(
             with _open_live_nse_session() as live_sess:
                 if morning_session and morning_session == today_iso:
                     live_sess.morning_session = morning_session
+                if weekly_session and weekly_session == today_iso and not morning_session:
+                    live_sess.weekly_session = weekly_session
                 yield live_sess
 
     with _session_scope() as sess:
