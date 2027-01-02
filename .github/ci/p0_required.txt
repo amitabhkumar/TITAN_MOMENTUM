@@ -793,7 +793,7 @@ tests/test_independent_filing_capture.py::RestrictedCapture
     test_no_bse_denials
     test_no_publication_even_on_successful_transport
     test_no_retry_or_research_on_old_key
-    test_worker_saves_one_original_without_research_or_release
+    test_worker_saves_one_original_and_audit_without_release
 
 tests/test_independent_filing_capture.py::ReturnTraversal
     test_boundary_or_second_change_is_still_denied
@@ -1348,7 +1348,7 @@ tests/test_preliminary.py
     test_index_requires_independent_current_pin
     test_never_read_from_held_or_missing_ref
     test_observation_task_independent_of_publication_validation
-    test_partial_worker_does_not_delay_offer
+    test_partial_worker_finishes_before_offer
     test_presence_without_separate_reference_never_consumed
     test_production_default_retains_old_hold
     test_receipt_readback_after_cutoff_never_returns_a_pin
